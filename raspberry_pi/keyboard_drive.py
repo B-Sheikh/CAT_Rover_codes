@@ -1,0 +1,308 @@
+"""Browser keyboard and LiDAR navigation over USB to one S3 or separate wheel/excavator ESP32 boards."""
+import argparse
+import json
+from contextlib import ExitStack
+from pathlib import Path
+import signal
+import threading
+import time
+
+from dashboard import Dashboard
+from protocol import delta32
+from serial_link import SerialLink, controller_link
+
+
+INPUT_TIMEOUT = 0.25
+TELEMETRY_TIMEOUT = 0.25
+
+
+def mix(keys, effort):
+    """Forward/reverse plus steering, normalized to bounded PWM effort."""
+    throttle = int('w' in keys) - int('s' in keys)
+    turn = int('d' in keys) - int('a' in keys)
+    left, right = throttle + turn, throttle - turn
+    scale = max(1, abs(left), abs(right))
+    return round(effort * left / scale), round(effort * right / scale)
+
+
+class KeyboardControl:
+    def __init__(self, effort=255, boom_effort=255, bucket_effort=255, auto_arm=False):
+        self.lock = threading.RLock()
+        self.effort = effort
+        self.boom_effort = boom_effort
+        self.bucket_effort = bucket_effort
+        self.implements_armed = self.implements_ready = False
+        self.implements_armed_at = 0.
+        self.owner = None
+        self.sequences = {}
+        self.keys = set()
+        self.armed = False
+        self.ready = False
+        self.last_input = 0.
+        self.armed_at = 0.
+        self.epoch = None
+        self.last_packet = None
+        self.packet = None
+        self.error = 'Disarmed. Check wiring, then click Arm with all keys released.'
+        self.auto_arm=auto_arm
+        self.startup_pending=auto_arm
+
+    def disarm(self, reason):
+        with self.lock:
+            self.armed = self.ready = False
+            self.implements_armed = self.implements_ready = False
+            self.keys.clear()
+            self.owner = None
+            self.epoch = None
+            self.startup_pending=self.auto_arm
+            self.error = reason
+
+    def accept(self, data):
+        """Replace current state. Never queue drive actions for later execution."""
+        now = time.monotonic()
+        with self.lock:
+            if not isinstance(data, dict):
+                raise ValueError('Expected an input object')
+            op, session, seq, stamp = (data.get(k) for k in ('op', 'session', 'seq', 'stamp'))
+            keys = data.get('keys')
+            if (op not in ('arm', 'state', 'stop', 'arm_implements', 'disarm_implements') or not isinstance(session, str)
+                    or not 1 <= len(session) <= 64 or type(seq) is not int or not 0 <= seq <= 0xffffffff
+                    or type(stamp) not in (int, float) or not 0 <= now - stamp <= INPUT_TIMEOUT
+                    or not isinstance(keys, list) or len(keys) > 8
+                    or any(type(k) is not str or k not in ('w', 'a', 's', 'd', 'i', 'k', 'j', 'l') for k in keys)):
+                raise ValueError('Invalid or expired keyboard input')
+            if seq <= self.sequences.get(session, -1):
+                raise ValueError('Out-of-order keyboard input')
+            if session not in self.sequences and len(self.sequences) >= 128:
+                raise ValueError('Too many browser sessions; restart the application')
+            self.sequences[session] = seq
+            if op == 'stop':
+                self.disarm('Stopped by operator. Release keys and Arm to drive again.')
+                return
+            handoff=self.owner=='__startup__' and op=='arm' and not keys and self.ready
+            if self.owner is not None and self.owner != session and not handoff:
+                raise ValueError('Another browser tab owns control')
+            if op == 'arm':
+                if (self.armed and not handoff) or keys:
+                    raise ValueError('Release all keys before arming')
+                pkt = self.packet
+                if pkt is None or now - pkt.received > TELEMETRY_TIMEOUT:
+                    raise ValueError('No fresh ESP32 telemetry')
+                if pkt.fault & 4:
+                    raise ValueError('Set HARDWARE_CONFIRMED after wiring checks, then upload the matching firmware')
+                if pkt.mode in (1, 2):
+                    raise ValueError('Stop radio/AUTO drive before selecting keyboard')
+                self.armed = True
+                self.owner = session
+                self.armed_at = now
+                self.error = ''
+            if op in ('arm_implements', 'disarm_implements'):
+                if not self.armed or not self.ready or self.owner != session:
+                    raise ValueError('Arm keyboard and wait for KEYBOARD mode first')
+                if op == 'arm_implements':
+                    pkt = self.packet
+                    if keys or self.implements_armed:
+                        raise ValueError('Release all keys before arming excavator')
+                    if pkt is None or now - pkt.received > TELEMETRY_TIMEOUT or not pkt.implements_enabled:
+                        raise ValueError('Excavator firmware not enabled or telemetry stale')
+                    self.implements_armed = True
+                    self.implements_ready = False
+                    self.implements_armed_at = now
+                else:
+                    self.implements_armed = self.implements_ready = False
+            if self.armed and self.owner == session:
+                self.keys = set(keys)
+                self.last_input = now
+
+    def tick(self, link, pkt, now):
+        with self.lock:
+            self.packet = pkt
+            fresh = pkt is not None and now - pkt.received <= TELEMETRY_TIMEOUT
+            if self.startup_pending and fresh and pkt.mode==0 and not pkt.fault & ~2:
+                self.startup_pending=False
+                self.armed=True;self.owner='__startup__';self.armed_at=now;self.error=''
+            if self.armed and self.owner=='__startup__':
+                self.keys.clear();self.last_input=now
+                if self.ready and pkt and pkt.implements_enabled and not self.implements_armed:
+                    self.implements_armed=True;self.implements_armed_at=now
+            if self.armed:
+                if not fresh:
+                    self.disarm('USB telemetry lost. Re-arm after the connection recovers.')
+                elif self.last_packet and (delta32(pkt.ms, self.last_packet.ms) < 0):
+                    self.disarm('ESP32 restarted. Re-arm explicitly.')
+                elif now - self.last_input > INPUT_TIMEOUT:
+                    self.disarm('Keyboard heartbeat lost. Release keys and re-arm.')
+                elif self.ready and (pkt.mode != 3 or pkt.epoch != self.epoch or pkt.fault):
+                    self.disarm('Controller left keyboard mode or reported a fault. Re-arm explicitly.')
+                elif not self.ready and now - self.armed_at > 0.8:
+                    self.disarm('Keyboard mode rejected. Check firmware flags and physical radio switches.')
+            if self.armed and self.implements_armed and fresh:
+                if not pkt.implements_enabled or (self.implements_ready and not pkt.implements_armed):
+                    self.disarm('Excavator controller disarmed. Release keys and re-arm.')
+                elif not self.implements_ready and now - self.implements_armed_at > 0.8:
+                    self.disarm('Excavator arming timed out. Release keys and re-arm.')
+                elif pkt.implements_armed:
+                    self.implements_ready = True
+            self.last_packet = pkt
+            left = right = boom = bucket = 0
+            if fresh:
+                if not self.armed:
+                    # A zero K frame stops immediately; R0 leaves keyboard mode.
+                    if pkt.mode == 3:
+                        link.send_keyboard(pkt)
+                    # Do not issue persistent holds while an operator uses radio MANUAL.
+                    if pkt.mode != 1:
+                        link.request_mode(pkt, 0)
+                elif pkt.mode != 3:
+                    link.request_mode(pkt, 3)
+                else:
+                    if not self.ready:
+                        self.epoch = pkt.epoch
+                        self.ready = True
+                        self.zero_until = now + 0.15
+                    if now >= self.zero_until:
+                        left, right = mix(self.keys, self.effort)
+                    if self.implements_armed:
+                        if not self.implements_ready:
+                            left = right = 0  # neutral excavator arming handshake
+                        elif now >= self.zero_until:
+                            boom = (int('i' in self.keys) - int('k' in self.keys)) * self.boom_effort
+                            bucket = (int('j' in self.keys) - int('l' in self.keys)) * self.bucket_effort
+                        link.send_keyboard(pkt, left, right, boom, bucket, True)
+                    else:
+                        link.send_keyboard(pkt, left, right)
+            return {'state': 'DRIVING' if self.ready else 'ARMING' if self.armed else 'DISARMED',
+                    'armed': self.armed, 'ready': self.ready, 'error': self.error,
+                    'startup_armed': self.armed and self.owner=='__startup__',
+                    'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode] if pkt else 'UNKNOWN',
+                    'fault': pkt.fault if pkt else None, 'telemetry_fresh': fresh,
+                    'keys': sorted(self.keys), 'wheel_pwm': [left, right], 'effort': self.effort,
+                    'rc': list(pkt.rc) if pkt else None,
+                    'counts': list(pkt.counts) if pkt else None,
+                    'implements_enabled': pkt.implements_enabled if fresh else False,
+                    'implements_armed': self.implements_armed,
+                    'implements_ready': self.implements_ready,
+                    'implement_limits': pkt.implement_limits if fresh else 0,
+                    'boom_command': boom, 'bucket_command': bucket,
+                    'boom_output_pwm': pkt.boom_output_pwm if fresh else None,
+                    'bucket_output_pwm': pkt.bucket_output_pwm if fresh else None,
+                    'boom_effort': self.boom_effort, 'bucket_effort': self.bucket_effort}
+
+
+def default_port():
+    devices = sorted(Path('/dev/serial/by-id').glob('*Espressif*'))
+    return str(devices[0]) if len(devices) == 1 else '/dev/ttyACM0'
+
+
+def controller_port(device, config_path):
+    if device:
+        return device
+    try:
+        configured = json.loads(Path(config_path).read_text()).get('controller_port')
+        if isinstance(configured, str) and configured and 'REPLACE_WITH' not in configured:
+            return configured
+    except (OSError, ValueError, AttributeError):
+        pass
+    return default_port()
+
+
+def startup_telemetry(link):
+    """Recover an S3 that enumerated at Pi boot but has not started telemetry."""
+    if hasattr(link, 'wheels'):
+        deadline=time.monotonic()+6.
+        while time.monotonic()<deadline:
+            if link.get() is not None:return
+            time.sleep(.05)
+        raise RuntimeError('Both ESP32 roles must provide fresh telemetry before arming')
+    for attempt in range(2):
+        deadline=time.monotonic()+(2. if attempt==0 else 3.)
+        while time.monotonic()<deadline:
+            pkt=link.get()
+            if pkt is not None and 0<=time.monotonic()-pkt.received<=TELEMETRY_TIMEOUT:return
+            time.sleep(.05)
+        if attempt==0:
+            print('ESP32 has no telemetry; resetting native USB controller before arming.',flush=True)
+            link.ser.dtr=False;link.ser.rts=True;time.sleep(.1);link.ser.rts=False
+    raise RuntimeError('ESP32 did not produce telemetry after startup reset')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--device', help='ESP32 USB path; overrides controller_port in the configuration')
+    parser.add_argument('--config', default=str(Path(__file__).with_name('config.json')),
+                        help='Shared Pi configuration for the Autonomous tab')
+    parser.add_argument('--auto-arm', action='store_true', help='Maintain neutral armed wheel/excavator readiness until the process is stopped')
+    parser.add_argument('--port', type=int, default=8080, help='Loopback browser port')
+    parser.add_argument('--effort', type=int, default=255, help='Open-loop wheel PWM, 1..255 (default 255, full power)')
+    parser.add_argument('--boom-effort', type=int, default=255, help='Boom PWM 1..255, default 255 (full power)')
+    parser.add_argument('--bucket-effort', type=int, default=255, help='Bucket PWM 1..255, default 255 (full power)')
+    args = parser.parse_args()
+    if not 1 <= args.effort <= 255:
+        parser.error('--effort must be 1..255')
+    if not 1 <= args.boom_effort <= 255 or not 1 <= args.bucket_effort <= 255:
+        parser.error('Require --boom-effort 1..255 and --bucket-effort 1..255')
+    args.device = controller_port(args.device, args.config)
+    from config import load_config
+    connection_config = load_config(args.config)
+    connection_config['controller_port'] = args.device
+    running = True
+    def stop(*_):
+        nonlocal running
+        running = False
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    from autonomy_web import RoverControl
+    control = RoverControl(KeyboardControl(args.effort, args.boom_effort, args.bucket_effort, auto_arm=args.auto_arm), args.config)
+    with ExitStack() as stack:
+        link = None
+        controller_error = ''
+        try:
+            link = controller_link(connection_config, single_factory=SerialLink)
+            stack.callback(link.close)
+        except (OSError, ImportError) as exc:
+            controller_error = f'ESP32 unavailable at {args.device}: {exc}. Mapping remains available; fix the connection and restart before driving.'
+            print(controller_error, flush=True)
+        if args.auto_arm and link is None:
+            raise RuntimeError(controller_error)
+        if args.auto_arm:startup_telemetry(link)
+        controller_started=time.monotonic()
+        stack.callback(control.close)
+        dashboard = Dashboard(args.port, page_name='keyboard.html', input_handler=control.accept)
+        stack.callback(dashboard.close)
+        print(f'Keyboard: http://127.0.0.1:{args.port} | wheel USB: {args.device}' +
+              (f" | excavator USB: {connection_config['excavator_port']}" if connection_config['controller_layout']=='dual' else ''), flush=True)
+        print('Autonomous tab: connect LiDAR, select a map destination, then Start navigation.', flush=True)
+        print(('Persistent armed readiness enabled: focused dashboard claims WASD and I/K/J/L control automatically.' if args.auto_arm else
+               'Arm keyboard: WASD. Arm excavator separately: I/K boom, J/L bucket. Space/Escape stops ALL.'),flush=True)
+        try:
+            while running:
+                start = time.monotonic()
+                pkt = None
+                if link:
+                    try:
+                        pkt = link.get()
+                    except RuntimeError as exc:
+                        controller_error = str(exc)
+                        control.disarm(controller_error)
+                        if args.auto_arm:raise
+                if args.auto_arm and start-(pkt.received if pkt else controller_started)>5.:
+                    raise RuntimeError('No fresh ESP32 telemetry for five seconds; restarting startup control')
+                status = control.tick(link, pkt, start)
+                if controller_error:
+                    status.update(controller_error=controller_error, error=controller_error)
+                dashboard.publish(status)
+                time.sleep(max(0, 0.05 - (time.monotonic() - start)))
+        finally:
+            control.disarm('Application stopped')
+            pkt = link.latest if link else None
+            if pkt:
+                try:
+                    if pkt.mode == 3:
+                        link.send_keyboard(pkt)
+                    link.request_mode(pkt, 0)
+                except Exception:
+                    pass
+
+
+if __name__ == '__main__':
+    main()

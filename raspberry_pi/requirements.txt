@@ -1,0 +1,4 @@
+numpy>=1.24,<3
+pyserial==3.5
+rplidar==0.9.2
+# Optional camera: use Raspberry Pi OS python3-opencv and python3-picamera2 apt packages.

@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CAT Rover · control</title>
+<style>
+body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin:30px auto;padding:20px}button{font:inherit;padding:14px 22px;border:0;border-radius:8px;cursor:pointer;margin:6px}#stop{background:#ff786e}#arm{background:#8bddb4}.keys{display:grid;grid-template-columns:repeat(3,80px);gap:10px;margin:30px 0}.key{padding:20px;text-align:center;border:2px solid #52677d;border-radius:10px;font:bold 24px monospace}.held{background:#8bddb4;color:#101923}.muted{color:#b3c4d4}pre{white-space:pre-wrap;font-size:15px}#state{font-size:28px}#error{color:#ffb8ab;min-height:2em}
+
+[hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-bottom:20px}.tabs button[aria-selected="true"]{background:#8bddb4;color:#101923}.tabs button{background:#293b4d;color:#eef4fa}input{font:inherit;width:110px;padding:10px;border:1px solid #52677d;border-radius:6px;background:#192939;color:#eef4fa}label{display:inline-block;margin:8px}.auto-actions{display:flex;flex-wrap:wrap;align-items:center}#lidar-map{display:block;width:100%;height:auto;background:#26384a;border-radius:8px;cursor:crosshair;touch-action:manipulation}#auto-start{background:#8bddb4}button:disabled{opacity:.45;cursor:not-allowed}#auto-error{color:#ffb8ab;min-height:1.5em}.legend span{display:inline-block;margin-right:16px;font-size:14px}#auto-state{font-size:24px}.map-help{font-size:15px;color:#b3c4d4}
+</style>
+<h1>CAT Rover</h1><p id="controller-status" role="alert"></p>
+<nav class="tabs" role="tablist" aria-label="Rover controls"><button id="keyboard-tab" role="tab" aria-selected="true" aria-controls="keyboard-panel">Keyboard</button><button id="autonomous-tab" role="tab" aria-selected="false" aria-controls="autonomous-panel">Autonomous</button></nav>
+<section id="keyboard-panel" role="tabpanel" aria-labelledby="keyboard-tab">
+<p id="state">Connecting…</p>
+<button id="arm">Arm keyboard</button><button id="aux" disabled>Arm excavator (R)</button><button id="stop">Stop ALL / disarm</button>
+<p>Hold <b>W / S</b> to drive, <b>A / D</b> to turn. Combine <b>W+A</b> or <b>W+D</b> to steer while moving. Release keys to stop. <b>Space / Escape</b> stops and disarms.</p>
+<div class="keys"><span></span><div class="key" id="w">W</div><span></span><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
+<h2>Excavator</h2>
+<p>After arming the keyboard, release all keys and click <b>Arm excavator</b> (or press <b>R</b>). Hold <b>I / K</b> for opposite boom directions and <b>J / L</b> for opposite bucket directions. Release to stop. Direction depends on motor wiring; verify with a short tap.</p>
+<div class="keys"><span></span><div class="key" id="i">I</div><span></span><div class="key" id="j">J</div><div class="key" id="k">K</div><div class="key" id="l">L</div></div>
+<p id="aux-status">Excavator disarmed</p>
+<p id="output-status">Waiting for ESP32 PWM readback…</p>
+<p class="muted">Boom shield: PWM D9, DIR D12. Bucket: IN1 GPIO47, IN2 GPIO38, OUT1/OUT2, ENA enabled. PWM readback confirms the ESP32 peripheral setting; it does not measure driver voltage or motor motion.</p>
+<p id="error"></p>
+<p class="muted">Click Arm with all keys released. Switching tabs or windows disarms. Use the physical motor-power E-stop for emergencies. Keyboard effort is PWM, not measured speed. Boom and bucket require separate arming. Hold their keys for continuous motion; release to stop. A lost keyboard heartbeat or USB connection stops all motors. Keep hardware end limits and load holding in place; no position feedback is fitted.</p>
+<pre id="details"></pre>
+</section>
+<section id="autonomous-panel" role="tabpanel" aria-labelledby="autonomous-tab" hidden>
+<h2>LiDAR autonomous navigation</h2>
+<p id="auto-state" aria-live="polite">Connect LiDAR to build the map</p>
+<div class="auto-actions"><button id="auto-map">Connect LiDAR / map</button><button id="auto-reset">New map at current position</button><button id="auto-stop" style="background:#ff786e">Stop ALL / disarm</button></div>
+<p class="map-help">Click a point on the map, including a grey area, to save a destination. You can also enter forward/left distances from the tracked rover position or the stopped starting origin. Destinations remain saved while positioning or a route is unavailable. The rover only moves along observed clear space with valid positioning.</p>
+<p id="lidar-status" role="status">LiDAR is not connected. Click Connect LiDAR / map.</p>
+<canvas id="lidar-map" width="720" height="720" aria-label="LiDAR planning map. Click to save a destination, including in unobserved areas."></canvas>
+<p class="legend"><span>⬤ Orange: rover / heading</span><span>✛ Blue: destination</span><span style="color:#8bddb4">Green: safe route / clearance</span><span>Grey: chassis / unobserved</span></p>
+<div><label>Forward (m) <input id="goal-forward" type="number" step="0.1" value="1.0"></label><label>Left (m) <input id="goal-left" type="number" step="0.1" value="0.0"></label><button id="auto-relative">Set relative destination</button></div>
+<p id="auto-goal">No destination selected</p>
+<button id="auto-start" disabled>Start autonomous navigation</button>
+<p id="auto-error" role="alert"></p>
+<p class="map-help">The rover navigates to the selected point and stops automatically. Keep this page open and focused. Switching control tabs, closing the page, Space / Escape, or a lost connection stops the trip. Brief LiDAR delays pause movement while tracking recovers; a persistent failure cancels the trip. Radio STOP/disarm takes priority. Use the physical power cutoff for emergencies.</p>
+<details><summary>Navigation details</summary><pre id="auto-details"></pre></details>
+</section>
+<script>
+const token='__TOKEN__', session=crypto.randomUUID(), held=new Set();
+let seq=0, stamp=null, localArmed=false, inFlight=false, pollBusy=false, status=null, startupClaimed=false;
+let activeTab='keyboard', autoBusy=false, autoBeatBusy=false, autoClientError='';
+let cachedMap=null,cachedMapId=null,cachedMapVersion='',paintedMapVersion=null;
+const gridCanvas=document.createElement('canvas'),gridContext=gridCanvas.getContext('2d');
+let generation=0, armPending=false, auxPending=false, armedAt=0, seenArmed=false, lastStatus=0;
+const notice=document.querySelector('#error');
+function paint(){for(const k of ['w','a','s','d','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
+async function post(op,extra={}){
+  if(stamp===null)throw Error('Waiting for connection');
+  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),450);
+  try{
+    const r=await fetch('/input',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({op,session,seq:++seq,stamp,keys:op==='stop'?[]:[...held],...extra}),signal:controller.signal});
+    const data=await r.json();if(!r.ok)throw Error(data.error||'Input rejected');
+  }finally{clearTimeout(timer)}
+}
+function stop(reason='Stopped. Release keys and click Arm to drive again.'){
+  startupClaimed=true;
+  autoClientError='';document.querySelector('#auto-error').textContent=reason;
+  generation++;localArmed=false;armPending=false;seenArmed=false;held.clear();paint();notice.textContent=reason;
+  // Stop may overtake a state request. Server sequence checks reject the older input.
+  post('stop').catch(()=>{});
+}
+async function sendState(){
+  if(inFlight||!localArmed||auxPending)return;
+  inFlight=true;
+  try{await post('state')}catch(e){stop('Connection lost or input rejected: '+e.message)}finally{inFlight=false}
+}
+document.querySelector('#arm').onclick=async()=>{
+  if(localArmed||armPending)return;
+  if(held.size||!document.hasFocus()||document.hidden){notice.textContent='Release all keys and focus this window before arming.';return}
+  const attempt=++generation;armPending=true;
+  try{await post('arm');if(generation===attempt){localArmed=true;seenArmed=false;armedAt=performance.now();notice.textContent='Arming…'}}
+  catch(e){notice.textContent=e.message}finally{if(generation===attempt)armPending=false}
+};
+document.querySelector('#aux').onclick=async()=>{
+  if(!localArmed||auxPending||!status?.ready)return;
+  if(!document.hasFocus()||document.hidden){stop('Focus this window before arming excavator.');return}
+  const disarm=Boolean(status.implements_armed);
+  if(!disarm&&held.size){notice.textContent='Release all keys before arming excavator.';return}
+  auxPending=true;
+  try{
+    while(inFlight)await new Promise(resolve=>setTimeout(resolve,5));
+    if(!localArmed)return;
+    await post(disarm?'disarm_implements':'arm_implements');notice.textContent=disarm?'Excavator stopped.':'Excavator arming…'
+  }
+  catch(e){notice.textContent=e.message}finally{auxPending=false}
+};
+document.querySelector('#stop').onclick=()=>stop();
+const movement={KeyW:'w',KeyA:'a',KeyS:'s',KeyD:'d',KeyI:'i',KeyK:'k',KeyJ:'j',KeyL:'l'};
+window.addEventListener('keydown',e=>{
+  if(['Space','Escape'].includes(e.code)){e.preventDefault();if(!e.repeat)stop();return}
+  if(activeTab!=='keyboard'||e.target.matches('input,textarea,select'))return;
+  if(e.code==='KeyR'){e.preventDefault();if(e.ctrlKey||e.metaKey||e.altKey){stop();return}if(!e.repeat)document.querySelector('#aux').click();return}
+  const k=movement[e.code];if(!k)return;e.preventDefault();
+  if(e.ctrlKey||e.metaKey||e.altKey){stop();return}
+  held.add(k);paint();sendState();
+});
+window.addEventListener('keyup',e=>{const k=movement[e.code];if(k){e.preventDefault();held.delete(k);paint();sendState()}});
+window.addEventListener('blur',()=>stop('Window lost focus. Click Arm when ready.'));
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop('Tab hidden. Click Arm when ready.')});
+window.addEventListener('pagehide',()=>stop());
+async function refresh(){
+  if(pollBusy)return;pollBusy=true;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),450);
+  try{
+    const r=await fetch('/status?map_version='+encodeURIComponent(cachedMapVersion),{signal:controller.signal});if(!r.ok)throw Error('Status unavailable');
+    status=await r.json();stamp=status.server_time;lastStatus=performance.now();
+    const a=status.autonomy;
+    if(a){
+      if(a.map_id!==cachedMapId){cachedMap=null;cachedMapVersion='';cachedMapId=a.map_id;paintedMapVersion=null}
+      if(Object.hasOwn(a,'map')){cachedMap=a.map;cachedMapVersion=a.map_version||''}
+      else if(cachedMap&&a.map_version===cachedMapVersion)a.map=cachedMap;
+    }
+    document.getElementById('controller-status').textContent=status.controller_error||'';
+    renderAutonomy(status.autonomy||{});
+    if(status.startup_armed&&status.ready&&status.implements_ready&&!startupClaimed&&!localArmed&&!armPending&&activeTab==='keyboard'&&document.hasFocus()&&!document.hidden&&!held.size){
+      startupClaimed=true;
+      document.querySelector('#arm').click();
+    }
+    document.querySelector('#state').textContent=`${status.state||'STARTING'} · ESP32 ${status.mode_name||'UNKNOWN'}`;
+    document.querySelector('#details').textContent=JSON.stringify({wheel_pwm:status.wheel_pwm,boom_command:status.boom_command,bucket_command:status.bucket_command,boom_output_pwm:status.boom_output_pwm,bucket_output_pwm:status.bucket_output_pwm,effort:status.effort,fault:status.fault,telemetry_fresh:status.telemetry_fresh,rc:status.rc},null,2);
+    document.querySelector('#output-status').textContent=`ESP32 PWM readback · boom: ${status.boom_output_pwm??'unavailable'} · bucket: ${status.bucket_output_pwm??'unavailable'}`;
+    document.querySelector('#aux').disabled=!localArmed||!status.ready||!status.implements_enabled||auxPending;
+    document.querySelector('#aux').textContent=status.implements_armed?'Disarm excavator (R)':'Arm excavator (R)';
+    const limits=[];if(status.implement_limits&1)limits.push('Boom limit: release I/K');if(status.implement_limits&2)limits.push('Bucket limit: release J/L');
+    document.querySelector('#aux-status').textContent=(status.implements_ready?'Excavator ARMED':status.implements_armed?'Excavator ARMING':status.implements_enabled?'Excavator disarmed':'Excavator unavailable: check firmware')+(limits.length?' · '+limits.join(' · '):'');
+    if(localArmed){
+      if(status.armed)seenArmed=true;
+      if(!status.telemetry_fresh || (!status.armed&&(seenArmed||performance.now()-armedAt>1000)))stop(status.error||'Controller disarmed. Click Arm when ready.');
+      else if(status.ready)notice.textContent=status.implements_ready?'WASD drive · I/K boom · J/L bucket · Space stops ALL':'Keyboard active. Hold WASD to drive. Arm excavator separately for I/K and J/L.';
+    }else if(!armPending)notice.textContent=status.error||'Release keys and click Arm.';
+  }catch(e){if(localArmed||armPending||status?.autonomy?.active)stop('Dashboard connection lost. Reconnect and re-arm.');document.querySelector('#state').textContent='Disconnected'}
+  finally{clearTimeout(timer);pollBusy=false}
+}
+setInterval(()=>{if((localArmed||status?.autonomy?.active)&&performance.now()-lastStatus>300)stop('Status heartbeat lost. Re-arm when connected.');sendState()},50);
+
+function switchTab(tab){
+  if(activeTab===tab)return;
+  stop('Control tab changed. All motors disarmed.');activeTab=tab;
+  for(const name of ['keyboard','autonomous']){
+    document.getElementById(name+'-panel').hidden=name!==tab;
+    document.getElementById(name+'-tab').setAttribute('aria-selected',String(name===tab));
+  }
+}
+document.getElementById('keyboard-tab').onclick=()=>switchTab('keyboard');
+document.getElementById('autonomous-tab').onclick=()=>switchTab('autonomous');
+async function autoAction(op,extra={}){
+  if(autoBusy)return;autoBusy=true;
+  try{await post(op,extra);autoClientError='';document.getElementById('auto-error').textContent=''}
+  catch(e){autoClientError=e.message;document.getElementById('auto-error').textContent=e.message}
+  finally{autoBusy=false}
+}
+document.getElementById('auto-map').onclick=()=>autoAction('auto_map');
+document.getElementById('auto-reset').onclick=()=>autoAction('auto_reset');
+document.getElementById('auto-stop').onclick=()=>stop('Autonomous navigation stopped.');
+document.getElementById('auto-start').onclick=()=>autoAction('auto_start',{map_id:status?.autonomy?.map_id});
+document.getElementById('auto-relative').onclick=()=>{
+  const x=Number(document.getElementById('goal-forward').value), y=Number(document.getElementById('goal-left').value);
+  if(!Number.isFinite(x)||!Number.isFinite(y)){document.getElementById('auto-error').textContent='Enter finite distances in metres.';return}
+  autoAction('auto_goal',{frame:'relative',x,y,map_id:status?.autonomy?.map_id});
+};
+document.getElementById('lidar-map').onclick=e=>{
+  const a=status?.autonomy,m=a?.map;if(!m||a.active)return;
+  const rect=e.currentTarget.getBoundingClientRect();
+  const x=m.origin+(e.clientX-rect.left)/rect.width*m.n*m.resolution;
+  const y=m.origin+(1-(e.clientY-rect.top)/rect.height)*m.n*m.resolution;
+  autoAction('auto_goal',{frame:'map',x,y,map_id:a.map_id});
+};
+function renderAutonomy(a){
+  const el=id=>document.getElementById(id),p=a.pose,goal=a.selected_goal;
+  const maximumAge=a.maximum_age_s||.35;
+  const fresh=Boolean(a.ready)&&status.server_time-a.computed<=maximumAge&&status.server_time-a.scan_received<=maximumAge;
+  el('auto-state').textContent=a.active?(a.waiting_for_route?'Waiting for route · rover stopped':a.navigation_hold?'Waiting for fresh LiDAR · rover stopped':'Navigating autonomously'):a.notice==='Destination reached'?'Destination reached · rover stopped':a.state||'Connect LiDAR to build the map';
+  el('auto-start').disabled=a.active||a.origin_reference_valid===false||a.selection_pending||!fresh||!a.reachable||!goal||!a.hardware_confirmed||status.mode_name!=='STOP';
+  el('auto-map').textContent=a.state==='FAULT'?'Reconnect LiDAR / map':'Connect LiDAR / map';
+  for(const id of ['auto-map','auto-reset'])el(id).disabled=Boolean(a.active);
+  for(const id of ['auto-relative','goal-forward','goal-left'])el(id).disabled=Boolean(a.active)||a.can_set_relative===false;
+  el('auto-error').textContent=autoClientError||a.hold_reason||a.error||a.notice||'';
+  const pending={WAIT_LOCALIZATION:'saved · waiting for positioning features',WAIT_ORIGIN:'saved · reset the stopped origin',PLANNING:'saved · checking route',WAIT_ROUTE:'saved · waiting for observed route'};
+  const goalMessage=pending[a.goal_status]||(a.reachable?(a.goal_reachable===false?'observed route toward destination':'safe route ready'):'saved · waiting for route');
+  el('auto-goal').textContent=goal?`Destination: map (${goal[0].toFixed(2)}, ${goal[1].toFixed(2)}) m`+(p&&fresh?` · remaining ${Math.hypot(goal[0]-p[0],goal[1]-p[1]).toFixed(2)} m`:'')+' · '+goalMessage:'No destination selected';
+  el('auto-start').title=goal?goalMessage:'Select a destination first';
+  if(a.ready&&!a.hardware_confirmed&&!a.notice&&!autoClientError)el('auto-error').textContent='Mapping ready. Verify physical settings and set hardware_confirmed in the Pi configuration before driving.';
+  const age=a.scan_age_s==null?'no scan':`${a.scan_age_s.toFixed(2)} s / max ${a.maximum_age_s} s`;
+  el('lidar-status').textContent=(a.error?a.error+' · ':'')+(a.lidar_port?`${a.scan_points||0} points / need ${a.required_points} · age ${age} · largest gap ${a.scan_max_gap_deg==null?'unknown':a.scan_max_gap_deg.toFixed(1)+'°'} (no coverage cutoff) · ${a.lidar_port}`:'Click Connect LiDAR / map to start receiving scans.');
+  const {map,scan_preview,...details}=a;el('auto-details').textContent=JSON.stringify(details,null,2);
+  if(activeTab!=='autonomous')return;
+  const canvas=el('lidar-map'),g=canvas.getContext('2d'),size=canvas.width;
+  g.fillStyle='#26384a';g.fillRect(0,0,size,size);
+  if(!map){
+    g.fillStyle='#b3c4d4';g.font='18px system-ui';
+    if(scan_preview?.length){
+      const scale=size/(2*(a.preview_range_m||6));
+      g.fillText('Live scanner view · navigation not ready',20,34);
+      g.fillStyle='#8bddb4';for(const q of scan_preview)g.fillRect(size/2-q[1]*scale-2,size/2-q[0]*scale-2,4,4);
+      g.fillStyle='#87939f';g.fillRect(size/2-(a.body_width_m||.5)*scale/2,size/2-(a.body_length_m||.6)*scale/2,(a.body_width_m||.5)*scale,(a.body_length_m||.6)*scale);
+      for(const q of a.frame_points||[])g.fillRect(size/2-q[1]*scale-2,size/2-q[0]*scale-2,4,4);
+      g.fillStyle='#ee8e40';g.beginPath();g.arc(size/2,size/2,7,0,2*Math.PI);g.fill();
+      g.fillText('Rover forward ↑',20,size-16);
+    }else g.fillText(a.state==='FAULT'?'LiDAR unavailable · see the error above':a.state==='WAIT_SCAN'?'Waiting for LiDAR returns…':'Click Connect LiDAR / map',20,44);
+    return
+  }
+  const k=size/map.n;
+  if(!a.map_version||paintedMapVersion!==a.map_version){
+    gridCanvas.width=gridCanvas.height=map.n;
+    const pixels=gridContext.createImageData(map.n,map.n),colors=[[83,103,121],[216,229,236],[17,25,35],[186,217,202]];
+    for(let y=0;y<map.n;y++)for(let x=0;x<map.n;x++){
+      const i=y*map.n+x,v=map.cells[i],color=colors[v===2?2:map.allowed[i]?3:v===1?1:0],j=((map.n-1-y)*map.n+x)*4;
+      pixels.data[j]=color[0];pixels.data[j+1]=color[1];pixels.data[j+2]=color[2];pixels.data[j+3]=255;
+    }
+    gridContext.putImageData(pixels,0,0);paintedMapVersion=a.map_version;
+  }
+  g.imageSmoothingEnabled=false;g.drawImage(gridCanvas,0,0,size,size);
+  const xy=q=>[(q[0]-map.origin)/map.resolution*k,size-(q[1]-map.origin)/map.resolution*k];
+  g.strokeStyle='#208461';g.lineWidth=3;g.beginPath();(a.path||[]).forEach((q,i)=>{const z=xy(q);i?g.lineTo(...z):g.moveTo(...z)});g.stroke();
+  if(goal){const z=xy(goal);g.strokeStyle='#1674df';g.lineWidth=3;g.beginPath();g.arc(...z,9,0,2*Math.PI);g.moveTo(z[0]-15,z[1]);g.lineTo(z[0]+15,z[1]);g.moveTo(z[0],z[1]-15);g.lineTo(z[0],z[1]+15);g.stroke()}
+  if(p){const z=xy(p),metres=k/map.resolution;g.save();g.translate(...z);g.rotate(-p[2]);g.fillStyle='#87939f';g.fillRect(-(a.body_length_m||.6)*metres/2,-(a.body_width_m||.5)*metres/2,(a.body_length_m||.6)*metres,(a.body_width_m||.5)*metres);g.restore();g.fillStyle='#ee8e40';g.beginPath();g.arc(...z,7,0,2*Math.PI);g.fill();g.strokeStyle='#ee8e40';g.lineWidth=4;g.beginPath();g.moveTo(...z);g.lineTo(z[0]+24*Math.cos(p[2]),z[1]-24*Math.sin(p[2]));g.stroke()}
+  g.fillStyle='#111923';g.font='16px system-ui';g.fillText(a.ready?'Map +X →   +Y ↑':a.localized?'Last map · waiting for positioning':'Planning map · stopped origin · waiting for positioning',12,size-14);
+}
+setInterval(async()=>{
+  if(!status?.autonomy?.active||autoBeatBusy)return;
+  autoBeatBusy=true;
+  try{await post('auto_heartbeat')}catch(e){stop('Autonomous connection lost.')}finally{autoBeatBusy=false}
+},100);
+setInterval(refresh,100);refresh();
+</script>
+</html>

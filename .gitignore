@@ -1,21 +1,23 @@
-# Python artifacts
+.tools/
+build/
 __pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
+*.pyc
+.venv/
+raspberry_pi/config.json
+maps/
+mission.jsonl
+core
+lidar_maps/
+raspberry_pi/config.dual.json
+raspberry_pi/config.wheel-test.json
 
-# Virtual Environment
+# Additional local/runtime artifacts
+codex_start
+*.log
 venv/
 env/
 ENV/
-
-# Debug and runtime artifacts
 debug_frames/
-*.log
 .DS_Store
 .idea/
 .vscode/
-
-# Route outputs (can be generated at runtime)
-# best_route.json

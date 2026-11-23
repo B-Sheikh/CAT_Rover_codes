@@ -1,0 +1,176 @@
+"""LiDAR-only pose estimation and actual USB command interlocks."""
+import math
+import unittest
+from unittest.mock import Mock
+
+from test_core import config
+from lidar import Scan
+from lidar_navigation import LidarOdometry, LidarMission, UsbDrive, wheel_pwm
+from protocol import Telemetry
+from simulate import scene_scan
+
+
+class LidarNavigationTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = config()
+        self.cfg['lidar_angle_sign'] = 1
+
+    def test_pose_from_scans_without_encoders(self):
+        odom = LidarOdometry(self.cfg)
+        truth = (0., 0., 0.)
+        for i in range(12):
+            truth = (i*.008, i*.002, i*.004)
+            self.assertTrue(odom.update(scene_scan(truth, self.cfg, i*.1, []), i*.1))
+        self.assertLess(math.dist(truth[:2], odom.pose[:2]), .012)
+        self.assertLess(abs(truth[2]-odom.pose[2]), .005)
+        self.assertFalse(odom.update(odom.previous, 1.15))
+
+    def test_tracking_stale_gap_and_motion_jump(self):
+        for kind in ('stale', 'gap', 'jump'):
+            odom = LidarOdometry(self.cfg)
+            odom.update(scene_scan((0, 0, 0), self.cfg, 0, []), 0)
+            stamp = .8 if kind == 'gap' else .1
+            pose = (.18, 0, 0) if kind == 'jump' else (0, 0, 0)
+            scan = scene_scan(pose, self.cfg, stamp, [])
+            with self.assertRaises(RuntimeError, msg=kind):
+                odom.update(scan, 1 if kind == 'stale' else stamp)
+
+    def test_skipped_revolution_can_register_without_accepting_an_old_input_scan(self):
+        odom=LidarOdometry(self.cfg)
+        odom.update(scene_scan((0,0,0),self.cfg,0,[]),0)
+        self.assertTrue(odom.update(scene_scan((.04,0,0),self.cfg,.5,[]),.55))
+        self.assertLess(abs(odom.pose[0]-.04),.015)
+        with self.assertRaises(RuntimeError):
+            odom.update(scene_scan((.04,0,0),self.cfg,.6,[]),1.1)
+
+    def test_degenerate_geometry_stops_before_arming(self):
+        # Two parallel walls cannot establish longitudinal motion.
+        points = tuple((i*.02, y) for y in (-1., 1.) for i in range(-100, 101))
+        with self.assertRaisesRegex(RuntimeError, 'Unobservable'):
+            LidarOdometry(self.cfg).update(Scan(points, 0, 1), 0)
+
+    def test_mission_monitor_obstacle_and_station(self):
+        mission = LidarMission(self.cfg)
+        scan = scene_scan((0, 0, 0), self.cfg, 0, [])
+        self.assertEqual(mission.step(scan, 0), (0, 0))
+        self.assertEqual(mission.state, 'MONITOR')
+        mission.cfg['waypoints'] = [[0, 0]]
+        self.assertEqual(mission.step(scan, .1, True), (0, 0))
+        self.assertTrue(mission.waiting)
+        mission.confirm()
+        self.assertTrue(mission.complete)
+        self.assertEqual(mission.step(scan, .15, True), (0, 0))
+        mission = LidarMission(self.cfg)
+        mission.cfg['waypoints'] = [[2, 0]]
+        # A close isolated obstacle vetoes forward movement, even with valid scan matching.
+        scan = scene_scan((0, 0, 0), self.cfg, 0, [(0.6, 0, .1)])
+        self.assertEqual(mission.step(scan, 0, True), (0, 0))
+        self.assertIn(mission.state, ('BLOCKED', 'NO_PATH'))
+
+    def test_pwm_sign_bound_and_zero(self):
+        self.assertEqual(wheel_pwm(0, 0, self.cfg), (0, 0))
+        self.assertEqual(wheel_pwm(-1, 1, self.cfg), (-64, 64))
+        left, right = wheel_pwm(.05, .1, self.cfg)
+        self.assertGreater(right, left)
+        self.assertGreater(left, 0)
+
+    def packet(self, ms=100, mode=0, epoch=1, fault=2, received=0):
+        return Telemetry(ms, epoch, mode, fault, (0,)*4, (0,)*4, received)
+
+    def ready_drive(self):
+        drive, link = UsbDrive(), Mock()
+        drive.tick(link, self.packet(), 0, (64, 64))
+        link.request_mode.assert_called_once()
+        link.send_keyboard.assert_not_called()
+        pkt = self.packet(200, 3, 2, 0, .1)
+        drive.tick(link, pkt, .1, (64, 64))
+        link.send_keyboard.assert_called_with(pkt, 0, 0)
+        return drive, link
+
+    def test_usb_zero_handshake_and_motion(self):
+        drive, link = self.ready_drive()
+        pkt = self.packet(450, 3, 2, 0, .35)
+        drive.tick(link, pkt, .35, (-32, 32))
+        link.send_keyboard.assert_called_with(pkt, -32, 32)
+
+    def test_usb_receiver_stop_reset_fault_epoch_and_stale(self):
+        packets = [self.packet(450, 0, 3, 0, .35),
+                   self.packet(450, 1, 3, 0, .35),
+                   self.packet(10, 3, 2, 0, .35),
+                   self.packet(450, 3, 2, 8, .35),
+                   self.packet(450, 3, 3, 0, .35),
+                   self.packet(450, 3, 2, 0, 0)]
+        for pkt in packets:
+            drive, link = self.ready_drive()
+            link.reset_mock()
+            with self.assertRaises(RuntimeError):
+                drive.tick(link, pkt, .35, (64, 64))
+            link.send_keyboard.assert_not_called()
+            link.request_mode.assert_not_called()
+
+    def test_config_rejects_invalid_pwm(self):
+        from config import validate
+        for value in (0, 256, True, float('nan')):
+            self.cfg['lidar_drive_max_pwm'] = value
+            with self.assertRaises(ValueError):
+                validate(self.cfg)
+
+
+class RunnerCleanupTests(unittest.TestCase):
+    def test_tracking_failure_stops_before_closing_usb(self):
+        import tempfile
+        import time
+        from unittest.mock import patch, call
+        import autonomous_drive
+        cfg = config()
+        cfg['hardware_confirmed'] = True
+        pkt = Telemetry(100, 2, 3, 0, (0,)*4, (0,)*4, time.monotonic())
+        link = Mock(error=None, latest=pkt)
+        link.get.return_value = pkt
+        sensor = Mock()
+        sensor.get.side_effect = lambda: Scan(tuple((2., 0.) for _ in range(360)), time.monotonic(), 1)
+        mission = Mock(complete=False, waiting=False, waypoint=0, state='FOLLOW', path=[])
+        mission.odom.pose = (0., 0., 0.)
+        mission.odom.match = None
+        mission.odom.previous = object()
+        mission.step.side_effect = [(32, 32), RuntimeError('Tracking failed')]
+        drive = Mock()
+        drive.tick.side_effect = lambda transport, p, now, pwm: transport.send_keyboard(p, *pwm)
+        with tempfile.TemporaryDirectory() as maps, \
+                patch('sys.argv', ['autonomous_drive.py', '--arm', '--maps', maps]), \
+                patch.object(autonomous_drive, 'load_config', return_value=cfg), \
+                patch.object(autonomous_drive, 'Lidar', return_value=sensor), \
+                patch.object(autonomous_drive, 'SerialLink', return_value=link), \
+                patch.object(autonomous_drive, 'LidarMission', return_value=mission), \
+                patch.object(autonomous_drive, 'UsbDrive', return_value=drive), \
+                patch.object(autonomous_drive, 'save_checkpoint'), \
+                patch.object(autonomous_drive.signal, 'signal'):
+            with self.assertRaisesRegex(RuntimeError, 'Tracking failed'):
+                autonomous_drive.main()
+        self.assertEqual(link.method_calls, [call.get(), call.send_keyboard(pkt, 32, 32),
+                                            call.get(), call.send_keyboard(pkt),
+                                            call.request_mode(pkt, 0), call.close()])
+        sensor.close.assert_called_once()
+
+    def test_monitor_never_opens_motor_controller(self):
+        import tempfile
+        import time
+        from unittest.mock import patch
+        import autonomous_drive
+        cfg = config()
+        sensor = Mock()
+        sensor.get.side_effect = lambda: Scan(tuple((2., 0.) for _ in range(360)), time.monotonic(), 1)
+        mission = Mock()
+        mission.odom.pose = (0., 0., 0.)
+        mission.odom.previous = object()
+        mission.step.side_effect = RuntimeError('Tracking failed')
+        with tempfile.TemporaryDirectory() as maps, \
+                patch('sys.argv', ['autonomous_drive.py', '--monitor', '--maps', maps]), \
+                patch.object(autonomous_drive, 'load_config', return_value=cfg), \
+                patch.object(autonomous_drive, 'Lidar', return_value=sensor), \
+                patch.object(autonomous_drive, 'SerialLink') as serial, \
+                patch.object(autonomous_drive, 'LidarMission', return_value=mission), \
+                patch.object(autonomous_drive.signal, 'signal'):
+            with self.assertRaisesRegex(RuntimeError, 'Tracking failed'):
+                autonomous_drive.main()
+            serial.assert_not_called()

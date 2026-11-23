@@ -1,0 +1,306 @@
+"""Rectangular chassis planning in SE(2); missing LiDAR sectors remain unknown."""
+import heapq
+import math
+import time
+import numpy as np
+from navigation import Grid, ray_cells, wrap
+
+
+class FootprintGrid(Grid):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.pose = (0., 0., 0.)
+        self.masks = {}
+        self.clear_observations=np.zeros_like(self.free,dtype=np.uint8)
+        # World-coordinate bounds of measured hits inside each occupied cell.
+        # Cells created without hit geometry retain the conservative cell test.
+        self.hit_bounds=np.full((*self.free.shape,4),np.nan)
+
+    def offsets(self, angles):
+        # A half-cell diagonal covers occupancy quantization at all headings.
+        q = self.res/math.sqrt(2)
+        half_l, half_w = self.cfg['body_length_m']/2, self.cfg['body_width_m']/2
+        margin = self.cfg['margin_m']
+        size = math.ceil((math.hypot(half_l, half_w)+margin+q)/self.res)
+        yy, xx = np.mgrid[-size:size+1, -size:size+1]
+        inner = np.zeros(xx.shape, bool)
+        outer = np.zeros(xx.shape, bool)
+        for angle in angles:
+            co, si = math.cos(angle), math.sin(angle)
+            x, y = (xx*co+yy*si)*self.res, (-xx*si+yy*co)*self.res
+            inner |= (abs(x) <= half_l+q) & (abs(y) <= half_w+q)
+            outer |= (abs(x) <= half_l+margin+q) & (abs(y) <= half_w+margin+q)
+        return (xx[inner], yy[inner]), (xx[outer], yy[outer])
+
+    def state_masks(self, heading, turn=0):
+        key = heading, turn
+        if key not in self.masks:
+            angles = [heading*math.pi/4 + turn*math.pi/4*t/9 for t in range(10)] if turn else [heading*math.pi/4]
+            self.masks[key] = self.offsets(angles)
+        return self.masks[key]
+
+    def masks_clear(self, cell, masks):
+        inner, outer = masks
+        ix, iy = inner[0]+cell[0], inner[1]+cell[1]
+        ox, oy = outer[0]+cell[0], outer[1]+cell[1]
+        if (ix.min() < 0 or iy.min() < 0 or ix.max() >= self.n or iy.max() >= self.n
+                or ox.min() < 0 or oy.min() < 0 or ox.max() >= self.n or oy.max() >= self.n):
+            return False
+        # Unknown space under the actual chassis is blocked. The extra clearance
+        # margin checks observed obstacles, rather than inventing a blind-sector wall.
+        return bool(self.free[iy, ix].all() and not self.occupied[oy, ox].any())
+
+    def pose_clear(self, pose):
+        x, y, yaw = pose
+        q = self.res/math.sqrt(2)
+        hl, hw = self.cfg['body_length_m']/2, self.cfg['body_width_m']/2
+        margin = self.cfg['margin_m']
+        radius = math.hypot(hl+margin, hw+margin)+q
+        lo = self.cell(x-radius, y-radius)
+        hi = self.cell(x+radius, y+radius)
+        # Only inspect actual footprint cells; bounding-circle corners may leave the map.
+        xs = np.arange(lo[0], hi[0]+1)
+        ys = np.arange(lo[1], hi[1]+1)
+        xx, yy = np.meshgrid(xs, ys)
+        wx = self.origin+(xx+.5)*self.res-x
+        wy = self.origin+(yy+.5)*self.res-y
+        co, si = math.cos(yaw), math.sin(yaw)
+        bx, by = co*wx+si*wy, -si*wx+co*wy
+        inner = (abs(bx) <= hl+q) & (abs(by) <= hw+q)
+        outer = (abs(bx) <= hl+margin+q) & (abs(by) <= hw+margin+q)
+        inside = (xx >= 0) & (yy >= 0) & (xx < self.n) & (yy < self.n)
+        if (outer & ~inside).any():
+            return False
+        if not self.free[yy[inner], xx[inner]].all():return False
+        ox,oy=xx[outer],yy[outer]
+        occupied=self.occupied[oy,ox]
+        if not occupied.any():return True
+        bounds=self.hit_bounds[oy[occupied],ox[occupied]]
+        if not np.isfinite(bounds).all():return False
+        cx=(bounds[:,0]+bounds[:,2])/2-x
+        cy=(bounds[:,1]+bounds[:,3])/2-y
+        hx=(bounds[:,2]-bounds[:,0])/2
+        hy=(bounds[:,3]-bounds[:,1])/2
+        # A rotated bounding box encloses every actual return in the cell.
+        # Margin remains in force; quantization padding is unnecessary here.
+        bx=co*cx+si*cy;by=-si*cx+co*cy
+        ex=abs(co)*hx+abs(si)*hy;ey=abs(si)*hx+abs(co)*hy
+        return not bool(((abs(bx)<=hl+margin+ex)&(abs(by)<=hw+margin+ey)).any())
+
+    def update(self, pose, scan):
+        self.pose = pose
+        x, y, yaw = pose
+        co, si = math.cos(yaw), math.sin(yaw)
+        lx, ly = self.cfg['lidar_x_m'], self.cfg['lidar_y_m']
+        start = self.cell(x+co*lx-si*ly, y+si*lx+co*ly)
+        if not self.inside(start):
+            raise RuntimeError('Rover outside configured map')
+        seen_free=np.zeros_like(self.free)
+        hits=np.zeros_like(self.free)
+        for px, py in scan.points:
+            wx,wy=x+co*px-si*py,y+si*px+co*py
+            end = self.cell(wx,wy)
+            if self.inside(end):
+                cx,cy=end;b=self.hit_bounds[cy,cx]
+                if not np.isfinite(b).all():self.hit_bounds[cy,cx]=(wx,wy,wx,wy)
+                else:self.hit_bounds[cy,cx]=(min(b[0],wx),min(b[1],wy),max(b[2],wx),max(b[3],wy))
+            for cell in ray_cells(start, end):
+                if self.inside(cell):
+                    if cell == end:
+                        hits[cell[1], cell[0]] = True
+                    else:
+                        seen_free[cell[1], cell[0]] = True
+        # A hit wins over crossing rays within the same revolution. Clear an old
+        # hit only after three consecutive revolutions explicitly see through it;
+        # unseen/blind cells never age into free space. Count scans, not rays.
+        clear=seen_free & ~hits
+        self.clear_observations[~clear]=0
+        self.clear_observations[clear]=np.minimum(self.clear_observations[clear]+1,3)
+        cleared=self.clear_observations>=3
+        self.occupied[cleared]=False
+        self.hit_bounds[cleared]=np.nan
+        self.occupied[hits]=True
+        self.free[clear]=True
+        # The chassis itself certifies only its present rectangular footprint.
+        radius = math.hypot(self.cfg['body_length_m'], self.cfg['body_width_m'])/2+self.res
+        lo, hi = self.cell(x-radius, y-radius), self.cell(x+radius, y+radius)
+        for cy in range(max(0, lo[1]), min(self.n, hi[1]+1)):
+            for cx in range(max(0, lo[0]), min(self.n, hi[0]+1)):
+                wx, wy = self.world((cx, cy))
+                bx, by = co*(wx-x)+si*(wy-y), -si*(wx-x)+co*(wy-y)
+                if (abs(bx) <= self.cfg['body_length_m']/2+self.res/math.sqrt(2)
+                        and abs(by) <= self.cfg['body_width_m']/2+self.res/math.sqrt(2)):
+                    self.free[cy, cx] = True
+        self.inflate()
+
+    def allowed_for_masks(self, masks, bounds=None):
+        x0,y0,x1,y1 = bounds or (0,0,self.n,self.n)
+        blocked = np.zeros((y1-y0,x1-x0), dtype=bool)
+        for source, offsets in ((~self.free,masks[0]),(self.occupied,masks[1])):
+            padding = int(max(abs(offsets[0]).max(),abs(offsets[1]).max()))
+            padded = np.pad(source,padding,constant_values=True)
+            for dx,dy in zip(*offsets):
+                blocked |= padded[padding+y0+dy:padding+y1+dy,
+                                  padding+x0+dx:padding+x1+dx]
+        return ~blocked
+
+    def inflate(self):
+        self.allowed = self.allowed_for_masks(self.offsets([self.pose[2]]))
+
+    def plan(self, pose, goal):
+        self.plan_reason='SEARCHING'
+        start,finish = self.cell(*pose[:2]),self.cell(*goal)
+        if not self.inside(finish):
+            self.plan_reason='GOAL_OUTSIDE_MAP'
+            raise ValueError('Goal outside map bounds')
+        if not self.pose_clear(pose):
+            self.plan_reason='CURRENT_FOOTPRINT_NOT_CLEAR'
+            return []
+        def straight_prefix(reason):
+            # Move out of a tight turning position without cutting a corner.
+            # Only accept forward observed travel that makes goal progress.
+            endpoint=None
+            for d in np.arange(self.res/2,.5+self.res/4,self.res/2):
+                p=(pose[0]+d*math.cos(pose[2]),pose[1]+d*math.sin(pose[2]),pose[2])
+                if not self.pose_clear(p):break
+                if math.dist(p[:2],goal)<math.dist(pose[:2],goal)-.10:endpoint=p[:2]
+            if endpoint:
+                self.plan_reason='STRAIGHT_CLEARANCE_PREFIX'
+                return [tuple(pose[:2]),tuple(endpoint)]
+            self.plan_reason=reason
+            return []
+        # Prefer a continuously checked segment to cell-centre steering jitter.
+        distance=math.dist(pose[:2],goal)
+        bearing=math.atan2(goal[1]-pose[1],goal[0]-pose[0])
+        turn=wrap(bearing-pose[2])
+        if abs(turn)<=math.radians(40):
+            angles=max(1,math.ceil(abs(turn)/math.radians(5)))
+            aligned=all(self.pose_clear((pose[0],pose[1],pose[2]+turn*i/angles))
+                        for i in range(angles+1))
+            steps=max(1,math.ceil(distance/(self.res/2)))
+            if aligned and all(self.pose_clear((pose[0]+(goal[0]-pose[0])*i/steps,
+                                               pose[1]+(goal[1]-pose[1])*i/steps,bearing))
+                               for i in range(steps+1)):
+                self.plan_reason='DIRECT_ROUTE'
+                return [tuple(pose[:2]),tuple(goal)]
+        nearest=round(pose[2]/(math.pi/4))%8
+        roots=[]
+        for heading in (nearest,(nearest-1)%8,(nearest+1)%8):
+            if not self.masks_clear(start,self.state_masks(heading)):
+                continue
+            delta=wrap(heading*math.pi/4-pose[2])
+            steps=max(1,math.ceil(abs(delta)/math.radians(5)))
+            if all(self.pose_clear((pose[0],pose[1],pose[2]+delta*i/steps)) for i in range(steps+1)):
+                roots.append(((*start,heading),abs(delta)/(math.pi/4)*.15))
+        if not roots:
+            return straight_prefix('NO_SAFE_START_HEADING')
+        root=roots[0][0]
+        deadline=time.monotonic()+.12
+        pad=math.ceil(1./self.res)
+        near=(max(0,min(start[0],finish[0])-pad),max(0,min(start[1],finish[1])-pad),
+              min(self.n,max(start[0],finish[0])+pad+1),min(self.n,max(start[1],finish[1])+pad+1))
+        full=(0,0,self.n,self.n)
+        directions=((1,0),(1,1),(0,1),(-1,1),(-1,0),(-1,-1),(0,-1),(1,-1))
+        heuristic=lambda state:math.hypot(state[0]-finish[0],state[1]-finish[1])*self.res
+        best_node=root
+        best_parents={root:None}
+        best_distance=heuristic(root)
+        def reconstruct(node,parents):
+            path=[]
+            while node is not None:
+                point=self.world(node[:2])
+                if not path or point!=path[-1]:path.append(point)
+                node=parents[node]
+            return list(reversed(path))
+        def partial(reason='NO_CONNECTED_OBSERVED_ROUTE'):
+            if (heuristic(root)-best_distance)>=.25:
+                self.plan_reason='OBSERVED_PREFIX'
+                return reconstruct(best_node,best_parents)
+            return straight_prefix(reason)
+        # Vectorized clearance maps replace thousands of repeated footprint-array
+        # queries. Search near the route first, then widen while budget remains.
+        for bounds in (near,full) if near!=full else (full,):
+            x0,y0,x1,y1=bounds
+            clearance={}
+            def clear(x,y,h,turn=0):
+                if not x0<=x<x1 or not y0<=y<y1:
+                    return False
+                key=(h,0) if not turn else ((h if turn>0 else (h-1)%8),1)
+                if key not in clearance:
+                    clearance[key]=self.allowed_for_masks(self.state_masks(*key),bounds)
+                return bool(clearance[key][y-y0,x-x0])
+            costs={node:cost for node,cost in roots}
+            parents={node:None for node,_ in roots}
+            queue=[(cost+heuristic(node),cost,node) for node,cost in roots]
+            heapq.heapify(queue)
+            expanded=0
+            while queue:
+                expanded+=1
+                if expanded%32==0 and time.monotonic()>deadline:
+                    return partial('SEARCH_BUDGET_NO_PROGRESS')
+                _,cost,node=heapq.heappop(queue)
+                if cost!=costs[node]:
+                    continue
+                x,y,h=node
+                if (x,y)==finish:
+                    self.plan_reason='ROUTE_READY'
+                    return reconstruct(node,parents)
+                if heuristic(node)<best_distance:
+                    best_node,best_parents,best_distance=node,parents,heuristic(node)
+                neighbors=[]
+                dx,dy=directions[h]
+                nx,ny=x+dx,y+dy
+                if clear(nx,ny,h) and (not dx or not dy or clear(nx,y,h) and clear(x,ny,h)):
+                    neighbors.append(((nx,ny,h),math.hypot(dx,dy)*self.res))
+                for turn in (-1,1):
+                    if clear(x,y,h,turn):neighbors.append(((x,y,(h+turn)%8),.15))
+                for nxt,increment in neighbors:
+                    nc=cost+increment
+                    if nc<costs.get(nxt,math.inf):
+                        costs[nxt]=nc;parents[nxt]=node
+                        heapq.heappush(queue,(nc+heuristic(nxt),nc,nxt))
+            if time.monotonic()>deadline:
+                break
+        return partial()
+
+    def trajectory_clear(self, pose, left, right, scan, cfg, measured_v=0., measured_w=0.):
+        if left == right == 0:
+            return True
+        # Use the commissioned PWM/speed scale, a configurable reserve and half
+        # a PWM count of quantization. Scaling every tiny command to full speed
+        # makes slowing for a corner ineffective and causes stop/start motion.
+        quantum=cfg['max_wheel_mps']/cfg['lidar_drive_max_pwm']/2
+        def bound(wheel):
+            return math.copysign(min(cfg['max_wheel_mps'],abs(wheel)*cfg['navigation_speed_reserve']+quantum),wheel) if wheel else 0.
+        l,r=bound(left),bound(right)
+        v,w=(l+r)/2,(r-l)/cfg['track_width_m']
+        motions=[(v,w)]
+        # Also cover continued measured motion while the new lower effort takes
+        # effect; measured yaw matters during a transition out of a pivot.
+        if abs(measured_v)>.005 or abs(measured_w)>.01:
+            motions.append((measured_v,measured_w))
+        co, si = math.cos(pose[2]), math.sin(pose[2])
+        obstacles = np.asarray(scan.points, dtype=float)
+        if len(obstacles):
+            obstacles = obstacles @ np.array([[co, si], [-si, co]]) + pose[:2]
+        hl = cfg['body_length_m']/2+cfg['margin_m']
+        hw = cfg['body_width_m']/2+cfg['margin_m']
+        for speed, yaw_rate in motions:
+            x, y, yaw = pose
+            braking = max(abs(speed)/cfg['braking_mps2'], .12 if yaw_rate else 0.)
+            horizon = cfg['reaction_s']+braking
+            for i in range(math.ceil(horizon/.04)+1):
+                if not self.pose_clear((x, y, yaw)):
+                    return False
+                if len(obstacles):
+                    dx, dy = obstacles[:,0]-x, obstacles[:,1]-y
+                    c, s = math.cos(yaw), math.sin(yaw)
+                    if ((abs(c*dx+s*dy) <= hl) & (abs(-s*dx+c*dy) <= hw)).any():
+                        return False
+                t = i*.04
+                factor = 1. if t <= cfg['reaction_s'] else max(0., 1-(t-cfg['reaction_s'])/max(braking, .001))
+                dv, dw = speed*factor*.04, yaw_rate*factor*.04
+                x += dv*math.cos(yaw+dw/2)
+                y += dv*math.sin(yaw+dw/2)
+                yaw = wrap(yaw+dw)
+        return True

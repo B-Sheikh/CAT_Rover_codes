@@ -1,0 +1,201 @@
+# Two classic ESP32-WROOM-32 controllers
+
+This is the new wiring profile. It requires **two ESP32-WROOM-32 DevKit boards
+without PSRAM occupying GPIO16/17**, with their GPIO pins exposed. It does not
+apply to ESP32-C3, S2, S3 or WROVER boards. All numbers below are GPIO numbers,
+not header positions. D-labels are on each individual Cytron shield.
+
+Board 1 owns four wheel motors and all wheel encoders. Board 2 owns the boom
+and both bucket actuators. Both connect separately to Raspberry Pi USB.
+No data wire between the boards is required. Disconnect motor power before
+rewiring. Remove the old S3 signal wires; do not attach two controller outputs
+to one driver input.
+
+## Wheel board — role 1
+
+Use U3/U4 SN74AHCT245 buffers, powered at regulated 5 V, for wheel outputs.
+Each row is ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
+
+| Motor | Signal | GPIO | Buffer | Driver input / selector |
+| --- | --- | --- | --- | --- |
+| Front-left BTS7960 | RPWM | 13 | U3 A1/B1 | RPWM |
+| Front-left BTS7960 | LPWM | 14 | U3 A2/B2 | LPWM |
+| Front-left BTS7960 | Enable | 25 | U4 A1/B1 | Both R_EN and L_EN |
+| Front-right BTS7960 | RPWM | 26 | U3 A3/B3 | RPWM |
+| Front-right BTS7960 | LPWM | 27 | U3 A4/B4 | LPWM |
+| Front-right BTS7960 | Enable | 32 | U4 A2/B2 | Both R_EN and L_EN |
+| Rear-left SHIELD-MD10 | PWM | 18 | U3 A5/B5 | D3; select PWM D3 |
+| Rear-left SHIELD-MD10 | DIR | 19 | U3 A6/B6 | D4; select DIR D4 |
+| Rear-right SHIELD-MD10 | PWM | 21 | U3 A7/B7 | D9; select PWM D9 |
+| Rear-right SHIELD-MD10 | DIR | 22 | U3 A8/B8 | D12; select DIR D12 |
+
+Each BTS7960 now has one enable signal driving both of that module's enable
+inputs. Disconnect the previous separate enable wires before joining its
+inputs to the single new buffer output. Never join two buffer outputs.
+Each module: VCC=regulated 5 V, GND=common, B+/B-=motor supply,
+M+/M-=its motor. Leave R_IS/L_IS disconnected and insulated.
+Each rear shield: its motor output pair -> its motor; protected motor supply
+-> POWER+/POWER-. Follow the exact shield revision's logic power arrangement.
+
+Front/rear names retain the existing firmware/harness labels. Manual direction
+corrections are preserved: MANUAL_FORWARD_SIGN=-1 and STEERING_SIGN=-1.
+Verify physical orientation with short unloaded movements after rewiring.
+
+## Wheel encoders — board 1 only
+
+U1 is SN74LVC245A at 3.3 V. Encoder signals enter A; B goes to the ESP32.
+
+| Wheel | A signal path | B signal path |
+| --- | --- | --- |
+| Front-left | U1 A1/B1 -> GPIO34 | U1 A5/B5 -> GPIO4 |
+| Rear-left | U1 A2/B2 -> GPIO35 | U1 A6/B6 -> GPIO16 |
+| Front-right | U1 A3/B3 -> GPIO36 / VP | U1 A7/B7 -> GPIO17 |
+| Rear-right | U1 A4/B4 -> GPIO39 / VN | U1 A8/B8 -> GPIO33 |
+
+Encoder VCC goes to its rated supply, GND to common ground. Never connect
+5 V encoder signals directly to the ESP32. Confirm output type and voltage;
+12/24 V encoder outputs require another interface. For confirmed open-collector
+outputs, use appropriate pullups on the encoder side of U1, accounting for
+existing pullups. GPIO34–39 are input-only and lack internal pull resistors.
+
+Encoders remain disabled by default (`ENCODERS_ENABLED=false`), preserving
+manual commissioning behavior. Their pins are reserved and can be wired now.
+Before encoder AUTO, enable encoders in DualConfig.h, calibrate wheel diameter,
+x2 counts per output wheel revolution and polarity, and confirm calibration.
+Do not enable AUTO using placeholder 600 counts/0.12 m values.
+
+## Excavator board — role 2
+
+Use direct 3.3 V GPIO signals to the confirmed Cytron PWM/DIR inputs. Remove
+any old signal-buffer outputs from these inputs first. The two boards can
+reuse the same GPIO numbers because they are electrically separate outputs.
+
+| Function | Board 2 GPIO | Shield input/header and selector |
+| --- | --- | --- |
+| Boom PWM | 18 | Boom SHIELD-MD10 PWM D9 |
+| Boom DIR | 19 | Boom SHIELD-MD10 DIR D12 |
+| Bucket channel 1 PWM | 25 | Bucket SHIELD-MDD10 PWM1 D3 |
+| Bucket channel 1 DIR | 26 | Bucket SHIELD-MDD10 DIR1 D4 |
+| Bucket channel 2 PWM | 27 | Bucket SHIELD-MDD10 PWM2 D10 |
+| Bucket channel 2 DIR | 32 | Bucket SHIELD-MDD10 DIR2 D12 |
+
+Move both the signal wires and physical selector jumpers. D12 on the boom
+shield and D12 on the bucket shield are separate connections; do not join them.
+Boom output pair -> boom actuator. M1A/M1B -> bucket actuator 1;
+M2A/M2B -> bucket actuator 2. Keep motor output pairs separate.
+
+Both bucket channels default to 100% effort, up to 255/255. Independent DIR2
+allows `BUCKET2_SIGN=-1` if electrical polarity must be reversed on that side.
+`BUCKET2_PWM_PERCENT` (1..100) scales its effort if later tuning is needed.
+Same PWM does not guarantee matched position or speed. No actuator position,
+skew or end-limit feedback exists in this firmware. Retain suitable hardware
+end limits, reverse escape and mechanical load holding.
+
+## Radio and Pi
+
+- Receiver SERVO iBUS S -> U2 A1; U2 B1 -> **GPIO23 on both boards**.
+- U2 SN74LVC245A uses 3.3 V supply. One B1 output fans out to two GPIO inputs.
+- Receiver power -> rated regulated supply (existing FS-iA6B setup uses 5 V);
+  receiver GND -> common ground. Do not feed its signal directly to ESP32.
+- Both boards independently decode CH1 steer, CH2 drive, CH3 boom, CH4 bucket,
+  CH5 mode, CH6 arm. Radio STOP/disarm takes priority over USB keyboard.
+- USB from wheel board -> Pi USB; USB from excavator board -> another Pi USB.
+  UART0 GPIO1/3 stays with each board's onboard USB-UART bridge.
+- LiDAR retains its Pi USB adapter; camera retains its Pi CSI/USB connection.
+
+## Power and reset state
+
+Join both ESP32 grounds, buffers, receiver/encoders and all driver grounds.
+Route motor current through suitable motor returns, not through ESP32 wires.
+Battery -> main fuse -> emergency cutoff -> separately fused driver branches.
+The independent cutoff must remove power from every wheel and implement driver.
+Motor supply voltage must match each actuator/motor and driver rating.
+
+Fit 10 kOhm pulldowns on every used U3/U4 input and driver PWM/enable input.
+Fit 10 kOhm pulldowns from board 2's PWM GPIO18/25/27 signals to ground.
+A pulldown connects signal-to-ground, not in series with the signal.
+Each buffer DIR -> its own VCC, /OE -> GND, and 100 nF across VCC/GND.
+Ground unused buffer A inputs and leave unused B outputs open.
+Do not join shield regulator outputs to the Pi/USB 5 V supply.
+
+## Build, upload and configure
+
+Use Espressif Arduino core 3.3.4 and **ESP32 Dev Module**, 4 MB flash,
+default partition scheme, no PSRAM. Boards with another flash size need
+matching build settings. The two sketch wrappers share Controller.h/DualConfig.h.
+
+```bash
+./scripts/build_firmware.sh
+# Equivalent: ./scripts/build_dual_firmware.sh
+```
+
+Artifacts: `build/wheel/` and `build/excavator/`.
+Stop the current controller before flashing; its USB ports must be free.
+Connect one labeled board at a time initially to identify each port.
+
+```bash
+ls -l /dev/serial/by-id/
+systemctl --user stop cat-rover.service
+./scripts/upload_dual_firmware.sh /dev/serial/by-id/WHEEL_BOARD /dev/serial/by-id/EXCAVATOR_BOARD
+cp raspberry_pi/config.dual.example.json raspberry_pi/config.dual.json
+```
+
+Replace the example paths in `config.dual.json`:
+
+```json
+{
+  "controller_layout": "dual",
+  "controller_port": "/dev/serial/by-id/ACTUAL_WHEEL_BOARD",
+  "excavator_port": "/dev/serial/by-id/ACTUAL_EXCAVATOR_BOARD"
+}
+```
+
+Use distinct actual USB paths. If the boards expose identical by-id names,
+use stable `/dev/serial/by-path/` paths or unique udev aliases. Do not select
+roles based only on ttyUSB enumeration order. The Pi also verifies each
+firmware's role and refuses swapped ports or legacy firmware.
+
+```bash
+python3 raspberry_pi/keyboard_drive.py --config raspberry_pi/config.dual.json
+```
+
+Open http://127.0.0.1:8080. Release all keys, arm keyboard, then arm excavator.
+WASD drives board 1, I/K boom and J/L bucket drive board 2. Release stops;
+Space/Escape, lost focus or stale keyboard input stops keyboard control.
+`--device` overrides only the wheel port; excavator_port stays explicit.
+
+Each board keeps its own 300 ms USB command watchdog and neutral handshake.
+The Pi uses each board's own epoch and timestamp, requires fresh telemetry
+from both, and stops keyboard commands to both on a role mismatch, USB error,
+stale telemetry or board restart. Physical radio MANUAL remains under the
+radio operator's control and its receiver failsafe. Radio run caps remain
+2 seconds for implements; continuous keyboard holds require fresh commands.
+
+For a boot service after commissioning, copy `scripts/cat-rover.service` to
+`~/.config/systemd/user/cat-rover.service`, then run `systemctl --user daemon-reload`
+and `systemctl --user enable --now cat-rover.service`. The new template requires
+explicit browser arming. Add `--auto-arm` to ExecStart only if persistent
+neutral armed readiness is wanted. Do not run two controllers on the same USB ports.
+
+The existing local config.json and installed service are not automatically
+switched to unknown new USB devices. The original S3 sketch remains available
+with `./scripts/build_firmware.sh legacy-s3` and its legacy wiring guide.
+
+
+## Temporary wheel-only test
+
+The uploaded wheel controller can be used alone through the single-link Pi
+profile, without the excavator board. Stop any running controller service
+before starting a second process:
+
+```bash
+systemctl --user stop cat-rover.service
+python3 raspberry_pi/keyboard_drive.py --config raspberry_pi/config.example.json --device /dev/ttyUSB0 --effort 64
+```
+
+Use the actual wheel USB path if it differs. Open http://127.0.0.1:8080,
+refresh, release all keys and click Arm keyboard. Excavator controls are
+unavailable for this profile. On this Pi, the installed service was temporarily
+configured on 22 November for config.wheel-test.json at effort 64 and explicit
+arming. While it is running, just use its dashboard; do not launch a duplicate.
+Restore the dual service template after both controllers are ready.

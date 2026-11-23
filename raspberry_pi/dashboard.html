@@ -1,0 +1,21 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>CAT Rover checkpoint drive</title>
+<style>body{font:17px system-ui;background:#111b27;color:#eaf1f8;max-width:1000px;margin:30px auto;padding:16px}button{font:inherit;padding:14px;margin:5px;border:0;border-radius:6px;cursor:pointer}#stop{background:#ff746c}canvas{background:#283746;width:100%;max-width:650px}pre{white-space:pre-wrap}small{color:#c4d5e5}</style>
+<h1>CAT Rover</h1><p>Stopped-scan mapping · short movements · pose correction</p>
+<button id="stop" onclick="send('stop')">Hold autonomous drive</button>
+<button onclick="send('manual')">Manual drive — FlySky</button>
+<button onclick="send('auto')">Start / resume AUTO</button>
+<button onclick="send('continue')">Station work complete</button>
+<button onclick="if(confirm('Rover must be physically back at the known start position AND heading, with radio STOP. Discard map and reset origin?'))send('reset')">Reset at known origin</button>
+<p id="health"></p>
+<p id="notice">Connecting…</p><p><small>The radio STOP/disarm and physical E-stop always take priority. Physical MANUAL can override the dashboard hold. Dashboard buttons are not an emergency stop.</small></p>
+<canvas id="map" width="650" height="650"></canvas><pre id="status"></pre>
+<script>
+const token='__TOKEN__';let busy=false;
+async function send(action){try{let r=await fetch('/command',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({action})});if(!r.ok)throw Error('Request rejected');document.querySelector('#notice').textContent='Request queued; check actual ESP32 mode below.'}catch(e){document.querySelector('#notice').textContent=e.message}}
+async function refresh(){if(busy)return;busy=true;try{let r=await fetch('/status');let s=await r.json();let {map,...details}=s;document.querySelector('#status').textContent=JSON.stringify(details,null,2);document.querySelector('#notice').textContent=`${s.state} | actual ESP32 mode: ${s.mode_name || 'unknown'} | ${s.error || ''} ${s.notice || ''}`;document.querySelector('#health').textContent=(s.health?.reasons || []).join(' | ');
+const c=document.querySelector('#map'),g=c.getContext('2d');g.clearRect(0,0,650,650);
+if(map){const n=map.n,k=650/n;for(let y=0;y<n;y++)for(let x=0;x<n;x++){let v=map.cells[y*n+x];g.fillStyle=v===2?'#131920':v===1?'#d8e5ec':'#536779';g.fillRect(x*k,650-(y+1)*k,k+0.2,k+0.2)}const xy=p=>[(p[0]-map.origin)/map.resolution*k,650-(p[1]-map.origin)/map.resolution*k];g.strokeStyle='#2bc799';g.lineWidth=3;g.beginPath();(s.path||[]).forEach((p,i)=>{let q=xy(p);i?g.lineTo(...q):g.moveTo(...q)});g.stroke();let p=xy(s.pose);g.fillStyle='#ee8e40';g.beginPath();g.arc(...p,6,0,7);g.fill();g.beginPath();g.moveTo(...p);g.lineTo(p[0]+18*Math.cos(s.pose[2]),p[1]-18*Math.sin(s.pose[2]));g.strokeStyle='#ee8e40';g.stroke();}}
+catch(e){document.querySelector('#notice').textContent='Dashboard disconnected. Use the transmitter STOP if needed.'}finally{busy=false}}
+setInterval(refresh,500);refresh();
+</script></html>

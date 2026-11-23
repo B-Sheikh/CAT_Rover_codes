@@ -1,0 +1,133 @@
+"""Route one controller API to two independently supervised USB ESP32 boards."""
+from dataclasses import replace
+import os
+import time
+from protocol import delta32
+from serial_link import SerialLink
+
+MAX_AGE = .25
+
+
+class DualSerialLink:
+    def __init__(self, wheel_port, excavator_port, *, link_factory=SerialLink, clock=time.monotonic):
+        if not wheel_port or not excavator_port or os.path.realpath(wheel_port) == os.path.realpath(excavator_port):
+            raise ValueError('Two distinct wheel/excavator USB ports are required')
+        self.clock = clock
+        self.wheels = link_factory(wheel_port)
+        try:
+            self.excavator = link_factory(excavator_port)
+        except Exception:
+            self.wheels.close()
+            raise
+        self.previous = None
+        self.latest = None
+        self.failure = None
+        self.closed = False
+        self.generation = 0
+        self.signature = None
+        self.requested_mode = None
+
+    def _stop(self):
+        # Attempt each board independently, even if the other USB write fails.
+        for link in (self.wheels, self.excavator):
+            try:
+                packet = link.latest
+                if packet:
+                    if packet.mode == 3:
+                        link.send_keyboard(packet)
+                    link.request_mode(packet, 0)
+            except Exception:
+                pass # local 300 ms firmware watchdog remains the fallback
+
+    def _fail(self, message):
+        self.failure = str(message)
+        self._stop()
+        raise RuntimeError(self.failure)
+
+    def get(self):
+        if self.failure:
+            raise RuntimeError(self.failure)
+        try:
+            pair = (self.wheels.get(), self.excavator.get())
+        except Exception as exc:
+            self._fail(exc)
+        if any(p is None for p in pair):
+            if self.previous:
+                self._fail('One ESP32 stopped providing telemetry')
+            return None
+        now = self.clock()
+        for role, packet in enumerate(pair, 1):
+            if packet.controller_role != role:
+                self._fail(f'USB role mismatch: expected {role}, received {packet.controller_role}; check ports/firmware')
+            if not 0 <= now - packet.received <= MAX_AGE:
+                self._fail(f'ESP32 role {role} telemetry lost; both controllers stopped')
+        if self.previous:
+            for old, packet in zip(self.previous, pair):
+                if delta32(packet.ms, old.ms) < 0:
+                    self._fail('An ESP32 restarted; both controllers stopped')
+        w, a = pair
+        # A valid receiver STOP/disarm on either board terminates keyboard control.
+        if self.requested_mode in (None, 3) and self.previous and any(p.mode == 3 for p in self.previous):
+            if any(p.fault or p.mode == 1 for p in pair):
+                self._fail('An ESP32 faulted or radio took over; both controllers stopped')
+        signature = (w.epoch, a.epoch)
+        if self.signature != signature:
+            self.generation = (self.generation + 1) & 0xffffffff
+            self.signature = signature
+        self.previous = pair
+        # During staggered mode acknowledgements expose STOP until both are ready.
+        mode = w.mode if w.mode == a.mode else (2 if w.mode == 2 and a.mode == 0 else 0)
+        self.latest = replace(w, epoch=self.generation, mode=mode, fault=w.fault | a.fault,
+                              received=min(w.received, a.received),
+                              implements_enabled=a.implements_enabled,
+                              implements_armed=a.implements_armed,
+                              implement_limits=a.implement_limits,
+                              boom_output_pwm=a.boom_output_pwm, bucket_output_pwm=a.bucket_output_pwm,
+                              controller_role=0)
+        return self.latest
+
+    def _packets(self, packet):
+        current = self.get()
+        if current is None or packet.epoch != current.epoch:
+            self._fail('Controller state changed before USB command; stopped both boards')
+        return self.previous
+
+    def request_mode(self, packet, mode):
+        if mode not in (0, 1, 2, 3):
+            raise ValueError('Invalid mode')
+        w, a = self._packets(packet)
+        try:
+            self.requested_mode = mode
+            self.wheels.request_mode(w, mode)
+            self.excavator.request_mode(a, 0 if mode == 2 else mode)
+        except Exception as exc:
+            self._fail(exc)
+
+    def send_keyboard(self, packet, left=0, right=0, boom=0, bucket=0, implements=False):
+        w, a = self._packets(packet)
+        if w.mode != 3 or a.mode != 3:
+            self._fail('Both controllers must acknowledge keyboard mode')
+        try:
+            # Each board receives only the fields it owns, with its own clock/epoch.
+            self.wheels.send_keyboard(w, left, right)
+            self.excavator.send_keyboard(a, 0, 0, boom, bucket, implements)
+        except Exception as exc:
+            self._fail(exc)
+
+    def send(self, packet, left_mps=0, right_mps=0):
+        w, a = self._packets(packet)
+        try:
+            self.excavator.request_mode(a, 0)
+            self.wheels.send(w, left_mps, right_mps)
+        except Exception as exc:
+            self._fail(exc)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self._stop()
+        try:
+            self.wheels.close()
+        finally:
+            self.excavator.close()
