@@ -68,7 +68,9 @@ class DualSerialLink:
         w, a = pair
         # A valid receiver STOP/disarm on either board terminates keyboard control.
         if self.requested_mode in (None, 3) and self.previous and any(p.mode == 3 for p in self.previous):
-            if any(p.fault or p.mode == 1 for p in pair):
+            if any((p.fault or p.mode == 1 or old.mode == 3 and p.mode != 3)
+                   and not (self.requested_mode == 3 and old.mode == p.mode == 0 and p.fault == 2)
+                   for old, p in zip(self.previous, pair)):
                 self._fail('An ESP32 faulted or radio took over; both controllers stopped')
         signature = (w.epoch, a.epoch)
         if self.signature != signature:
@@ -86,8 +88,20 @@ class DualSerialLink:
                               controller_role=0)
         return self.latest
 
-    def _packets(self, packet):
+    def _packets(self, packet, mode_request=None):
+        previous, latest = self.previous, self.latest
         current = self.get()
+        if (mode_request == self.requested_mode == 3 and latest is not None
+                and packet.epoch == latest.epoch and latest.mode == 0 and current is not None
+                and all(
+                    (new.epoch == old.epoch and new.mode == old.mode
+                     and (new.fault == 0 or new.mode == 0 and new.fault == 2))
+                    or (old.mode == 0 and new.mode == 3 and not new.fault
+                        and delta32(new.epoch, old.epoch) == 1)
+                    for old, new in zip(previous, self.previous))):
+            # A board acknowledged our pending arm between the read and write.
+            # Repeat only the mode request, using each board's fresh epoch.
+            return self.previous
         if current is None or packet.epoch != current.epoch:
             self._fail('Controller state changed before USB command; stopped both boards')
         return self.previous
@@ -95,7 +109,7 @@ class DualSerialLink:
     def request_mode(self, packet, mode):
         if mode not in (0, 1, 2, 3):
             raise ValueError('Invalid mode')
-        w, a = self._packets(packet)
+        w, a = self._packets(packet, mode_request=mode)
         try:
             self.requested_mode = mode
             self.wheels.request_mode(w, mode)

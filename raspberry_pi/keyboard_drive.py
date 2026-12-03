@@ -278,7 +278,7 @@ def main():
             while running:
                 start = time.monotonic()
                 pkt = None
-                if link:
+                if link and not controller_error:
                     try:
                         pkt = link.get()
                     except RuntimeError as exc:
@@ -287,7 +287,14 @@ def main():
                         if args.auto_arm:raise
                 if args.auto_arm and start-(pkt.received if pkt else controller_started)>5.:
                     raise RuntimeError('No fresh ESP32 telemetry for five seconds; restarting startup control')
-                status = control.tick(link, pkt, start)
+                try:
+                    status = control.tick(link, pkt, start)
+                except (OSError, RuntimeError) as exc:
+                    controller_error = str(exc)
+                    control.disarm(controller_error)
+                    if args.auto_arm:
+                        raise
+                    status = control.tick(None, None, start)
                 if controller_error:
                     status.update(controller_error=controller_error, error=controller_error)
                 dashboard.publish(status)

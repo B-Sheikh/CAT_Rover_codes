@@ -52,6 +52,18 @@ class DualSerialTests(unittest.TestCase):
   self.assertEqual(self.link.get().mode,0)
   self.a.latest=replace(self.a.latest,mode=3,fault=0,epoch=8)
   self.assertEqual(self.link.get().mode,3)
+ def test_pending_arm_accepts_staggered_ack_with_receiver_absent(self):
+  p=self.link.get();self.link.request_mode(p,3)
+  self.w.latest=replace(self.w.latest,mode=3,fault=0,epoch=3)
+  self.link.request_mode(p,3)
+  p=self.link.get()
+  self.assertEqual(p.mode,0)
+  self.a.latest=replace(self.a.latest,mode=3,fault=0,epoch=8)
+  self.link.request_mode(p,3)
+  p=self.link.get()
+  self.assertEqual(p.mode,3)
+  self.link.send_keyboard(p,0,0,0,0,True)
+  self.assertEqual(self.a.events[-1],('K',0,0,0,0,True))
  def test_wrong_port_role_fails_closed(self):
   self.w.latest=replace(self.w.latest,controller_role=2)
   with self.assertRaisesRegex(RuntimeError,'role mismatch'):self.link.get()
