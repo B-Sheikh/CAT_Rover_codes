@@ -179,6 +179,8 @@ class KeyboardControl:
                     'keys': sorted(self.keys), 'wheel_pwm': [left, right], 'effort': self.effort,
                     'rc': list(pkt.rc) if pkt else None,
                     'counts': list(pkt.counts) if pkt else None,
+                    'wheel_output_pwm': pkt.wheel_output_pwm if fresh else None,
+                    'front_enable_bits': pkt.front_enable_bits if fresh else None,
                     'implements_enabled': pkt.implements_enabled if fresh else False,
                     'implements_armed': self.implements_armed,
                     'implements_ready': self.implements_ready,
@@ -256,11 +258,16 @@ def main():
     with ExitStack() as stack:
         link = None
         controller_error = ''
+        reconnect_delay = .5
+        reconnect_at = 0.
+        link_opened_at = 0.
+        last_telemetry_at = 0.
         try:
             link = controller_link(connection_config, single_factory=SerialLink)
-            stack.callback(link.close)
+            link_opened_at = last_telemetry_at = time.monotonic()
         except (OSError, ImportError) as exc:
-            controller_error = f'ESP32 unavailable at {args.device}: {exc}. Mapping remains available; fix the connection and restart before driving.'
+            controller_error = f'ESP32 unavailable at {args.device}: {exc}. Mapping remains available; retrying USB connection, arm remains disabled.'
+            reconnect_at = time.monotonic() + reconnect_delay
             print(controller_error, flush=True)
         if args.auto_arm and link is None:
             raise RuntimeError(controller_error)
@@ -278,13 +285,48 @@ def main():
             while running:
                 start = time.monotonic()
                 pkt = None
-                if link and not controller_error:
+                if link:
                     try:
                         pkt = link.get()
+                        if pkt is not None:
+                            if not 0 <= start-pkt.received <= TELEMETRY_TIMEOUT:
+                                raise RuntimeError('ESP32 telemetry is stale; stopped and reconnecting USB')
+                            last_telemetry_at = start
+                            if controller_error:
+                                controller_error = ''
+                                if not control.armed:
+                                    control.error = 'ESP32 telemetry restored. Click Arm keyboard to resume.'
+                        elif start-last_telemetry_at > 1.0:
+                            raise RuntimeError('No ESP32 telemetry for 1 second; stopped and reconnecting USB')
                     except RuntimeError as exc:
                         controller_error = str(exc)
                         control.disarm(controller_error)
+                        try:
+                            link.close()
+                        except Exception:
+                            pass
+                        link = None
+                        reconnect_delay = .5
+                        reconnect_at = start + reconnect_delay
                         if args.auto_arm:raise
+                if link is None and start >= reconnect_at:
+                    try:
+                        link = controller_link(connection_config, single_factory=SerialLink)
+                        link_opened_at = last_telemetry_at = start
+                        controller_error = 'USB reconnected; waiting for fresh ESP32 telemetry. Re-arm after it returns.'
+                    except (OSError, ImportError, RuntimeError) as exc:
+                        controller_error = f'ESP32 reconnect failed: {exc}; retrying.'
+                        reconnect_delay = min(8., reconnect_delay*2)
+                        reconnect_at = start + reconnect_delay
+                if link and pkt is None and start-link_opened_at > 1.0 and start-last_telemetry_at > 1.0:
+                    controller_error = 'USB is open but ESP32 telemetry is missing; stopped and retrying USB.'
+                    try:
+                        link.close()
+                    except Exception:
+                        pass
+                    link = None
+                    reconnect_delay = .5
+                    reconnect_at = start + reconnect_delay
                 if args.auto_arm and start-(pkt.received if pkt else controller_started)>5.:
                     raise RuntimeError('No fresh ESP32 telemetry for five seconds; restarting startup control')
                 try:
@@ -307,6 +349,11 @@ def main():
                     if pkt.mode == 3:
                         link.send_keyboard(pkt)
                     link.request_mode(pkt, 0)
+                except Exception:
+                    pass
+            if link:
+                try:
+                    link.close()
                 except Exception:
                     pass
 

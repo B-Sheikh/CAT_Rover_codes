@@ -44,14 +44,17 @@ class OpenGroundGoalTests(unittest.TestCase):
         self.f.action('auto_goal',map_id='map1',frame='map',x=2.,y=1.)
         self.assertEqual(self.f.control.goal,(2.,1.))
 
-    def test_known_position_does_not_require_the_goal_cell_to_be_observed(self):
+    def test_known_position_can_start_and_wait_for_a_route(self):
         s=self.f.control.worker.snapshot
         s.update(ready=True,localized=True,computed=self.f.clock,scan_received=self.f.clock)
         self.f.action('auto_goal',map_id='map1',frame='map',x=2.,y=1.)
         self.assertEqual(self.f.control.goal,(2.,1.))
         s['reachable']=False
-        with self.assertRaisesRegex(ValueError,'path preview'):
-            self.f.action('auto_start',map_id='map1')
+        self.f.clock+=1.1
+        self.f.tick()
+        s.update(ready=True,localized=True,computed=self.f.clock,scan_received=self.f.clock)
+        self.f.action('auto_start',map_id='map1')
+        self.assertTrue(self.f.control.active)
 
     def test_untracked_manual_motion_requires_a_new_stopped_origin(self):
         self.f.tick(mode=1)

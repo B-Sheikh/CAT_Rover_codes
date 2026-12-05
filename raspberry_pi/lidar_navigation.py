@@ -30,6 +30,8 @@ class LidarOdometry:
         self.pose = (0., 0., 0.)
         self.v = self.w = 0.
         self.previous = None
+        self.reference_scan = None
+        self.reference_pose = self.pose
         self.match = None
 
     def update(self, scan, now):
@@ -46,7 +48,9 @@ class LidarOdometry:
             prediction = (old[0] + self.v * math.cos(old[2]) * dt,
                           old[1] + self.v * math.sin(old[2]) * dt,
                           wrap(old[2] + self.w * dt))
-            pose, match = register_scan(self.previous, scan, old, prediction)
+            # Keep a fixed scan reference while near the same location. Chaining
+            # every noisy revolution into the next makes stationary error drift.
+            pose, match = register_scan(self.reference_scan, scan, self.reference_pose, prediction)
             distance = math.dist(pose[:2], old[:2])
             yaw = wrap(pose[2] - old[2])
             if (distance > self.cfg['max_wheel_mps'] * dt + .015
@@ -63,6 +67,11 @@ class LidarOdometry:
             _, self.match = register_scan(scan, scan, self.pose, self.pose)
             self.speed = 0.
         self.previous = scan
+        if (self.reference_scan is None
+                or math.dist(self.pose[:2], self.reference_pose[:2]) >= .10
+                or abs(wrap(self.pose[2]-self.reference_pose[2])) >= math.radians(10)):
+            self.reference_scan = scan
+            self.reference_pose = self.pose
         return True
 
 

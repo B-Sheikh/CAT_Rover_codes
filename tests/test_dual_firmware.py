@@ -52,6 +52,16 @@ int main(){
   drive(-255,-255);advance();zeros();
   for(int i=0;i<45;i++){drive(-255,-255);advance();}
   assert(duties[FL_RPWM]==255 && duties[FR_RPWM]==255);
+  // Hold every direction well past the ramp and reversal interval.
+  for(int turn=-1;turn<=1;turn+=2){
+   for(int i=0;i<150;i++){drive(turn*255,-turn*255);advance();arbitrate(fakeNow);}
+   assert(mode==3 && fault==0);
+   assert(duties[FL_RPWM]==(turn<0?255:0));
+   assert(duties[FL_LPWM]==(turn<0?0:255));
+   assert(duties[FR_RPWM]==(turn>0?255:0));
+   assert(duties[FR_LPWM]==(turn>0?0:255));
+   assert(levels[FL_REN] && levels[FR_REN]);
+  }
  }else{
   assert(EXCAVATION_ENABLED);
   auto old=lastSeq;drive(10,10);assert(lastSeq==old);
@@ -67,7 +77,7 @@ int main(){
   drive();advance();zeros();assert(!keyboardAuxArmed);
  }
  fakeNow+=301;arbitrate(fakeNow);assert(mode==0);zeros();
- telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);assert(strstr(tx,suffix));
+ telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
  // Valid radio STOP takes priority, followed by neutral MANUAL entry.
  for(int i=0;i<6;i++){channels[i]=1500;channelSeen[i]=micros();}
  channels[2]=1000;channels[3]=2000;arbitrate(fakeNow);assert(mode==0);

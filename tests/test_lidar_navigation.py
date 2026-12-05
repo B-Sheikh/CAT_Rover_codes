@@ -1,5 +1,6 @@
 """LiDAR-only pose estimation and actual USB command interlocks."""
 import math
+from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
@@ -24,6 +25,26 @@ class LidarNavigationTests(unittest.TestCase):
         self.assertLess(math.dist(truth[:2], odom.pose[:2]), .012)
         self.assertLess(abs(truth[2]-odom.pose[2]), .005)
         self.assertFalse(odom.update(odom.previous, 1.15))
+
+    def test_stationary_scans_keep_anchor_and_motion_refreshes_it(self):
+        import numpy as np
+        from dataclasses import replace
+        odom = LidarOdometry(self.cfg)
+        anchor = scene_scan((0, 0, 0), self.cfg, 0, [])
+        odom.update(anchor, 0)
+        rng = np.random.default_rng(12)
+        for i in range(1, 16):
+            scan = scene_scan((0, 0, 0), self.cfg, i*.1, [])
+            points = np.asarray(scan.points)
+            scan = replace(scan, points=tuple(map(tuple, points+rng.normal(0, .002, points.shape))))
+            odom.update(scan, i*.1)
+            self.assertIs(odom.reference_scan, anchor)
+            self.assertLess(math.dist(odom.pose[:2], (0, 0)), .01)
+        for i in range(1, 16):
+            stamp = 1.5+i*.1
+            odom.update(scene_scan((i*.01, 0, 0), self.cfg, stamp, []), stamp)
+        self.assertIsNot(odom.reference_scan, anchor)
+        self.assertLess(abs(odom.pose[0]-.15), .015)
 
     def test_tracking_stale_gap_and_motion_jump(self):
         for kind in ('stale', 'gap', 'jump'):
@@ -114,6 +135,37 @@ class LidarNavigationTests(unittest.TestCase):
             self.cfg['lidar_drive_max_pwm'] = value
             with self.assertRaises(ValueError):
                 validate(self.cfg)
+
+
+class AssignedMissionTests(unittest.TestCase):
+    def test_ordered_stops_and_required_station_confirmation(self):
+        import json
+        import tempfile
+        from autonomous_drive import load_mission, step_mission
+
+        stops = [
+            dict(name='Approach', kind='waypoint', x=.25, y=0),
+            dict(name='Sand pile', kind='pickup', x=.5, y=-.2),
+            dict(name='Unload', kind='drop', x=.8, y=-.65),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'mission.json'
+            path.write_text(json.dumps(stops))
+            cfg, kinds = load_mission(config(), path)
+            self.assertEqual(cfg['waypoints'], [[.25, 0], [.5, -.2], [.8, -.65]])
+            self.assertTrue(cfg['operator_confirm_stations'])
+            path.write_text(json.dumps(stops[1:2]))
+            with self.assertRaisesRegex(ValueError, 'drop stop'):
+                load_mission(config(), path)
+        mission = Mock(waiting=True, waypoint=0)
+        mission.step.return_value = (0, 0)
+        self.assertEqual(step_mission(mission, None, 1., True, kinds), (0, 0))
+        mission.confirm.assert_called_once()
+        for index in (1, 2):
+            mission.reset_mock()
+            mission.waypoint = index
+            self.assertEqual(step_mission(mission, None, 1., True, kinds), (0, 0))
+            mission.confirm.assert_not_called()
 
 
 class RunnerCleanupTests(unittest.TestCase):

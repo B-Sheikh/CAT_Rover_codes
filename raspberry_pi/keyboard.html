@@ -19,7 +19,7 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <div class="keys"><span></span><div class="key" id="i">I</div><span></span><div class="key" id="j">J</div><div class="key" id="k">K</div><div class="key" id="l">L</div></div>
 <p id="aux-status">Excavator disarmed</p>
 <p id="output-status">Waiting for ESP32 PWM readback…</p>
-<p class="muted">Boom shield: PWM D9, DIR D12. Bucket: IN1 GPIO47, IN2 GPIO38, OUT1/OUT2, ENA enabled. PWM readback confirms the ESP32 peripheral setting; it does not measure driver voltage or motor motion.</p>
+<p class="muted">Excavator ESP32: boom PWM GPIO18, DIR GPIO19. Bucket channel 1 PWM GPIO25, DIR GPIO26; channel 2 PWM GPIO27, DIR GPIO32. PWM readback reports the ESP32 peripheral setting.</p>
 <p id="error"></p>
 <p class="muted">Click Arm with all keys released. Switching tabs or windows disarms. Use the physical motor-power E-stop for emergencies. Keyboard effort is PWM, not measured speed. Boom and bucket require separate arming. Hold their keys for continuous motion; release to stop. A lost keyboard heartbeat or USB connection stops all motors. Keep hardware end limits and load holding in place; no position feedback is fitted.</p>
 <pre id="details"></pre>
@@ -34,6 +34,16 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <p class="legend"><span>⬤ Orange: rover / heading</span><span>✛ Blue: destination</span><span style="color:#8bddb4">Green: safe route / clearance</span><span>Grey: chassis / unobserved</span></p>
 <div><label>Forward (m) <input id="goal-forward" type="number" step="0.1" value="1.0"></label><label>Left (m) <input id="goal-left" type="number" step="0.1" value="0.0"></label><button id="auto-relative">Set relative destination</button></div>
 <p id="auto-goal">No destination selected</p>
+<div class="auto-actions">
+<button id="save-pickup">Save selected destination as excavation point</button>
+<button id="save-drop">Save selected destination as drop point</button>
+</div>
+<p id="work-points" aria-live="polite">No excavation or drop point saved</p>
+<div class="auto-actions">
+<button id="select-pickup">Select excavation point</button>
+<button id="select-drop">Select drop point</button>
+</div>
+<p class="map-help">Save both locations using the map or forward/left distances. Select the location you want, check its route, then press Start autonomous navigation. At arrival the rover stops. Switch to Keyboard and arm the excavator to operate the boom and bucket. Stop and disarm before selecting the next location. Saved locations last until New map, LiDAR reconnection or service restart.</p>
 <button id="auto-start" disabled>Start autonomous navigation</button>
 <p id="auto-error" role="alert"></p>
 <p class="map-help">The rover navigates to the selected point and stops automatically. Keep this page open and focused. Switching control tabs, closing the page, Space / Escape, or a lost connection stops the trip. Brief LiDAR delays pause movement while tracking recovers; a persistent failure cancels the trip. Radio STOP/disarm takes priority. Use the physical power cutoff for emergencies.</p>
@@ -121,7 +131,7 @@ async function refresh(){
       document.querySelector('#arm').click();
     }
     document.querySelector('#state').textContent=`${status.state||'STARTING'} · ESP32 ${status.mode_name||'UNKNOWN'}`;
-    document.querySelector('#details').textContent=JSON.stringify({wheel_pwm:status.wheel_pwm,boom_command:status.boom_command,bucket_command:status.bucket_command,boom_output_pwm:status.boom_output_pwm,bucket_output_pwm:status.bucket_output_pwm,effort:status.effort,fault:status.fault,telemetry_fresh:status.telemetry_fresh,rc:status.rc},null,2);
+    document.querySelector('#details').textContent=JSON.stringify({wheel_pwm:status.wheel_pwm,wheel_output_pwm:status.wheel_output_pwm,front_enable_bits:status.front_enable_bits,boom_command:status.boom_command,bucket_command:status.bucket_command,boom_output_pwm:status.boom_output_pwm,bucket_output_pwm:status.bucket_output_pwm,effort:status.effort,fault:status.fault,telemetry_fresh:status.telemetry_fresh,rc:status.rc},null,2);
     document.querySelector('#output-status').textContent=`ESP32 PWM readback · boom: ${status.boom_output_pwm??'unavailable'} · bucket: ${status.bucket_output_pwm??'unavailable'}`;
     document.querySelector('#aux').disabled=!localArmed||!status.ready||!status.implements_enabled||auxPending;
     document.querySelector('#aux').textContent=status.implements_armed?'Disarm excavator (R)':'Arm excavator (R)';
@@ -157,6 +167,10 @@ document.getElementById('auto-map').onclick=()=>autoAction('auto_map');
 document.getElementById('auto-reset').onclick=()=>autoAction('auto_reset');
 document.getElementById('auto-stop').onclick=()=>stop('Autonomous navigation stopped.');
 document.getElementById('auto-start').onclick=()=>autoAction('auto_start',{map_id:status?.autonomy?.map_id});
+for(const kind of ['pickup','drop']){
+  document.getElementById('save-'+kind).onclick=()=>autoAction('auto_save_point',{kind,map_id:status?.autonomy?.map_id});
+  document.getElementById('select-'+kind).onclick=()=>autoAction('auto_select_point',{kind,map_id:status?.autonomy?.map_id});
+}
 document.getElementById('auto-relative').onclick=()=>{
   const x=Number(document.getElementById('goal-forward').value), y=Number(document.getElementById('goal-left').value);
   if(!Number.isFinite(x)||!Number.isFinite(y)){document.getElementById('auto-error').textContent='Enter finite distances in metres.';return}
@@ -171,14 +185,22 @@ document.getElementById('lidar-map').onclick=e=>{
 };
 function renderAutonomy(a){
   const el=id=>document.getElementById(id),p=a.pose,goal=a.selected_goal;
+  const workPoints=a.work_points||{}, pointLabels={pickup:'Excavation',drop:'Drop'};
+  el('work-points').textContent=Object.entries(workPoints).map(([kind,point])=>pointLabels[kind]+' ('+point[0].toFixed(2)+', '+point[1].toFixed(2)+') m').join(' · ')||'No excavation or drop point saved';
+  for(const kind of ['pickup','drop']){
+    const stopped=status.mode_name==='STOP'&&!status.armed&&!a.active;
+    el('save-'+kind).disabled=!stopped||!goal;
+    el('select-'+kind).disabled=!stopped||!workPoints[kind];
+  }
   const maximumAge=a.maximum_age_s||.35;
   const fresh=Boolean(a.ready)&&status.server_time-a.computed<=maximumAge&&status.server_time-a.scan_received<=maximumAge;
   el('auto-state').textContent=a.active?(a.waiting_for_route?'Waiting for route · rover stopped':a.navigation_hold?'Waiting for fresh LiDAR · rover stopped':'Navigating autonomously'):a.notice==='Destination reached'?'Destination reached · rover stopped':a.state||'Connect LiDAR to build the map';
-  el('auto-start').disabled=a.active||a.origin_reference_valid===false||a.selection_pending||!fresh||!a.reachable||!goal||!a.hardware_confirmed||status.mode_name!=='STOP';
+  el('auto-start').disabled=a.active||a.origin_reference_valid===false||a.selection_pending||!fresh||!goal||!a.hardware_confirmed||status.mode_name!=='STOP';
+  el('auto-start').textContent=goal&&!a.reachable?'Start · wait for clear route':'Start autonomous navigation';
   el('auto-map').textContent=a.state==='FAULT'?'Reconnect LiDAR / map':'Connect LiDAR / map';
   for(const id of ['auto-map','auto-reset'])el(id).disabled=Boolean(a.active);
   for(const id of ['auto-relative','goal-forward','goal-left'])el(id).disabled=Boolean(a.active)||a.can_set_relative===false;
-  el('auto-error').textContent=autoClientError||a.hold_reason||a.error||a.notice||'';
+  el('auto-error').textContent=autoClientError||a.hold_reason||a.error||(goal&&!a.reachable?a.route_message:'')||a.notice||'';
   const pending={WAIT_LOCALIZATION:'saved · waiting for positioning features',WAIT_ORIGIN:'saved · reset the stopped origin',PLANNING:'saved · checking route',WAIT_ROUTE:'saved · waiting for observed route'};
   const goalMessage=pending[a.goal_status]||(a.reachable?(a.goal_reachable===false?'observed route toward destination':'safe route ready'):'saved · waiting for route');
   el('auto-goal').textContent=goal?`Destination: map (${goal[0].toFixed(2)}, ${goal[1].toFixed(2)}) m`+(p&&fresh?` · remaining ${Math.hypot(goal[0]-p[0],goal[1]-p[1]).toFixed(2)} m`:'')+' · '+goalMessage:'No destination selected';

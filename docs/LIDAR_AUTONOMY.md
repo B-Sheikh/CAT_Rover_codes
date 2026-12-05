@@ -112,6 +112,21 @@ map for its current process.
 
 ## Verify mapping, then drive from the terminal
 
+### Assign an ordered mission
+
+Copy `raspberry_pi/mission.example.json` and edit the stops in order. Coordinates
+are metres from the starting pose, with positive `x` forward and positive `y`
+left. Use `waypoint` for a transit stop and pair each `pickup` with a subsequent
+`drop`. The mission runner stops at pickup and drop and waits for explicit
+operator confirmation before continuing. The station labels carry no physical
+actuator commands. Simulation reports the station stops and simulates their
+confirmation after a stationary delay.
+
+Use `--mission PATH` with the terminal runner below. Keep each stop in a
+traversable area with clearance for the entire rover and bucket. The terminal
+runner and browser service must have separate runs because they use the same
+serial ports.
+
 First test without hardware:
 
 ```bash

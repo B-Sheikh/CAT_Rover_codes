@@ -32,7 +32,9 @@ class SmoothFollower:
             elapsed = .05
         dt = clamp(elapsed, 0., .20)
         self.last = now
-        lookahead = min(.45, cfg['navigation_lookahead_m']+.35*abs(self.v))
+        # A longer pursuit window and milder heading correction damp lateral
+        # pose noise instead of making the wheels chase every scan-to-scan wiggle.
+        lookahead = min(.60, cfg['navigation_lookahead_m']+.35*abs(self.v))
         corner_distance = None
         corner_tolerance = max(.02, min(.04, .75*cfg['grid_resolution_m']))
         for i in range(1, len(path)-1):
@@ -61,7 +63,7 @@ class SmoothFollower:
                 self.aligning = False
         elif abs(error) > math.radians(75):
             self.aligning = True
-        corrected = math.copysign(max(0., abs(error)-math.radians(1)), error)
+        corrected = math.copysign(max(0., abs(error)-math.radians(2)), error)
         alignment = max(0., math.cos(error))**2
         approach = min(1., distance/.45)
         corner_scale = 1. if corner_distance is None else clamp(corner_distance/.30, .4, 1.)
@@ -71,7 +73,7 @@ class SmoothFollower:
         else:
             # Pursuit curvature follows arcs; the heading term helps at low speed.
             desired_w = (2*target_v*math.sin(corrected)/lookahead
-                         + .8*corrected*(1-alignment))
+                         + .55*corrected*(1-alignment))
         target_w = cfg['max_yaw_radps']*math.tanh(desired_w/cfg['max_yaw_radps'])
         alpha = dt/(cfg['navigation_turn_smoothing_s']+dt) if dt else 0.
         filtered_w = self.w+alpha*(target_w-self.w)

@@ -364,6 +364,16 @@ void telemetry(uint32_t now) {
     EXCAVATION_ENABLED && outputsReady,
     EXCAVATION_ENABLED && outputsReady && (mode==3?keyboardAuxArmed:mode==1),
     (auxBlocked[0]?1:0)|(auxBlocked[1]?2:0),boomRead,bucketRead,CONTROLLER_ROLE);
+  if(DRIVE_ENABLED){
+    int fl=min((int)ledcRead(FL_RPWM),255)-min((int)ledcRead(FL_LPWM),255);
+    int fr=min((int)ledcRead(FR_RPWM),255)-min((int)ledcRead(FR_LPWM),255);
+    int rl=min((int)ledcRead(RL_PWM),255)*(gpio_get_level((gpio_num_t)RL_DIR)?1:-1);
+    int rr=min((int)ledcRead(RR_PWM),255)*(gpio_get_level((gpio_num_t)RR_DIR)?1:-1);
+    unsigned enables=gpio_get_level((gpio_num_t)FL_REN) | (gpio_get_level((gpio_num_t)FL_LEN)<<1)
+      | (gpio_get_level((gpio_num_t)FR_REN)<<2) | (gpio_get_level((gpio_num_t)FR_LEN)<<3);
+    uint16_t used=strlen(tx);
+    snprintf(tx+used,sizeof(tx)-used,",%d,%d,%d,%d,%u",fl,rl,fr,rr,enables);
+  }
   uint16_t crc=crc16(tx);uint16_t n=strlen(tx);
   snprintf(tx+n,sizeof(tx)-n,"*%04X\n",crc);txLen=strlen(tx);txPos=0;
 }

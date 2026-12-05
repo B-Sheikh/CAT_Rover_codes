@@ -234,6 +234,8 @@ class RoverControl:
         self.route_wait_reason=''
         self.origin_reference_valid=False
         self.map_reset_pending=False
+        self.work_points = {}
+        self.selected_work_point = None
 
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
@@ -277,7 +279,8 @@ class RoverControl:
                     raise ValueError('Stop autonomous navigation before arming keyboard')
                 self.keyboard.accept(data)
                 return
-            if op not in ('auto_map', 'auto_goal', 'auto_start', 'auto_heartbeat', 'auto_reset'):
+            if op not in ('auto_map', 'auto_goal', 'auto_start', 'auto_heartbeat', 'auto_reset',
+                          'auto_save_point', 'auto_select_point'):
                 raise ValueError('Unknown autonomous action')
             if self.active and self.owner != session:
                 raise ValueError('Another browser owns autonomous navigation')
@@ -299,6 +302,8 @@ class RoverControl:
                     self.worker.close()
                     self.worker=None
                     self.goal=None
+                    self.work_points.clear()
+                    self.selected_work_point = None
                     self.map_reset_pending=False
                     self.auto_error='LiDAR reconnected at the stopped origin; select a destination'
                 if self.worker is None:
@@ -320,6 +325,8 @@ class RoverControl:
                 if self.stopped_at is None or now-self.stopped_at < 1.:
                     raise ValueError('Keep the rover stopped for one second before resetting the map')
                 self.goal = None
+                self.work_points.clear()
+                self.selected_work_point = None
                 self.revision = self.worker.command(reset=True)
                 self.origin_reference_valid=True
                 self.map_reset_pending=True
@@ -333,6 +340,31 @@ class RoverControl:
                 self.map_reset_pending=False
             if data.get('map_id') != snapshot.get('map_id'):
                 raise ValueError('Map changed; select destination again')
+            if op in ('auto_save_point', 'auto_select_point'):
+                kind = data.get('kind')
+                if kind not in ('pickup', 'drop'):
+                    raise ValueError('Choose excavation or drop point')
+                if op == 'auto_save_point':
+                    if self.goal is None:
+                        raise ValueError('Select a destination on the map first')
+                    self.work_points[kind] = tuple(self.goal)
+                    self.selected_work_point = kind
+                    self.auto_error = 'Excavation point saved' if kind == 'pickup' else 'Drop point saved'
+                    return
+                if kind not in self.work_points:
+                    raise ValueError('Save this work point first')
+                self.goal = self.work_points[kind]
+                grid = snapshot['map']
+                cx = math.floor((self.goal[0]-grid['origin'])/grid['resolution'])
+                cy = math.floor((self.goal[1]-grid['origin'])/grid['resolution'])
+                if (not 0 <= cx < grid['n'] or not 0 <= cy < grid['n']
+                        or grid['cells'][cy*grid['n']+cx] == 2):
+                    self.goal = None
+                    raise ValueError('Work point is blocked or outside the map')
+                self.selected_work_point = kind
+                self.revision = self.worker.command(goal=self.goal)
+                self.auto_error = ''
+                return
             if op == 'auto_goal':
                 x, y = data.get('x'), data.get('y')
                 if any(type(v) not in (int, float) or not math.isfinite(v) for v in (x, y)):
@@ -355,6 +387,7 @@ class RoverControl:
                 if grid['cells'][cy*grid['n']+cx]==2:
                     raise ValueError('Destination is inside a mapped obstacle')
                 self.goal = (x, y)
+                self.selected_work_point = None
                 self.revision = self.worker.command(goal=self.goal)
                 self.auto_error = ''
                 return
@@ -364,8 +397,8 @@ class RoverControl:
                 raise ValueError(snapshot.get('error') or 'Destination saved; waiting for reliable LiDAR localization')
             if not self.cfg['hardware_confirmed']:
                 raise ValueError('Verify physical settings and set hardware_confirmed in the Pi configuration')
-            if self.goal is None or snapshot.get('revision') != self.revision or not snapshot.get('reachable'):
-                raise ValueError('Select a destination and wait for a safe path preview')
+            if self.goal is None or snapshot.get('revision') != self.revision:
+                raise ValueError('Select a destination and wait for planning to acknowledge it')
             if self.packet.fault & ~2:
                 raise ValueError('ESP32 fault prevents navigation')
             from lidar_navigation import UsbDrive
@@ -423,6 +456,9 @@ class RoverControl:
                             pwm = (0, 0)
                         elif snapshot.get('complete'):
                             self.halt('Destination reached')
+                            if self.selected_work_point:
+                                label = 'Excavation' if self.selected_work_point == 'pickup' else 'Drop'
+                                self.auto_error = f'{label} point reached. Rover stopped. Use Keyboard controls for boom and bucket.'
                         elif snapshot.get('state')=='WAIT_ROUTE':
                             self.hold_since=None
                             self.hold_reason=''
@@ -466,6 +502,8 @@ class RoverControl:
                                       selection_pending=snapshot.get('revision') != self.revision,
                                       configured=self.config_path.exists(),
                                       hardware_confirmed=bool(self.cfg and self.cfg['hardware_confirmed']))
+            status['autonomy']['work_points'] = dict(self.work_points)
+            status['autonomy']['selected_work_point'] = self.selected_work_point
             if snapshot.get('latest_scan_received') is not None:
                 status['autonomy']['scan_age_s'] = max(0., now-snapshot['latest_scan_received'])
             if snapshot.get('scan_received') is not None:

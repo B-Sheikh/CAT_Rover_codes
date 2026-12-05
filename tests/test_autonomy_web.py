@@ -77,6 +77,60 @@ class SharedControlTests(unittest.TestCase):
         self.action('auto_goal', map_id='map1', frame='relative', x=1., y=.5)
         self.action('auto_start', map_id='map1')
 
+    def test_start_with_blocked_route_holds_zero_until_route_recovers(self):
+        self.action('auto_map')
+        self.action('auto_goal', map_id='map1', frame='map', x=1., y=0.)
+        self.control.worker.snapshot.update(reachable=False, path=[])
+        self.action('auto_start', map_id='map1')
+        self.control.worker.snapshot.update(state='WAIT_ROUTE', reachable=False, pwm=(200, 200))
+        self.tick()
+        self.clock += .05
+        self.tick(mode=3, epoch=2)
+        self.clock += .25
+        self.control.worker.snapshot.update(computed=self.clock, scan_received=self.clock)
+        status = self.tick(mode=3, epoch=2)
+        self.assertTrue(self.control.active)
+        self.assertEqual(status['wheel_pwm'], [0, 0])
+        self.link.send_keyboard.assert_called_with(self.control.packet, 0, 0)
+        self.control.worker.snapshot.update(state='FOLLOW', reachable=True, pwm=(32, 32))
+        status = self.tick(mode=3, epoch=2)
+        self.assertEqual(status['wheel_pwm'], [32, 32])
+
+    def test_save_and_select_excavation_and_drop_on_same_map(self):
+        self.action('auto_map')
+        self.action('auto_goal', map_id='map1', frame='map', x=1., y=0.)
+        self.action('auto_save_point', map_id='map1', kind='pickup')
+        self.action('auto_goal', map_id='map1', frame='map', x=2., y=-1.)
+        self.action('auto_save_point', map_id='map1', kind='drop')
+        self.action('auto_select_point', map_id='map1', kind='pickup')
+        self.assertEqual(self.control.goal, (1., 0.))
+        status = self.tick()
+        self.assertEqual(status['autonomy']['work_points']['drop'], (2., -1.))
+        self.action('auto_start', map_id='map1')
+        with self.assertRaises(ValueError):
+            self.action('auto_select_point', map_id='map1', kind='drop')
+        self.control.worker.snapshot.update(complete=True, pwm=(0, 0))
+        self.tick()
+        self.assertFalse(self.control.active)
+        self.assertIn('Excavation point reached', self.control.auto_error)
+        self.action('auto_select_point', map_id='map1', kind='drop')
+        self.assertEqual(self.control.goal, (2., -1.))
+        self.clock += 1.1
+        self.tick()
+        self.action('auto_reset')
+        self.assertEqual(self.control.work_points, {})
+
+    def test_saved_work_point_rejects_wrong_map_and_new_obstacle(self):
+        self.action('auto_map')
+        self.action('auto_goal', map_id='map1', frame='map', x=1., y=0.)
+        self.action('auto_save_point', map_id='map1', kind='pickup')
+        with self.assertRaises(ValueError):
+            self.action('auto_select_point', map_id='old', kind='pickup')
+        grid = self.control.worker.snapshot['map']
+        grid['cells'][10*20+12] = 2
+        with self.assertRaisesRegex(ValueError, 'blocked'):
+            self.action('auto_select_point', map_id='map1', kind='pickup')
+
     def test_relative_goal_uses_current_heading_and_remains_fixed(self):
         self.action('auto_map')
         self.action('auto_goal', map_id='map1', frame='relative', x=1., y=.5)

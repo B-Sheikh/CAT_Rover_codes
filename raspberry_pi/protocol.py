@@ -40,6 +40,8 @@ class Telemetry:
     boom_output_pwm: int | None = None
     bucket_output_pwm: int | None = None
     controller_role: int = 0 # 0 legacy single board, 1 wheels, 2 excavator
+    wheel_output_pwm: tuple | None = None # FL, RL, FR, RR peripheral settings
+    front_enable_bits: int | None = None # FL R/L bits 0/1, FR R/L bits 2/3
 
 
 def signed_pwm(value):
@@ -52,7 +54,7 @@ def signed_pwm(value):
 
 def parse_telemetry(raw, now):
     p = unframe(raw)
-    if len(p) not in (13, 16, 18, 19) or p[0] != 'T':
+    if len(p) not in (13, 16, 18, 19, 24) or p[0] != 'T':
         raise ValueError('Unexpected telemetry format')
     n = [uint(s) for s in p[1:16]]
     if n[2] not in (0, 1, 2, 3) or n[3] > 31 or any(v > 2100 for v in n[8:12]):
@@ -65,10 +67,14 @@ def parse_telemetry(raw, now):
     outputs = (None, None)
     if len(p) >= 18:
         outputs = tuple(signed_pwm(s) for s in p[16:18])
-    role = uint(p[18]) if len(p) == 19 else 0
-    if len(p) == 19 and role not in (1, 2):
+    role = uint(p[18]) if len(p) >= 19 else 0
+    if len(p) >= 19 and role not in (1, 2):
         raise ValueError('Invalid controller role')
-    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs, role)
+    wheels = tuple(signed_pwm(s) for s in p[19:23]) if len(p)==24 else None
+    enables = uint(p[23]) if len(p)==24 else None
+    if enables is not None and enables > 15:
+        raise ValueError('Invalid front enable bits')
+    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs, role, wheels, enables)
 
 
 def delta32(new, old):

@@ -1,0 +1,5 @@
+[
+  {"name": "Approach", "kind": "waypoint", "x": 0.25, "y": 0.0},
+  {"name": "Sand pile", "kind": "pickup", "x": 0.5, "y": -0.2},
+  {"name": "Unload area", "kind": "drop", "x": 0.8, "y": -0.65}
+]
