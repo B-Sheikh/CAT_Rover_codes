@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_core import config
 from lidar import Scan
@@ -12,6 +12,55 @@ from simulate import scene_scan
 
 
 class LidarNavigationTests(unittest.TestCase):
+    def test_gap_recovery_needs_three_stable_strict_stopped_matches(self):
+        from lidar_navigation import TrackingGapError
+        odom=LidarOdometry(config());odom.cfg['lidar_angle_sign']=1
+        anchor=scene_scan((0,0,0),odom.cfg,0,[]);odom.update(anchor,0)
+        with self.assertRaises(TrackingGapError):
+            odom.update(scene_scan((0,0,0),odom.cfg,1,[]),1)
+        for i in range(3):
+            stamp=1+i*.1;scan=scene_scan((0,0,0),odom.cfg,stamp,[])
+            recovered=odom.recover_stopped(scan,stamp)
+            self.assertEqual(recovered,i==2)
+            if i<2:self.assertIs(odom.previous,anchor)
+        self.assertEqual((odom.v,odom.w,odom.speed),(0,0,0))
+        self.assertTrue(odom.update(scene_scan((0,0,0),odom.cfg,1.3,[]),1.3))
+
+    def test_recovery_rejects_changed_position_and_bad_match_quality(self):
+        odom=LidarOdometry(config());odom.cfg['lidar_angle_sign']=1
+        anchor=scene_scan((0,0,0),odom.cfg,0,[]);odom.update(anchor,0)
+        scan=scene_scan((0,0,0),odom.cfg,1,[])
+        for pose,match in [((.03,0,0),{'rmse_m':.001,'overlap':1}),((0,0,0),{'rmse_m':.04,'overlap':1}),((0,0,0),{'rmse_m':.001,'overlap':.7})]:
+            odom.recovery_stamp=None
+            with patch('lidar_navigation.register_scan',return_value=(pose,match)):
+                self.assertFalse(odom.recover_stopped(scan,1))
+            self.assertIs(odom.previous,anchor)
+            self.assertEqual(odom.pose,(0,0,0))
+
+    def test_recent_trusted_scan_can_replace_rejected_old_keyframe(self):
+        from lidar_navigation import ScanTrackingError
+        odom=LidarOdometry(config())
+        odom.cfg['lidar_angle_sign']=1
+        anchor=scene_scan((0,0,0),odom.cfg,0,[])
+        recent=scene_scan((0,0,0),odom.cfg,.1,[])
+        odom.update(anchor,0);odom.update(recent,.1)
+        current=scene_scan((0,0,0),odom.cfg,.2,[])
+        with patch('lidar_navigation.register_scan',side_effect=[ScanTrackingError('old view changed'),((.001,0,0),{'rmse_m':.01})]) as match:
+            self.assertTrue(odom.update(current,.2))
+        self.assertIs(match.call_args_list[0].args[0],anchor)
+        self.assertIs(match.call_args_list[1].args[0],recent)
+        self.assertIs(odom.reference_scan,current)
+        previous=odom.previous;pose=odom.pose
+        failed=scene_scan((0,0,0),odom.cfg,.3,[])
+        with patch('lidar_navigation.register_scan',side_effect=ScanTrackingError('no trusted match')):
+            with self.assertRaises(ScanTrackingError):odom.update(failed,.3)
+        self.assertIs(odom.previous,previous)
+        self.assertEqual(odom.pose,pose)
+        with patch('lidar_navigation.register_scan') as match:
+            with self.assertRaisesRegex(RuntimeError,'tracking gap'):
+                odom.update(scene_scan((0,0,0),odom.cfg,1.1,[]),1.1)
+            match.assert_not_called()
+
     def setUp(self):
         self.cfg = config()
         self.cfg['lidar_angle_sign'] = 1
@@ -83,10 +132,16 @@ class LidarNavigationTests(unittest.TestCase):
         self.assertEqual(mission.step(scan, .15, True), (0, 0))
         mission = LidarMission(self.cfg)
         mission.cfg['waypoints'] = [[2, 0]]
-        # A close isolated obstacle vetoes forward movement, even with valid scan matching.
+        # A newly available reverse/detour route may start slowly, but its
+        # actual requested sweep must still clear the isolated front obstacle.
         scan = scene_scan((0, 0, 0), self.cfg, 0, [(0.6, 0, .1)])
-        self.assertEqual(mission.step(scan, 0, True), (0, 0))
-        self.assertIn(mission.state, ('BLOCKED', 'NO_PATH'))
+        pwm=mission.step(scan, 0, True)
+        if pwm!=(0,0):
+            from navigation import collision_free
+            self.assertTrue(collision_free(mission.odom.pose,mission.motion.v-mission.motion.w*self.cfg['track_width_m']/2,
+                                           mission.motion.v+mission.motion.w*self.cfg['track_width_m']/2,
+                                           scan,mission.grid,self.cfg,mission.odom.v,mission.odom.w))
+        else:self.assertIn(mission.state, ('BLOCKED', 'NO_PATH'))
 
     def test_pwm_sign_bound_and_zero(self):
         self.assertEqual(wheel_pwm(0, 0, self.cfg), (0, 0))

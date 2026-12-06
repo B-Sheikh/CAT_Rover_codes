@@ -39,7 +39,7 @@ static_assert(!ENCODERS_ENABLED || DRIVE_ENABLED,"Only the wheel board owns enco
 constexpr uint8_t IBUS_CHANNELS[6]={0,1,4,5,2,3};
 constexpr int8_t BOOM_SIGN=1,BUCKET_SIGN=1;
 constexpr uint8_t BOOM_MAX_PWM=255,BUCKET_MAX_PWM=255;
-constexpr uint16_t EXCAVATION_MAX_RUN_MS=2000;
+constexpr uint16_t EXCAVATION_MAX_RUN_MS=10000;
 // Radio command cap; USB hold-to-run is supervised by COMMAND_TIMEOUT_MS.
 constexpr uint8_t EXCAVATION_PWM_STEP=16; // 0 -> 255 in 320 ms at 50 Hz
 // Correct observed steering: A left, D right, for both USB and radio manual.
@@ -52,6 +52,7 @@ constexpr float WHEEL_DIAMETER_M[4]={0.12f,0.12f,0.12f,0.12f};
 constexpr float COUNTS_PER_REV[4]={600,600,600,600};
 constexpr float MAX_WHEEL_MPS=0.30f;
 constexpr uint8_t MAX_PWM=255,MANUAL_MAX_PWM=255;
+constexpr uint8_t RADIO_MAX_PWM=200;
 constexpr float KP[4]={160,160,160,160},KI[4]={80,80,80,80};
 constexpr float KF[4]={350,350,350,350};
 constexpr uint16_t COMMAND_TIMEOUT_MS=300,RC_TIMEOUT_MS=120,REVERSAL_PAUSE_MS=120;

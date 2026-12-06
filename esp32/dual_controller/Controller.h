@@ -178,7 +178,7 @@ float stick(uint16_t us) {
 }
 void arbitrate(uint32_t now) {
   bool valid=true;uint32_t micro=micros();
-  for(uint8_t i=0;i<4;i++) if(channelSeen[i]==0 || micro-channelSeen[i]>RC_TIMEOUT_MS*1000UL) valid=false;
+  for(uint8_t i=0;i<6;i++) if(channelSeen[i]==0 || micro-channelSeen[i]>RC_TIMEOUT_MS*1000UL) valid=false;
   // No software E-stop input; independent motor power cutoff required.
   // USB keyboard works without a receiver. A live radio STOP/disarm dominates.
   if(dashboardRequest==3) {
@@ -199,7 +199,7 @@ void arbitrate(uint32_t now) {
     }
   }
   bool neutral=valid && stick(channels[0])==0 && stick(channels[1])==0 &&
-    (!EXCAVATION_ENABLED || (stick(channels[4])==0 && stick(channels[5])==0));
+    stick(channels[4])==0 && stick(channels[5])==0;
   if(!valid || channels[3]<1700 || !HARDWARE_CONFIRMED || !outputsReady) {
     armed=false;stopObserved=false;changeMode(0);stopMotors();
     fault=(!HARDWARE_CONFIRMED || !outputsReady)?4:2;return;
@@ -214,7 +214,10 @@ void arbitrate(uint32_t now) {
   if(!armed){if(!stopObserved || !neutral)return;armed=true;}
   // Enter manual only with centered sticks, including transfer from AUTO.
   if(requested==1 && mode!=1 && !neutral){changeMode(0);return;}
-  if(requested==2 && (MANUAL_ONLY || !ENCODERS_ENABLED || !CALIBRATION_CONFIRMED)){fault=4;changeMode(0);return;}
+  // With the commissioned open-loop profile, CH5 high grants dashboard USB
+  // permission. Waiting for its explicit request is not a hardware setup fault.
+  if(requested==2 && MANUAL_ONLY){fault=0;changeMode(0);return;}
+  if(requested==2 && (!ENCODERS_ENABLED || !CALIBRATION_CONFIRMED)){fault=4;changeMode(0);return;}
   // Auto faults latch until STOP. MANUAL remains available with neutral sticks.
   if(requested==2 && (fault&24)){changeMode(0);return;}
   if(requested==1) fault=0;
@@ -321,7 +324,7 @@ void control(uint32_t now) {
   float scale=max(1.0f,max(fabs(left),fabs(right)));left/=scale;right/=scale;
   for(uint8_t i=0;i<4;i++) {
     int output=0;float desired=target[i<2?0:1];
-    if(mode==1){output=(i<2?left:right)*MANUAL_MAX_PWM;integral[i]=0;}
+    if(mode==1){output=(i<2?left:right)*RADIO_MAX_PWM;integral[i]=0;}
     else if(mode==3){output=haveCommand?(int)desired:0;integral[i]=0;}
     else if(haveCommand && fabs(desired)>0.005f) {
       desired=constrain(desired,-MAX_WHEEL_MPS,MAX_WHEEL_MPS);
@@ -341,9 +344,16 @@ void control(uint32_t now) {
       reverseUntil[i]=now+REVERSAL_PAUSE_MS;lastDriveSign[i]=sign;integral[i]=0;
     } else if(sign)lastDriveSign[i]=sign;
     if((int32_t)(reverseUntil[i]-now)>0)output=0;
-    // Limit PWM rise; zero/stop and reversal pause are immediate.
-    if(output>0)output=min(output,max(0,applied[i])+8);
-    if(output<0)output=max(output,min(0,applied[i])-8);
+    // Each wheel has its own output history. Shape both increases and decreases
+    // during keyboard turns so the inside wheels do not brake abruptly.
+    // Explicit zero, faults and reversal pauses still bypass the ramp.
+    if((mode==1 || mode==3) && output && applied[i]*output>0){
+      int step=max(1,(int)(400*dt));
+      output=constrain(output,applied[i]-step,applied[i]+step);
+    }else{
+      if(output>0)output=min(output,max(0,applied[i])+8);
+      if(output<0)output=max(output,min(0,applied[i])-8);
+    }
     applied[i]=output;rawMotor(i,output);
   }
 }

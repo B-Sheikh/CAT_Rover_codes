@@ -93,6 +93,9 @@ end limits, reverse escape and mechanical load holding.
 
 ## Radio and Pi
 
+See [FLYSKY_CONTROL.md](FLYSKY_CONTROL.md) for the full six-channel mapping,
+receiver/buffer pin connections, radio arming sequence and failsafe setup.
+
 - Receiver SERVO iBUS S -> U2 A1; U2 B1 -> **GPIO23 on both boards**.
 - U2 SN74LVC245A uses 3.3 V supply. One B1 output fans out to two GPIO inputs.
 - Receiver power -> rated regulated supply (existing FS-iA6B setup uses 5 V);
@@ -169,7 +172,7 @@ The Pi uses each board's own epoch and timestamp, requires fresh telemetry
 from both, and stops keyboard commands to both on a role mismatch, USB error,
 stale telemetry or board restart. Physical radio MANUAL remains under the
 radio operator's control and its receiver failsafe. Radio run caps remain
-2 seconds for implements; continuous keyboard holds require fresh commands.
+10 seconds for radio implements; re-centre to reset. Continuous keyboard holds require fresh commands.
 
 For a boot service after commissioning, copy `scripts/cat-rover.service` to
 `~/.config/systemd/user/cat-rover.service`, then run `systemctl --user daemon-reload`
@@ -199,3 +202,18 @@ unavailable for this profile. On this Pi, the installed service was temporarily
 configured on 22 November for config.wheel-test.json at effort 64 and explicit
 arming. While it is running, just use its dashboard; do not launch a duplicate.
 Restore the dual service template after both controllers are ready.
+
+## Turn-in-place control
+
+With keyboard armed, hold **Q** for a left pivot or **E** for a right pivot.
+Both wheels on the left side receive one signed PWM command and both on the
+right side receive the equal opposite command. At current settings the target
+is 200 PWM per side. Release W/S first; pivot combined with W/S or Q+E commands
+zero wheel motion. Switching from rolling travel to a pivot first sends neutral,
+then ramps the opposite side commands. Release stops immediately.
+
+Autonomous heading alignment also uses opposite side commands when a checked
+in-place rotation fits. Its state is `TURN_IN_PLACE`; a blocked turn instead
+uses the existing checked reverse-clearance recovery or stops. Equal opposite
+PWM requests zero net translation but cannot guarantee zero physical drift
+without measured wheel-speed feedback and adequate traction.

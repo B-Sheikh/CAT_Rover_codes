@@ -16,19 +16,53 @@ INPUT_TIMEOUT = 0.25
 TELEMETRY_TIMEOUT = 0.25
 
 
-def mix(keys, effort):
+def pivot_mix(keys, effort):
+    if not ('q' in keys or 'e' in keys):return None
+    if 'w' in keys or 's' in keys:return (0,0)
+    turn=int('e' in keys)-int('q' in keys)
+    return turn*effort,-turn*effort
+
+
+def mix(keys, effort, turn_effort=None):
     """Forward/reverse plus steering, normalized to bounded PWM effort."""
+    pivot=pivot_mix(keys,effort)
+    if pivot is not None:return pivot
     throttle = int('w' in keys) - int('s' in keys)
     turn = int('d' in keys) - int('a' in keys)
-    left, right = throttle + turn, throttle - turn
-    scale = max(1, abs(left), abs(right))
-    return round(effort * left / scale), round(effort * right / scale)
+    steering = effort if turn_effort is None else min(effort, turn_effort)
+    left, right = throttle*effort + turn*steering, throttle*effort - turn*steering
+    scale = max(1., abs(left)/effort, abs(right)/effort)
+    return round(left / scale), round(right / scale)
+
+
+def arc_mix(keys, effort, turn_effort):
+    """Rolling differential arcs with a powered inside side."""
+    pivot=pivot_mix(keys,effort)
+    if pivot is not None:return pivot
+    turn = int('d' in keys)-int('a' in keys)
+    throttle = int('w' in keys)-int('s' in keys)
+    if 'w' in keys and 's' in keys:
+        return 0, 0
+    if not throttle:
+        if not turn:
+            return 0, 0
+        throttle = 1
+    inside = max(round(.3*effort), effort-turn_effort)
+    if not turn:
+        return throttle*effort, throttle*effort
+    # Reverse arcs retain the same requested chassis yaw direction.
+    left, right = (effort, inside) if turn*throttle > 0 else (inside, effort)
+    return throttle*left, throttle*right
 
 
 class KeyboardControl:
-    def __init__(self, effort=255, boom_effort=255, bucket_effort=255, auto_arm=False):
+    def __init__(self, effort=255, boom_effort=255, bucket_effort=255, auto_arm=False, turn_effort=None, arc_steering=False):
         self.lock = threading.RLock()
         self.effort = effort
+        self.turn_effort = turn_effort
+        self.arc_steering = arc_steering
+        self.shaped_wheels = (0., 0.)
+        self.shaped_at = None
         self.boom_effort = boom_effort
         self.bucket_effort = bucket_effort
         self.implements_armed = self.implements_ready = False
@@ -54,6 +88,8 @@ class KeyboardControl:
             self.keys.clear()
             self.owner = None
             self.epoch = None
+            self.shaped_wheels = (0., 0.)
+            self.shaped_at = None
             self.startup_pending=self.auto_arm
             self.error = reason
 
@@ -68,8 +104,8 @@ class KeyboardControl:
             if (op not in ('arm', 'state', 'stop', 'arm_implements', 'disarm_implements') or not isinstance(session, str)
                     or not 1 <= len(session) <= 64 or type(seq) is not int or not 0 <= seq <= 0xffffffff
                     or type(stamp) not in (int, float) or not 0 <= now - stamp <= INPUT_TIMEOUT
-                    or not isinstance(keys, list) or len(keys) > 8
-                    or any(type(k) is not str or k not in ('w', 'a', 's', 'd', 'i', 'k', 'j', 'l') for k in keys)):
+                    or not isinstance(keys, list) or len(keys) > 10
+                    or any(type(k) is not str or k not in ('w', 'a', 's', 'd', 'q', 'e', 'i', 'k', 'j', 'l') for k in keys)):
                 raise ValueError('Invalid or expired keyboard input')
             if seq <= self.sequences.get(session, -1):
                 raise ValueError('Out-of-order keyboard input')
@@ -161,7 +197,24 @@ class KeyboardControl:
                         self.ready = True
                         self.zero_until = now + 0.15
                     if now >= self.zero_until:
-                        left, right = mix(self.keys, self.effort)
+                        if self.arc_steering:
+                            target = arc_mix(self.keys, self.effort, self.turn_effort or self.effort)
+                            dt = .05 if self.shaped_at is None else max(0., min(.1, now-self.shaped_at))
+                            if (('q' in self.keys or 'e' in self.keys)
+                                    and abs(sum(self.shaped_wheels))>1e-6):
+                                # Neutral transition before starting a pivot.
+                                self.shaped_wheels=(0.,0.)
+                            elif target == (0, 0):
+                                self.shaped_wheels = (0., 0.)
+                            else:
+                                # Stop before reversal; never ramp through a stale direction.
+                                self.shaped_wheels = tuple(
+                                    0. if old*new < 0 else old+max(-600*dt, min(600*dt,new-old))
+                                    for old,new in zip(self.shaped_wheels,target))
+                            self.shaped_at = now
+                            left,right = map(round,self.shaped_wheels)
+                        else:
+                            left, right = mix(self.keys, self.effort, self.turn_effort)
                     if self.implements_armed:
                         if not self.implements_ready:
                             left = right = 0  # neutral excavator arming handshake
@@ -238,9 +291,13 @@ def main():
     parser.add_argument('--effort', type=int, default=255, help='Open-loop wheel PWM, 1..255 (default 255, full power)')
     parser.add_argument('--boom-effort', type=int, default=255, help='Boom PWM 1..255, default 255 (full power)')
     parser.add_argument('--bucket-effort', type=int, default=255, help='Bucket PWM 1..255, default 255 (full power)')
+    parser.add_argument('--turn-effort', type=int, help='Keyboard steering PWM, 1..wheel effort; defaults to wheel effort')
+    parser.add_argument('--arc-steering', action='store_true', help='Rolling arcs with gradual effort changes; A/D alone roll forward')
     args = parser.parse_args()
     if not 1 <= args.effort <= 255:
         parser.error('--effort must be 1..255')
+    if args.turn_effort is not None and not 1 <= args.turn_effort <= args.effort:
+        parser.error('--turn-effort must be 1..wheel effort')
     if not 1 <= args.boom_effort <= 255 or not 1 <= args.bucket_effort <= 255:
         parser.error('Require --boom-effort 1..255 and --bucket-effort 1..255')
     args.device = controller_port(args.device, args.config)
@@ -254,7 +311,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     from autonomy_web import RoverControl
-    control = RoverControl(KeyboardControl(args.effort, args.boom_effort, args.bucket_effort, auto_arm=args.auto_arm), args.config)
+    control = RoverControl(KeyboardControl(args.effort, args.boom_effort, args.bucket_effort, auto_arm=args.auto_arm, turn_effort=args.turn_effort, arc_steering=args.arc_steering), args.config)
     with ExitStack() as stack:
         link = None
         controller_error = ''

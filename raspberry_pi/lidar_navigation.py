@@ -17,6 +17,10 @@ class ScanTrackingError(RuntimeError):
     """A scan cannot establish a trusted pose; retain the last accepted reference."""
 
 
+class TrackingGapError(RuntimeError):
+    """Lost continuity; motion stays forbidden until stopped relocalization."""
+
+
 def register_scan(*args):
     try:
         return match_scan(*args)
@@ -33,16 +37,53 @@ class LidarOdometry:
         self.reference_scan = None
         self.reference_pose = self.pose
         self.match = None
+        self.recovery_samples=[]
+        self.recovery_stamp=None
+
+    def recover_stopped(self,scan,now):
+        """Require three fresh, stable matches to the retained trusted reference.
+
+        Caller must independently verify fresh STOP telemetry and no active
+        command for one second. This never authorizes resuming an old mission.
+        """
+        if not scan_usable(scan,self.cfg,now) or self.previous is None:
+            self.recovery_samples=[]
+            return False
+        if scan.received==self.recovery_stamp:return False
+        self.recovery_stamp=scan.received
+        try:
+            pose,match=register_scan(self.previous,scan,self.pose,self.pose)
+            if (math.dist(pose[:2],self.pose[:2])>.02 or abs(wrap(pose[2]-self.pose[2]))>math.radians(1)
+                    or match.get('rmse_m',1)>.025 or match.get('overlap',0)<.8):
+                raise ScanTrackingError('Stopped pose has not been verified')
+            if self.recovery_samples:
+                stamp,previous=self.recovery_samples[-1]
+                if (not 0<scan.received-stamp<=self.cfg['lidar_tracking_max_gap_s']
+                        or math.dist(pose[:2],previous[:2])>.01
+                        or abs(wrap(pose[2]-previous[2]))>math.radians(.5)):
+                    raise ScanTrackingError('Stopped recovery matches are inconsistent')
+        except ScanTrackingError:
+            self.recovery_samples=[]
+            return False
+        self.recovery_samples.append((scan.received,pose))
+        if len(self.recovery_samples)<3:return False
+        self.pose=pose;self.match=match
+        self.previous=self.reference_scan=scan
+        self.reference_pose=pose
+        self.v=self.w=self.speed=0.
+        self.recovery_samples=[]
+        return True
 
     def update(self, scan, now):
         if not scan_usable(scan, self.cfg, now):
             raise RuntimeError('LiDAR stale or insufficient tracking returns')
+        refreshed_reference=False
         if self.previous is not None:
             dt = scan.received - self.previous.received
             if dt == 0:
                 return False
             if not 0 < dt <= self.cfg.get('lidar_tracking_max_gap_s', self.cfg['lidar_max_age_s']):
-                raise RuntimeError('LiDAR tracking gap; restart from a known origin')
+                raise TrackingGapError(f'LiDAR tracking gap ({dt:.2f}s since last accepted scan); stop for relocalization or reset at a known origin')
             old = self.pose
             # Seed only from measured scan motion, never wheel counts or commanded PWM.
             prediction = (old[0] + self.v * math.cos(old[2]) * dt,
@@ -50,7 +91,15 @@ class LidarOdometry:
                           wrap(old[2] + self.w * dt))
             # Keep a fixed scan reference while near the same location. Chaining
             # every noisy revolution into the next makes stationary error drift.
-            pose, match = register_scan(self.reference_scan, scan, self.reference_pose, prediction)
+            try:
+                pose, match = register_scan(self.reference_scan, scan, self.reference_pose, prediction)
+            except ScanTrackingError:
+                if self.reference_scan is self.previous:raise
+                # A moved implement or changing view can invalidate an older
+                # keyframe while successive trusted scans still overlap. The
+                # same ICP acceptance and motion bounds apply to this fallback.
+                pose,match=register_scan(self.previous,scan,old,prediction)
+                refreshed_reference=True
             distance = math.dist(pose[:2], old[:2])
             yaw = wrap(pose[2] - old[2])
             if (distance > self.cfg['max_wheel_mps'] * dt + .015
@@ -67,7 +116,7 @@ class LidarOdometry:
             _, self.match = register_scan(scan, scan, self.pose, self.pose)
             self.speed = 0.
         self.previous = scan
-        if (self.reference_scan is None
+        if (self.reference_scan is None or refreshed_reference
                 or math.dist(self.pose[:2], self.reference_pose[:2]) >= .10
                 or abs(wrap(self.pose[2]-self.reference_pose[2])) >= math.radians(10)):
             self.reference_scan = scan
@@ -79,6 +128,14 @@ def wheel_pwm(left, right, cfg):
     """Feed-forward effort; safety speed must be an upper bound measured on rover."""
     return tuple(round(max(-1., min(1., v / cfg['max_wheel_mps']))
                        * cfg['lidar_drive_max_pwm']) for v in (left, right))
+
+
+def minimum_pivot(left, right, cfg):
+    """Apply the pivot effort floor before checking the actual swept request."""
+    if abs(left+right)>1e-9 or abs(right-left)<1e-9:return left,right
+    floor=cfg.get('navigation_min_pivot_pwm',0)*cfg['max_wheel_mps']/cfg['lidar_drive_max_pwm']
+    magnitude=max(abs(left),abs(right),floor)
+    return math.copysign(magnitude,left),math.copysign(magnitude,right)
 
 
 class LidarMission:
@@ -103,12 +160,38 @@ class LidarMission:
         self.progress_pose = (0., 0.)
         self.progress_time = self.started = None
         self.state = 'WAIT_SCAN'
+        self.avoid_turn = 0
+        self.reverse_recovery_origin = None
+        self.travelled_poses = deque(maxlen=6000)
 
     def plan_to_goal(self, goal):
         goal=tuple(goal)
-        if self.path_goal!=goal:self.route_history.clear()
+        if (self.path_goal==goal and self.route_reason=='REVERSE_CLEARANCE_PREFIX'
+                and self.path and math.dist(self.odom.pose[:2],self.path[-1])>.07):
+            retreat=remaining_path(self.odom.pose,self.path,self.grid.res)
+            if observed_path_clear(self.odom.pose,retreat,self.grid):
+                self.path=retreat
+                return retreat
+        if self.path_goal!=goal:
+            self.route_history.clear()
+            self.reverse_recovery_origin=None
         if self.path_goal==goal and self.path and (not self.route_history or self.path!=self.route_history[0]):
             self.route_history.appendleft(list(self.path))
+        # Try the measured return corridor before the time-bounded lattice
+        # search, so a known return does not repeatedly consume the scan budget.
+        if self.cfg.get('navigation_allow_reverse',False) and len(self.travelled_poses)>2:
+            trail=list(self.travelled_poses)
+            index=min(range(len(trail)),key=lambda i:math.dist(trail[i][:2],goal))
+            if math.dist(trail[index][:2],goal)<=self.cfg['goal_tolerance_m'] and index<len(trail)-2:
+                retrace=[tuple(self.odom.pose[:2])]
+                for pose in reversed(trail[index:]):
+                    if math.dist(retrace[-1],pose[:2])>=.10:retrace.append(tuple(pose[:2]))
+                if math.dist(retrace[-1],goal)>1e-6:retrace.append(goal)
+                if observed_path_clear(self.odom.pose,retrace,self.grid):
+                    self.path=retrace
+                    self.path_goal=goal
+                    self.route_reason='VALIDATED_TRAVELLED_ROUTE'
+                    return retrace
         candidate=self.grid.plan(self.odom.pose,goal)
         self.route_reason=getattr(self.grid,'plan_reason','ROUTE_READY' if candidate else 'NO_OBSERVED_ROUTE')
         def length(path):return sum(math.dist(a,b) for a,b in zip(path,path[1:]))
@@ -143,6 +226,9 @@ class LidarMission:
         changed = self.odom.update(scan, now)
         if changed:
             self.grid.update(self.odom.pose, scan)
+            if (not self.travelled_poses or math.dist(self.travelled_poses[-1][:2],self.odom.pose[:2])>=.025
+                    or abs(wrap(self.travelled_poses[-1][2]-self.odom.pose[2]))>=math.radians(5)):
+                self.travelled_poses.append(self.odom.pose)
         if self.complete:
             self.motion.reset(now)
             self.state = 'COMPLETE'
@@ -179,7 +265,10 @@ class LidarMission:
         # Replan for each registered scan; never map the same scan at multiple poses.
         if changed or not self.path:
             self.plan_to_goal(goal)
+        previous_motion_time=self.motion.last
+        steering_dt=.05 if previous_motion_time is None else max(0.,min(.2,now-previous_motion_time))
         left, right = self.motion.command(self.odom.pose, self.path, self.cfg, now, distance)
+        left,right=minimum_pivot(left,right,self.cfg)
         # Check the shaped request and continued measured motion before sending
         # PWM; shaping never bypasses the live collision veto.
         rectangular = self.cfg.get('lidar_rectangular_footprint', False)
@@ -204,20 +293,63 @@ class LidarMission:
                 if collision_free(self.odom.pose, l, r, scan, self.grid, self.cfg, measured, self.odom.w):
                     left, right, safe = l, r, True
                     break
+        avoiding=False
+        if not safe and rectangular and self.path and (left+right)/2>0:
+            # Try forward arcs on either side of a newly observed obstruction.
+            # Every candidate checks current scan hits, unknown map cells,
+            # full chassis sweep, stopping distance and continued measured motion.
+            ratio=self.cfg.get('navigation_min_inner_ratio',.3)
+            bearing=math.atan2(goal[1]-self.odom.pose[1],goal[0]-self.odom.pose[0])
+            choices=[]
+            for scale in (1.,.75,.5):
+                v=(left+right)/2*scale
+                cap=min(self.cfg['max_yaw_radps'],2*v*(1-ratio)/((1+ratio)*self.cfg['track_width_m']))
+                for direction in (1,-1):
+                    w=max(self.motion.w-self.cfg['navigation_yaw_accel_radps2']*steering_dt,
+                          min(self.motion.w+self.cfg['navigation_yaw_accel_radps2']*steering_dt,direction*cap))
+                    if abs(w)>cap+1e-9 or w*direction<=0:continue
+                    l,r=v-w*self.cfg['track_width_m']/2,v+w*self.cfg['track_width_m']/2
+                    if min(l,r)<ratio*max(l,r)-1e-9:continue
+                    heading_error=abs(wrap(bearing-self.odom.pose[2]-w*.5))
+                    if heading_error>math.pi/2:continue
+                    if collision_free(self.odom.pose,l,r,scan,self.grid,self.cfg,measured,self.odom.w):
+                        score=heading_error+.2*(1-scale)+(.15 if self.avoid_turn and direction!=self.avoid_turn else 0.)
+                        choices.append((score,l,r,direction))
+            if choices:
+                _,left,right,self.avoid_turn=min(choices)
+                safe=avoiding=True
         if not safe and rectangular and abs(right-left)>1e-6:
             # A lattice corner can require rotation before forward motion. Keep
             # the ramped yaw command and try a checked pivot instead of repeatedly
             # stopping and restarting a forward arc that cannot fit yet.
             w=(right-left)/self.cfg['track_width_m']
             l,r=-w*self.cfg['track_width_m']/2,w*self.cfg['track_width_m']/2
+            l,r=minimum_pivot(l,r,self.cfg)
             if collision_free(self.odom.pose,l,r,scan,self.grid,self.cfg,measured,self.odom.w):
                 left,right,safe=l,r,True
+        recovering=False
+        if (not safe and rectangular and self.cfg.get('navigation_allow_reverse',False)
+                and self.odom.v<=.02
+                and abs(wrap(math.atan2(goal[1]-self.odom.pose[1],goal[0]-self.odom.pose[0])-self.odom.pose[2]))>math.radians(45)):
+            # A lattice path can require a turn before the physical controller
+            # has reached a roomy pose. Retreat a bounded distance if its entire
+            # rear stopping sweep is observed clear, then replan each scan.
+            origin=self.reverse_recovery_origin or self.odom.pose[:2]
+            if math.dist(origin,self.odom.pose[:2])<.5:
+                speed=min(.10,self.cfg['cruise_mps']*.5,
+                          max(0.,-self.motion.v)+self.cfg['navigation_accel_mps2']*steering_dt)
+                l=r=-speed
+                if speed>0 and collision_free(self.odom.pose,l,r,scan,self.grid,self.cfg,measured,self.odom.w):
+                    left,right,safe=l,r,True
+                    recovering=True
+                    self.reverse_recovery_origin=origin
         if not safe:
             self.motion.reset(now)
             self.state = 'BLOCKED'
             return 0, 0
         self.motion.commit(left, right, self.cfg)
-        self.state = 'FOLLOW' if self.path else 'NO_PATH'
+        self.state = ('TURN_IN_PLACE' if abs(left+right)<1e-9 and abs(right-left)>1e-6 else
+                      'REVERSE_CLEARANCE' if recovering else 'AVOID_OBSTACLE' if avoiding else 'FOLLOW' if self.path else 'NO_PATH')
         return wheel_pwm(left, right, self.cfg)
 
 
@@ -229,7 +361,7 @@ class UsbDrive:
         self.ready_at = None
         self.previous = None
 
-    def tick(self, link, pkt, now, pwm):
+    def tick(self, link, pkt, now, pwm, aux=None):
         if pkt is None or not 0 <= now-pkt.received <= .25:
             raise RuntimeError('USB telemetry missing/stale')
         if self.previous and delta32(pkt.ms, self.previous.ms) < 0:
@@ -251,4 +383,11 @@ class UsbDrive:
             self.ready_at = now + .2
         if pkt.mode != 3 or pkt.epoch != self.epoch or pkt.fault:
             raise RuntimeError('Controller stopped or changed mode; explicit restart required')
-        link.send_keyboard(pkt, *(pwm if now >= self.ready_at else (0, 0)))
+        if aux is not None:
+            if not pkt.implements_enabled:
+                raise RuntimeError('Excavator firmware unavailable')
+            # All wheel commands remain neutral throughout actuator operation.
+            boom,bucket=aux if pkt.implements_armed and now >= self.ready_at else (0,0)
+            link.send_keyboard(pkt,0,0,boom,bucket,True)
+        else:
+            link.send_keyboard(pkt, *(pwm if now >= self.ready_at else (0, 0)))

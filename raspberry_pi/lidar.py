@@ -24,9 +24,11 @@ def convert_scan(raw, cfg, now):
             continue
         a = math.radians(cfg['lidar_angle_sign']*degrees + cfg['lidar_yaw_deg'])
         point = (cfg['lidar_x_m']+r*math.cos(a), cfg['lidar_y_m']+r*math.sin(a))
-        if (cfg.get('lidar_self_mask_enabled', False)
-                and abs(point[0]) <= cfg['body_length_m']/2
-                and abs(point[1]) <= cfg['body_width_m']/2):
+        inside_body=(abs(point[0]) <= cfg['body_length_m']/2
+                     and abs(point[1]) <= cfg['body_width_m']/2)
+        confirmed_frame=any(x0 <= point[0] <= x1 and y0 <= point[1] <= y1
+                            for x0,y0,x1,y1 in cfg.get('lidar_frame_masks', []))
+        if cfg.get('lidar_self_mask_enabled', False) and (inside_body or confirmed_frame):
             frame_points.append(point)
             continue
         points.append(point)

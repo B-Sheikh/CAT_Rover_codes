@@ -23,6 +23,19 @@ def config():
 
 
 class PartialScanTests(unittest.TestCase):
+    def test_confirmed_edge_frame_mask_excludes_only_the_calibrated_patch(self):
+        cfg=config();cfg['lidar_frame_masks']=[[-.315,-.05,-.285,0.]]
+        validate(cfg)
+        points=[(-.305,-.025),(-.325,-.025),(-.305,-.065)]
+        raw=[(15,math.degrees(math.atan2(y,x)),math.hypot(x,y)*1000) for x,y in points]
+        scan=convert_scan(raw,cfg,0)
+        self.assertEqual(len(scan.frame_points),1)
+        self.assertEqual(len(scan.points),2)
+        cfg['lidar_self_mask_enabled']=False
+        self.assertEqual(len(convert_scan(raw,cfg,0).points),3)
+        cfg['lidar_frame_masks']=[[-.4,-.05,-.285,0.]]
+        with self.assertRaises(ValueError):validate(cfg)
+
     def test_coverage_never_gates_a_fresh_scan(self):
         cfg=config()
         for legacy_limit in (0, 1, 12, 360):
@@ -184,6 +197,20 @@ class ClearanceCacheTests(unittest.TestCase):
         close=FootprintGrid(cfg);close.free[:]=True
         close.update((0,0,0),Scan(((0,.27),),0,359))
         self.assertFalse(close.pose_clear((0,0,0)))
+
+    def test_reobserved_hit_bounds_do_not_accumulate_old_scan_noise(self):
+        cfg=config();cfg.update(grid_resolution_m=.05,margin_m=.02)
+        g=FootprintGrid(cfg);g.free[:]=True
+        g.update((0,0,0),Scan(((0,.265),(0,.268)),0,359))
+        self.assertFalse(g.pose_clear((0,0,0)))
+        # All points share one cell, but the newly observed surface lies outside
+        # the configured 2 cm clearance. Old extremes must not thicken it forever.
+        self.assertEqual(g.cell(0,.265),g.cell(0,.285))
+        g.update((0,0,0),Scan(((0,.285),(0,.288)),.1,359))
+        self.assertTrue(g.pose_clear((0,0,0)))
+        bounds=g.hit_bounds[g.cell(0,.285)[1],g.cell(0,.285)[0]].copy()
+        g.update((0,0,0),Scan((),.2,360))
+        self.assertTrue(np.array_equal(bounds,g.hit_bounds[g.cell(0,.285)[1],g.cell(0,.285)[0]]))
 
     def test_clearance_prefix_can_leave_a_tight_turning_position(self):
         cfg=config();cfg.update(grid_resolution_m=.05,margin_m=.03)

@@ -45,14 +45,18 @@ class MappingWorker:
         self.reset_requested = False
         self.goal = None
         self.running = False
+        self.spin_requested=False
+        self.stationary_verified=False
+        self.stationary_updated=0.
         self.map_id=secrets.token_hex(8)
         self.snapshot=planning_view(cfg,self.map_id)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def command(self, *, goal=None, running=False, reset=False):
+    def command(self, *, goal=None, running=False, reset=False, spin=False):
         with self.lock:
             self.goal, self.running = goal, running
+            self.spin_requested=spin
             self.reset_requested |= reset
             self.revision += 1
             return self.revision
@@ -61,17 +65,24 @@ class MappingWorker:
         with self.lock:
             return dict(self.snapshot)
 
+    def set_stationary(self,verified):
+        with self.lock:
+            self.stationary_verified=bool(verified)
+            self.stationary_updated=time.monotonic()
+
     def _run(self):
         lidar = None
         try:
             import numpy as np
             from lidar import Lidar, scan_usable
-            from lidar_navigation import LidarMission, ScanTrackingError
+            from lidar_navigation import LidarMission, ScanTrackingError, TrackingGapError
             cfg = dict(self.cfg, operator_confirm_stations=False)
             lidar = Lidar(cfg)
             mission = LidarMission(cfg)
+            rotation=None
             version = -1
             fault = ''
+            recoverable_gap=False
             map_id = self.map_id
             view = planning_view(cfg,map_id)
             last_attempt = None
@@ -82,17 +93,25 @@ class MappingWorker:
                 began = time.monotonic()
                 with self.lock:
                     revision, goal, running = self.revision, self.goal, self.running
+                    spin=self.spin_requested
                     reset = self.reset_requested
+                    stationary=(self.stationary_verified and 0<=began-self.stationary_updated<=.25)
                     self.reset_requested = False
+                if not stationary or running or spin:
+                    mission.odom.recovery_samples=[]
+                    mission.odom.recovery_stamp=None
                 if reset:
                     mission = LidarMission(cfg)
                     map_id = secrets.token_hex(8)
                     fault = ''
+                    recoverable_gap=False
                     view = planning_view(cfg,map_id,revision)
                     last_attempt = None
                     map_view = view['map']
                     map_time = -math.inf
                 if revision != version:
+                    from station_rotation import PickupDeparture
+                    rotation=PickupDeparture() if spin else None
                     new_goal=tuple(goal or (0.,0.))
                     if tuple(mission.cfg['waypoints'][0])!=new_goal:
                         mission.path=[]
@@ -102,9 +121,21 @@ class MappingWorker:
                     mission.started = mission.progress_time = None
                     mission.motion.reset()
                     version = revision
+                    # Acknowledge receipt before scan matching or route search.
+                    # This snapshot cannot authorize motion: its output is zero
+                    # and ready stays false until processing has completed.
+                    with self.lock:
+                        if version==self.revision:
+                            self.snapshot=dict(view,revision=version,state='PLANNING',
+                                               ready=False,pwm=(0,0),complete=False)
                 scan = None
                 try:
                     scan = lidar.get()
+                    if fault and recoverable_gap and stationary and not running and not spin:
+                        if mission.odom.recover_stopped(scan,began):
+                            fault='';recoverable_gap=False
+                            mission.motion.reset()
+                            last_attempt=None
                     if fault:
                         raise RuntimeError(fault)
                     if not scan_usable(scan, cfg, began):
@@ -127,6 +158,9 @@ class MappingWorker:
                         continue
                     last_attempt = attempt
                     pwm = mission.step(scan, began, drive=running and goal is not None)
+                    if rotation is not None:
+                        pwm=rotation.step(mission.odom.pose,scan,mission.grid,cfg,began,mission.odom.v,mission.odom.w)
+                        mission.state=rotation.state
                     now = time.monotonic()
                     if not scan_usable(scan, cfg, now):
                         raise ScanTrackingError('Scan expired during navigation processing')
@@ -143,6 +177,7 @@ class MappingWorker:
                         pwm=(0,0)
                         mission.motion.reset()
                         mission.state='WAIT_ROUTE'
+                    if rotation is not None:reachable=True
                     # Publish control results per new scan. Build the large display
                     # arrays at 5 Hz; they are never used to authorize wheel motion.
                     if map_view is None or now-map_time >= .20:
@@ -156,21 +191,32 @@ class MappingWorker:
                         map_time = now
                     route_messages={
                         'CURRENT_FOOTPRINT_NOT_CLEAR':'Current chassis footprint has occupied or unobserved cells',
-                        'NO_SAFE_START_HEADING':'No observed swept turn fits from the current heading',
+                        'NO_SAFE_START_HEADING':'No observed turn or checked reverse exit fits from the current heading',
                         'SEARCH_BUDGET_NO_PROGRESS':'Planning time budget reached; retrying',
                         'NO_CONNECTED_OBSERVED_ROUTE':'No connected observed path is available yet'}
                     route_message=route_messages.get(mission.route_reason,'Waiting for connected observed space') if not reachable else ''
+                    footprint_obstacles=mission.grid.footprint_obstacles(mission.odom.pose) if hasattr(mission.grid,'footprint_obstacles') else []
+                    if not reachable and footprint_obstacles:
+                        obstruction=footprint_obstacles[0]
+                        route_message+=(f'; measured return at body x={obstruction["body_x_m"]:.3f} m, '
+                                        f'y={obstruction["body_y_m"]:.3f} m; clearance '
+                                        f'{obstruction["clearance_m"]*100:.1f} cm / required {cfg["margin_m"]*100:.1f} cm')
                     route_error='Waiting for an observed route: '+route_message if running and not reachable else ''
                     result = {'state': mission.state, 'error': route_error, 'ready': True,
                               'localized':True, 'route_reason':mission.route_reason, 'route_message':route_message, 'revision': version,
                               'map_id': map_id, 'pose': mission.odom.pose, 'goal': goal,
                               'reachable': reachable, 'goal_reachable':goal_reachable, 'path': preview, 'pwm': pwm,
                               'complete': mission.complete, 'computed': time.monotonic(),
+                              'rotation_complete': bool(rotation and rotation.complete),
+                              'rotation_degrees': math.degrees(rotation.angle) if rotation else 0.,
+                              'departure_reverse_m': rotation.reverse_distance if rotation else 0.,
                               'scan_received': scan.received, 'scan_points': len(scan.points),
                               'scan_match': mission.odom.match,
                               'cruise_mps': cfg['cruise_mps'],
                               'command_velocity': {'linear_mps': mission.motion.v, 'yaw_radps': mission.motion.w},
                               'processing_s': time.monotonic()-began,
+                              'footprint_obstacles': footprint_obstacles,
+                              'travelled_path': [p[:2] for p in list(mission.travelled_poses)[::max(1,len(mission.travelled_poses)//500)]],
                               'map_version': f'{map_id}:{map_number}', 'map_computed': map_time,
                               'map': map_view}
                 except Exception as exc:
@@ -179,15 +225,20 @@ class MappingWorker:
                     initial_wait=isinstance(exc,ScanTrackingError) and previous is None
                     retry = initial_wait or (isinstance(exc, ScanTrackingError) and scan is not None and previous is not None
                              and 0 <= scan.received-previous.received <= cfg['lidar_tracking_max_gap_s'])
+                    recoverable_gap = (recoverable_gap or isinstance(exc,TrackingGapError)
+                                       or isinstance(exc,ScanTrackingError) and previous is not None and scan is not None
+                                       and scan.received-previous.received>cfg['lidar_tracking_max_gap_s'])
                     fault = '' if retry else str(exc)
                     # A rejected pose never drives. One noisy revolution can be
                     # retried against the last accepted scan while its gap is valid.
                     # The USB supervisor holds zero during bounded tracking recovery.
-                    result = dict(view, state='WAIT_LOCALIZATION' if initial_wait else 'TRACKING_HOLD' if retry else 'FAULT',
+                    result = dict(view, state='RECOVER_LOCALIZATION' if fault and recoverable_gap and stationary and not running and not spin else 'WAIT_LOCALIZATION' if initial_wait else 'TRACKING_HOLD' if retry else 'FAULT',
                                   error=('Waiting for usable LiDAR positioning features: '+str(exc)) if initial_wait else str(exc),
                                   localized=previous is not None,
                                   ready=False, reachable=False, pwm=(0, 0), path=[],
                                   revision=version, map_id=map_id)
+                    if fault and recoverable_gap and stationary and not running and not spin:
+                        result['error']='Rechecking stopped pose: waiting for three consistent trusted-scan matches; mission remains stopped'
                 result['processing_s'] = time.monotonic()-began
                 result.update(scan_diagnostics(scan, cfg, time.monotonic()))
                 view = result
@@ -236,12 +287,28 @@ class RoverControl:
         self.map_reset_pending=False
         self.work_points = {}
         self.selected_work_point = None
+        self.excavation_recipe = None
+        self.excavation_cycle = None
+        self.drop_recipe = None
+        self.cycle_kind = None
+        self.pending_revision = None
+        self.worker_wait_since = None
+        self.rotate_after_pickup=False
+        self.post_pickup_spin=False
 
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
                 and 0 <= now-snapshot.get('scan_received', 0) <= self.cfg['lidar_max_age_s'])
 
     def halt(self, reason):
+        self.rotate_after_pickup=False
+        self.post_pickup_spin=False
+        self.pending_revision = None
+        self.worker_wait_since = None
+        self.drop_recipe = None
+        self.cycle_kind = None
+        self.excavation_recipe = None
+        self.excavation_cycle = None
         self.active = False
         self.owner = None
         self.drive = None
@@ -402,6 +469,27 @@ class RoverControl:
             if self.packet.fault & ~2:
                 raise ValueError('ESP32 fault prevents navigation')
             from lidar_navigation import UsbDrive
+            recipe=data.get('excavation_recipe')
+            # Departure from pickup is planned against the selected drop point.
+            # Never force a fixed reverse distance or a full-circle turn here;
+            # the normal LiDAR planner chooses forward, reverse, or a pivot.
+            self.rotate_after_pickup=False
+            drop_recipe=None
+            if recipe is not None:
+                rotate=recipe.get('rotate_after_pickup',False)
+                if type(rotate) is not bool:raise ValueError('Adaptive departure setting must be enabled or disabled')
+                from excavation_cycle import validate_recipe,validate_drop_recipe
+                validate_recipe(recipe)
+                drop_recipe=validate_drop_recipe(recipe)
+                recipe=validate_recipe(recipe)
+                if self.selected_work_point!='pickup' or 'drop' not in self.work_points:
+                    raise ValueError('Save excavation and drop points, then select excavation before starting this mission')
+                if not self.packet.implements_enabled:
+                    raise ValueError('Excavator controller unavailable')
+            self.excavation_recipe=recipe
+            self.drop_recipe=drop_recipe
+            self.cycle_kind=None
+            self.excavation_cycle=None
             self.drive = UsbDrive()
             self.active, self.owner, self.last_input = True, session, now
             self.revision = self.worker.command(goal=self.goal, running=True)
@@ -427,6 +515,13 @@ class RoverControl:
                 self.revision = self.worker.command(reset=True)
                 self.goal = None
             snapshot = self.worker.get() if self.worker else {}
+            if snapshot.get('ready') and not self.active and self.auto_error.startswith('LiDAR tracking gap'):
+                self.auto_error='LiDAR positioning recovered. Mission stopped; start again explicitly.'
+            if self.worker and callable(getattr(self.worker,'set_stationary',None)):
+                verified=(pkt is not None and pkt.mode==0 and 0<=now-pkt.received<=.25
+                          and self.stopped_at is not None and now-self.stopped_at>=1.
+                          and not self.active and not self.keyboard.armed)
+                self.worker.set_stationary(verified)
             if self.worker and pkt and pkt.mode!=0 and not snapshot.get('localized',snapshot.get('ready',False)):
                 self.origin_reference_valid=False
             if restarted:
@@ -436,13 +531,27 @@ class RoverControl:
             now = max(now, time.monotonic())
             if self.active:
                 try:
+                    aux=None
                     if now-self.last_input > .75:
                         raise RuntimeError('Browser heartbeat lost; restart navigation explicitly')
                     if snapshot.get('state') == 'FAULT':
                         raise RuntimeError(snapshot.get('error', 'LiDAR tracking failed'))
                     # Await the worker acknowledging this start, with no nonzero output.
                     pwm = (0, 0)
-                    if snapshot.get('revision') == self.revision:
+                    planning=(snapshot.get('revision')!=self.revision or snapshot.get('state')=='PLANNING')
+                    if planning:
+                        if self.pending_revision!=self.revision:
+                            self.pending_revision=self.revision
+                            self.worker_wait_since=now
+                        self.hold_reason='Waiting for navigation worker to finish this request'
+                        if now-self.worker_wait_since>2.:
+                            raise RuntimeError(f'Navigation worker did not acknowledge request {self.revision} within 2 seconds')
+                    else:
+                        if self.pending_revision is not None:
+                            self.hold_reason=''
+                        self.pending_revision=None
+                        self.worker_wait_since=None
+                    if not planning:
                         if not self._fresh(snapshot, now):
                             self.hold_reason = (snapshot.get('error') if snapshot.get('state')!='WAIT_ROUTE' else '') or 'Waiting for a fresh LiDAR pose'
                             if self.hold_since is None:
@@ -454,6 +563,46 @@ class RoverControl:
                             # Never reuse an expired nonzero command. Keep validating
                             # mode/epoch/USB via UsbDrive while holding zero output.
                             pwm = (0, 0)
+                        elif self.post_pickup_spin:
+                            if snapshot.get('rotation_complete'):
+                                self.post_pickup_spin=False
+                                self.goal=self.work_points['drop']
+                                self.selected_work_point='drop'
+                                self.revision=self.worker.command(goal=self.goal,running=True)
+                                self.auto_error='Full rotation completed; navigating to drop point'
+                            else:pwm=snapshot['pwm']
+                        elif self.excavation_cycle is not None:
+                            aux,done=self.excavation_cycle.tick(pkt,now)
+                            if done:
+                                if self.cycle_kind=='drop':
+                                    self.halt('Mission complete: bucket opened at drop point; rover stopped and disarmed')
+                                else:
+                                    self.excavation_cycle=None
+                                    self.cycle_kind=None
+                                    self.excavation_recipe=None
+                                    # Start route planning immediately from the
+                                    # measured pickup pose. The planner adapts
+                                    # steering and direction to the drop point;
+                                    # it can continue forward when the drop is
+                                    # ahead and reverse/pivot only when useful
+                                    # and LiDAR clearance permits.
+                                    self.goal=self.work_points['drop']
+                                    self.selected_work_point='drop'
+                                    self.revision=self.worker.command(goal=self.goal,running=True)
+                                    self.auto_error='Excavation finished; adaptively planning route to drop point'
+                                aux=None
+                        elif snapshot.get('complete') and self.selected_work_point=='drop' and self.drop_recipe is not None:
+                            from excavation_cycle import ExcavationCycle
+                            self.excavation_cycle=ExcavationCycle(self.drop_recipe)
+                            self.cycle_kind='drop'
+                            self.revision=self.worker.command(goal=self.goal,running=False)
+                            aux=(0,0)
+                        elif snapshot.get('complete') and self.excavation_recipe is not None:
+                            from excavation_cycle import ExcavationCycle
+                            self.excavation_cycle=ExcavationCycle(self.excavation_recipe)
+                            self.cycle_kind='pickup'
+                            self.revision=self.worker.command(goal=self.goal,running=False)
+                            aux=(0,0)
                         elif snapshot.get('complete'):
                             self.halt('Destination reached')
                             if self.selected_work_point:
@@ -475,16 +624,15 @@ class RoverControl:
                             self.route_wait_since=None
                             self.route_wait_reason=''
                             pwm = snapshot['pwm']
-                    elif self.drive.started is not None and now-self.drive.started > .5:
-                        raise RuntimeError('Navigation worker did not acknowledge start')
                     if self.active:
-                        self.drive.tick(link, pkt, now, pwm)
+                        if aux is None:self.drive.tick(link, pkt, now, pwm)
+                        else:self.drive.tick(link, pkt, now, pwm, aux=aux)
                 except (RuntimeError, ValueError) as exc:
                     self.halt(str(exc))
             if self.active:
                 # Keyboard tick would send a STOP. Only navigation writes in this branch.
                 self.keyboard.packet = pkt
-                status = {'state': 'NAVIGATION_HOLD' if self.hold_since is not None else 'WAIT_ROUTE' if self.route_wait_since is not None else 'AUTONOMOUS',
+                status = {'state': 'WAIT_PLANNER' if self.pending_revision is not None else 'NAVIGATION_HOLD' if self.hold_since is not None else 'WAIT_ROUTE' if self.route_wait_since is not None else 'AUTONOMOUS',
                           'armed': False, 'ready': False,
                           'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode],
                           'telemetry_fresh': True, 'error': '', 'wheel_pwm': list(pwm) if self.drive.ready_at is not None and now >= self.drive.ready_at else [0, 0]}
@@ -504,6 +652,10 @@ class RoverControl:
                                       hardware_confirmed=bool(self.cfg and self.cfg['hardware_confirmed']))
             status['autonomy']['work_points'] = dict(self.work_points)
             status['autonomy']['selected_work_point'] = self.selected_work_point
+            status['autonomy']['excavation_phase'] = self.excavation_cycle.state if self.excavation_cycle else None
+            status['autonomy']['actuator_station'] = self.cycle_kind
+            status['autonomy']['planning_wait'] = self.pending_revision is not None
+            status['autonomy']['post_pickup_spin'] = self.post_pickup_spin
             if snapshot.get('latest_scan_received') is not None:
                 status['autonomy']['scan_age_s'] = max(0., now-snapshot['latest_scan_received'])
             if snapshot.get('scan_received') is not None:

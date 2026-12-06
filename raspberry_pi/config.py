@@ -39,6 +39,10 @@ def validate(c):
             raise ValueError(f'{key}: must be positive')
     if type(c['lidar_drive_max_pwm']) is not int or not 1 <= c['lidar_drive_max_pwm'] <= 255:
         raise ValueError('lidar_drive_max_pwm must be an integer in 1..255')
+    if type(c['navigation_min_pivot_pwm']) is not int or not 0<=c['navigation_min_pivot_pwm']<=c['lidar_drive_max_pwm']:
+        raise ValueError('Minimum pivot PWM must be 0..maximum drive PWM')
+    if not .10<=c['post_pickup_reverse_m']<=.15:
+        raise ValueError('Post-pickup reverse distance must be 0.10..0.15 m')
     for key in ('wheel_diameter_m', 'counts_per_rev'):
         if len(c[key]) != 4 or any(not math.isfinite(v) or v <= 0 for v in c[key]):
             raise ValueError(f'{key}: need four positive values in FL, RL, FR, RR order')
@@ -65,8 +69,23 @@ def validate(c):
         raise ValueError('lidar_rectangular_footprint must be boolean')
     if not isinstance(c['lidar_self_mask_enabled'], bool):
         raise ValueError('lidar_self_mask_enabled must be boolean')
+    if not isinstance(c['navigation_allow_reverse'],bool):
+        raise ValueError('navigation_allow_reverse must be boolean')
+    masks=c['lidar_frame_masks']
+    if not isinstance(masks,list) or len(masks)>8:
+        raise ValueError('lidar_frame_masks: expected up to eight confirmed frame rectangles')
+    for rectangle in masks:
+        if (not isinstance(rectangle,list) or len(rectangle)!=4
+                or any(type(v) not in (int,float) or not math.isfinite(v) for v in rectangle)):
+            raise ValueError('Frame masks need finite [x0,y0,x1,y1] coordinates')
+        x0,y0,x1,y1=rectangle
+        if not (x0<x1 and y0<y1 and max(abs(x0),abs(x1))<=c['body_length_m']/2+.02
+                and max(abs(y0),abs(y1))<=c['body_width_m']/2+.02):
+            raise ValueError('Frame masks must stay within 2 cm of the configured chassis')
     if not 0 < c['cruise_mps'] <= c['max_wheel_mps'] <= 0.30:
         raise ValueError('Require cruise <= max wheel <= firmware limit 0.30 m/s')
+    if not 0 <= c['navigation_min_inner_ratio'] <= .8:
+        raise ValueError('Inside wheel ratio must be 0..0.8')
     if not 1. <= c['navigation_speed_reserve'] <= 2.:
         raise ValueError('Navigation speed reserve must be between 1.0 and 2.0')
     if c['navigation_accel_mps2'] > c['braking_mps2']:

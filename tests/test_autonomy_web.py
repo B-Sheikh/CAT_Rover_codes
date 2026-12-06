@@ -29,11 +29,11 @@ class FakeWorker:
     def get(self):
         return copy.deepcopy(self.snapshot)
 
-    def command(self, *, goal=None, running=False, reset=False):
+    def command(self, *, goal=None, running=False, reset=False, spin=False):
         self.revision += 1
         self.snapshot.update(revision=self.revision, goal=goal, reachable=goal is not None,
                              path=[self.snapshot['pose'][:2], goal] if goal else [],
-                             pwm=(32, 32) if running else (0, 0), complete=False)
+                             pwm=(32, 32) if running else (0, 0), complete=False, rotation_complete=False, spin_requested=spin)
         if reset:
             self.snapshot['map_id'] = 'map2'
             self.snapshot['map_version'] = 'map2:1'
@@ -352,11 +352,38 @@ class SharedControlTests(unittest.TestCase):
         self.control.worker.snapshot['revision'] -= 1
         self.tick()  # Zero-only arming while waiting for mapper acknowledgement.
         self.clock += .6
+        self.action('auto_heartbeat')
         self.link.reset_mock()
         self.tick(mode=3, epoch=2)
+        self.assertTrue(self.control.active)
+        self.assertEqual(self.link.send_keyboard.call_args.args[1:], (0,0))
+        self.clock += 1.5
+        self.action('auto_heartbeat')
+        self.tick(mode=3,epoch=2)
         self.assertFalse(self.control.active)
         self.assertIn('acknowledge', self.control.auto_error)
         self.assertEqual(self.link.send_keyboard.call_args.args[1:], ())
+
+    def test_new_request_wait_budget_does_not_use_original_drive_start(self):
+        self.prepare();self.tick()
+        self.clock+=.1;self.tick(mode=3,epoch=2)
+        self.clock+=10;self.action('auto_heartbeat')
+        self.control.revision+=1
+        self.control.worker.snapshot.update(computed=self.clock,scan_received=self.clock)
+        status=self.tick(mode=3,epoch=2)
+        self.assertTrue(self.control.active,self.control.auto_error)
+        self.assertEqual(status['state'],'WAIT_PLANNER')
+        self.assertEqual(self.link.send_keyboard.call_args.args[1:],(0,0))
+        self.clock+=.8;self.action('auto_heartbeat')
+        self.control.worker.snapshot.update(revision=self.control.revision,state='PLANNING',pwm=(200,200))
+        self.tick(mode=3,epoch=2)
+        self.assertTrue(self.control.active)
+        self.assertEqual(self.link.send_keyboard.call_args.args[1:],(0,0))
+        self.clock+=.1;self.action('auto_heartbeat')
+        self.control.worker.snapshot.update(state='FOLLOW',ready=True,computed=self.clock,scan_received=self.clock,pwm=(32,32))
+        self.tick(mode=3,epoch=2)
+        self.assertTrue(self.control.active)
+        self.assertEqual(self.link.send_keyboard.call_args.args[1:],(32,32))
 
 
 class RealMappingWorkerTests(unittest.TestCase):

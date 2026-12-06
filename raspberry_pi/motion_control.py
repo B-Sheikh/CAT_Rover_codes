@@ -15,6 +15,7 @@ class SmoothFollower:
         self.v = self.w = 0.
         self.last = now
         self.aligning = False
+        self.reversing = False
 
     def commit(self, left, right, cfg):
         """Remember the command accepted by the collision checker, including vetoes."""
@@ -57,6 +58,11 @@ class SmoothFollower:
             remaining -= length
             previous = point
         error = wrap(math.atan2(target[1]-pose[1], target[0]-pose[0])-pose[2])
+        if cfg.get('navigation_allow_reverse',False):
+            if self.reversing and abs(error)<math.radians(80):self.reversing=False
+            elif not self.reversing and abs(error)>math.radians(100):self.reversing=True
+        else:self.reversing=False
+        if self.reversing:error=wrap(error+math.pi)
         # Separate entry/exit angles prevent scan noise toggling pivot/arc modes.
         if self.aligning:
             if abs(error) < math.radians(40):
@@ -68,13 +74,20 @@ class SmoothFollower:
         approach = min(1., distance/.45)
         corner_scale = 1. if corner_distance is None else clamp(corner_distance/.30, .4, 1.)
         target_v = 0. if self.aligning else cfg['cruise_mps']*alignment*approach*corner_scale
+        if self.reversing:target_v=-target_v
         if self.aligning:
             desired_w = 1.5*corrected
         else:
             # Pursuit curvature follows arcs; the heading term helps at low speed.
-            desired_w = (2*target_v*math.sin(corrected)/lookahead
+            desired_w = (2*abs(target_v)*math.sin(corrected)/lookahead
                          + .55*corrected*(1-alignment))
         target_w = cfg['max_yaw_radps']*math.tanh(desired_w/cfg['max_yaw_radps'])
+        ratio = cfg.get('navigation_min_inner_ratio', 0.)
+        if not self.aligning and ratio:
+            limit = 2*abs(target_v)*(1-ratio)/((1+ratio)*cfg['track_width_m'])
+            target_w = clamp(target_w, -limit, limit)
+        # Shape the bounded target rather than clipping the ramped output.
+        # This also keeps transitions out of alignment pivots gradual.
         alpha = dt/(cfg['navigation_turn_smoothing_s']+dt) if dt else 0.
         filtered_w = self.w+alpha*(target_w-self.w)
         v = self.v+clamp(target_v-self.v, -cfg['navigation_accel_mps2']*dt,
@@ -135,6 +148,8 @@ def observed_path_clear(pose,path,grid):
         distance=math.dist((x,y),target)
         if distance<1e-9:continue
         bearing=math.atan2(target[1]-y,target[0]-x)
+        if getattr(grid,'cfg',{}).get('navigation_allow_reverse',False) and abs(wrap(bearing-yaw))>math.pi/2:
+            bearing=wrap(bearing+math.pi)
         delta=wrap(bearing-yaw)
         turns=max(1,math.ceil(abs(delta)/math.radians(5))) if rectangle else 1
         if not all(clear((x,y,yaw+delta*i/turns)) for i in range(turns+1)):

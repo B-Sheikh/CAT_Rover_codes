@@ -12,8 +12,9 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <section id="keyboard-panel" role="tabpanel" aria-labelledby="keyboard-tab">
 <p id="state">Connecting…</p>
 <button id="arm">Arm keyboard</button><button id="aux" disabled>Arm excavator (R)</button><button id="stop">Stop ALL / disarm</button>
-<p>Hold <b>W / S</b> to drive, <b>A / D</b> to turn. Combine <b>W+A</b> or <b>W+D</b> to steer while moving. Release keys to stop. <b>Space / Escape</b> stops and disarms.</p>
+<p>Hold <b>W / S</b> to drive. <b>A / D</b> make rolling turns with both sides powered. Combine <b>W+A</b> or <b>W+D</b> for tight forward turns; S+A/S+D make reverse turns. Release keys to stop. <b>Space / Escape</b> stops and disarms.</p>
 <div class="keys"><span></span><div class="key" id="w">W</div><span></span><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
+<p>Hold <b>Q</b> to rotate left in place or <b>E</b> to rotate right in place. Release W/S first. Q+E stops wheel motion.</p><div class="keys"><div class="key" id="q">Q ↶</div><span></span><div class="key" id="e">E ↷</div></div>
 <h2>Excavator</h2>
 <p>After arming the keyboard, release all keys and click <b>Arm excavator</b> (or press <b>R</b>). Hold <b>I / K</b> for opposite boom directions and <b>J / L</b> for opposite bucket directions. Release to stop. Direction depends on motor wiring; verify with a short tap.</p>
 <div class="keys"><span></span><div class="key" id="i">I</div><span></span><div class="key" id="j">J</div><div class="key" id="k">K</div><div class="key" id="l">L</div></div>
@@ -31,7 +32,7 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <p class="map-help">Click a point on the map, including a grey area, to save a destination. You can also enter forward/left distances from the tracked rover position or the stopped starting origin. Destinations remain saved while positioning or a route is unavailable. The rover only moves along observed clear space with valid positioning.</p>
 <p id="lidar-status" role="status">LiDAR is not connected. Click Connect LiDAR / map.</p>
 <canvas id="lidar-map" width="720" height="720" aria-label="LiDAR planning map. Click to save a destination, including in unobserved areas."></canvas>
-<p class="legend"><span>⬤ Orange: rover / heading</span><span>✛ Blue: destination</span><span style="color:#8bddb4">Green: safe route / clearance</span><span>Grey: chassis / unobserved</span></p>
+<p class="legend"><span>⬤ Orange: rover / heading</span><span>✛ Blue: destination</span><span style="color:#8bddb4">Green: footprint clearance at current heading; connection still checked</span><span>Grey: chassis / unobserved · Blue dashed: recorded travel</span></p>
 <div><label>Forward (m) <input id="goal-forward" type="number" step="0.1" value="1.0"></label><label>Left (m) <input id="goal-left" type="number" step="0.1" value="0.0"></label><button id="auto-relative">Set relative destination</button></div>
 <p id="auto-goal">No destination selected</p>
 <div class="auto-actions">
@@ -45,6 +46,16 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 </div>
 <p class="map-help">Save both locations using the map or forward/left distances. Select the location you want, check its route, then press Start autonomous navigation. At arrival the rover stops. Switch to Keyboard and arm the excavator to operate the boom and bucket. Stop and disarm before selecting the next location. Saved locations last until New map, LiDAR reconnection or service restart.</p>
 <button id="auto-start" disabled>Start autonomous navigation</button>
+<details><summary>Automatic excavation and travel to drop</summary>
+<p>Save both work points and select excavation. Enter verified directions and timed travel from the current actuator position. This sequence does not detect sand, actuator position, or bucket skew. At drop it stops, opens the bucket with the boom raised, and finishes disarmed.</p>
+<div><label>Lower boom <select id="dig-lower"><option value="">Choose key</option><option>I</option><option selected>K</option></select></label><label>Seconds <input id="dig-lower-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
+<div><label>Close bucket <select id="dig-close"><option value="">Choose key</option><option selected>J</option><option>L</option></select></label><label>Seconds <input id="dig-close-seconds" type="number" min="0.1" max="15" step="0.1" value="3.3"></label></div>
+<div><label>Raise boom <select id="dig-raise"><option value="">Choose key</option><option selected>I</option><option>K</option></select></label><label>Seconds <input id="dig-raise-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
+<div><label>Open bucket at drop <select id="dig-open"><option value="">Choose key</option><option>J</option><option selected>L</option></select></label><label>Seconds <input id="dig-open-seconds" type="number" min="0.1" max="15" step="0.1" value="3.3"></label></div>
+<p>After excavation, navigation replans directly from the rover’s current pose to the drop point. It continues forward when the drop is ahead and uses reverse or in-place turning only when the route planner requires it and LiDAR confirms clearance.</p>
+<label><input id="dig-verified" type="checkbox">I verified these directions, times, and starting actuator position.</label>
+<button id="dig-start">Start excavation → drop mission</button><p id="dig-phase"></p>
+</details>
 <p id="auto-error" role="alert"></p>
 <p class="map-help">The rover navigates to the selected point and stops automatically. Keep this page open and focused. Switching control tabs, closing the page, Space / Escape, or a lost connection stops the trip. Brief LiDAR delays pause movement while tracking recovers; a persistent failure cancels the trip. Radio STOP/disarm takes priority. Use the physical power cutoff for emergencies.</p>
 <details><summary>Navigation details</summary><pre id="auto-details"></pre></details>
@@ -57,7 +68,7 @@ let cachedMap=null,cachedMapId=null,cachedMapVersion='',paintedMapVersion=null;
 const gridCanvas=document.createElement('canvas'),gridContext=gridCanvas.getContext('2d');
 let generation=0, armPending=false, auxPending=false, armedAt=0, seenArmed=false, lastStatus=0;
 const notice=document.querySelector('#error');
-function paint(){for(const k of ['w','a','s','d','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
+function paint(){for(const k of ['w','a','s','d','q','e','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
 async function post(op,extra={}){
   if(stamp===null)throw Error('Waiting for connection');
   const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),450);
@@ -99,7 +110,7 @@ document.querySelector('#aux').onclick=async()=>{
   catch(e){notice.textContent=e.message}finally{auxPending=false}
 };
 document.querySelector('#stop').onclick=()=>stop();
-const movement={KeyW:'w',KeyA:'a',KeyS:'s',KeyD:'d',KeyI:'i',KeyK:'k',KeyJ:'j',KeyL:'l'};
+const movement={KeyW:'w',KeyA:'a',KeyS:'s',KeyD:'d',KeyQ:'q',KeyE:'e',KeyI:'i',KeyK:'k',KeyJ:'j',KeyL:'l'};
 window.addEventListener('keydown',e=>{
   if(['Space','Escape'].includes(e.code)){e.preventDefault();if(!e.repeat)stop();return}
   if(activeTab!=='keyboard'||e.target.matches('input,textarea,select'))return;
@@ -167,6 +178,30 @@ document.getElementById('auto-map').onclick=()=>autoAction('auto_map');
 document.getElementById('auto-reset').onclick=()=>autoAction('auto_reset');
 document.getElementById('auto-stop').onclick=()=>stop('Autonomous navigation stopped.');
 document.getElementById('auto-start').onclick=()=>autoAction('auto_start',{map_id:status?.autonomy?.map_id});
+document.getElementById('dig-start').onclick=async()=>{
+ if(autoBusy)return;
+ const recipe={verified:document.getElementById('dig-verified').checked};
+ for(const step of ['lower','close','raise','open'])recipe[step]={key:document.getElementById('dig-'+step).value.toLowerCase(),seconds:Number(document.getElementById('dig-'+step+'-seconds').value)};
+ if(!recipe.verified){autoClientError='Confirm the actuator directions, times and starting position first.';document.getElementById('auto-error').textContent=autoClientError;return}
+ autoBusy=true;const attempt=generation;
+ try{
+  await refresh();
+  const mapId=status?.autonomy?.map_id;
+  await post('auto_select_point',{kind:'pickup',map_id:mapId});
+  let acknowledged=false;
+  for(let i=0;i<60;i++){
+   if(generation!==attempt)throw Error('Mission start cancelled.');
+   await new Promise(resolve=>setTimeout(resolve,50));await refresh();
+   const a=status?.autonomy;
+   if(a?.map_id!==mapId)throw Error('Map changed; select work points again.');
+   if(a?.selected_work_point==='pickup'&&!a.selection_pending){acknowledged=true;break}
+  }
+  if(!acknowledged)throw Error('Excavation selection is still planning; try again.');
+  if(generation!==attempt)throw Error('Mission start cancelled.');
+  await post('auto_start',{map_id:mapId,excavation_recipe:recipe});autoClientError='';
+ }catch(e){autoClientError=e.message;document.getElementById('auto-error').textContent=e.message}
+ finally{autoBusy=false}
+};
 for(const kind of ['pickup','drop']){
   document.getElementById('save-'+kind).onclick=()=>autoAction('auto_save_point',{kind,map_id:status?.autonomy?.map_id});
   document.getElementById('select-'+kind).onclick=()=>autoAction('auto_select_point',{kind,map_id:status?.autonomy?.map_id});
@@ -192,9 +227,12 @@ function renderAutonomy(a){
     el('save-'+kind).disabled=!stopped||!goal;
     el('select-'+kind).disabled=!stopped||!workPoints[kind];
   }
+  el('dig-start').disabled=autoBusy||Boolean(a.active)||!workPoints.pickup||!workPoints.drop;
+  el('dig-start').title=workPoints.pickup&&workPoints.drop?'Selects excavation automatically, then starts the mission':'Save both excavation and drop points first';
+  el('dig-phase').textContent=a.excavation_phase?(a.actuator_station==='drop'?'Unloading: ':'Excavation: ')+a.excavation_phase:'';
   const maximumAge=a.maximum_age_s||.35;
   const fresh=Boolean(a.ready)&&status.server_time-a.computed<=maximumAge&&status.server_time-a.scan_received<=maximumAge;
-  el('auto-state').textContent=a.active?(a.waiting_for_route?'Waiting for route · rover stopped':a.navigation_hold?'Waiting for fresh LiDAR · rover stopped':'Navigating autonomously'):a.notice==='Destination reached'?'Destination reached · rover stopped':a.state||'Connect LiDAR to build the map';
+  el('auto-state').textContent=a.active?(a.post_pickup_spin?(['REVERSE_AFTER_PICKUP','WAIT_REVERSE_CLEARANCE','SETTLE_BEFORE_ROTATION'].includes(a.state)?`Pickup departure · ${a.state} · ${((a.departure_reverse_m||0)*100).toFixed(1)} cm / 12 cm`:a.state==='WAIT_ROTATION_CLEARANCE'?'Waiting for full rotation clearance':`Rotating after pickup · ${(a.rotation_degrees||0).toFixed(0)}° / 360°`):a.planning_wait?'Planning next leg · rover stopped':a.waiting_for_route?'Waiting for route · rover stopped':a.navigation_hold?'Waiting for fresh LiDAR · rover stopped':a.state==='TURN_IN_PLACE'?'Rotating in place':a.state==='REVERSE_CLEARANCE'?'Backing up for turning clearance':a.state==='AVOID_OBSTACLE'?'Turning around observed obstacle':'Navigating autonomously'):a.notice==='Destination reached'?'Destination reached · rover stopped':a.state||'Connect LiDAR to build the map';
   el('auto-start').disabled=a.active||a.origin_reference_valid===false||a.selection_pending||!fresh||!goal||!a.hardware_confirmed||status.mode_name!=='STOP';
   el('auto-start').textContent=goal&&!a.reachable?'Start · wait for clear route':'Start autonomous navigation';
   el('auto-map').textContent=a.state==='FAULT'?'Reconnect LiDAR / map':'Connect LiDAR / map';
@@ -237,9 +275,17 @@ function renderAutonomy(a){
   }
   g.imageSmoothingEnabled=false;g.drawImage(gridCanvas,0,0,size,size);
   const xy=q=>[(q[0]-map.origin)/map.resolution*k,size-(q[1]-map.origin)/map.resolution*k];
+  g.strokeStyle='#429dff';g.lineWidth=2;g.setLineDash([5,5]);g.beginPath();(a.travelled_path||[]).forEach((q,i)=>{const z=xy(q);i?g.lineTo(...z):g.moveTo(...z)});g.stroke();g.setLineDash([]);
   g.strokeStyle='#208461';g.lineWidth=3;g.beginPath();(a.path||[]).forEach((q,i)=>{const z=xy(q);i?g.lineTo(...z):g.moveTo(...z)});g.stroke();
   if(goal){const z=xy(goal);g.strokeStyle='#1674df';g.lineWidth=3;g.beginPath();g.arc(...z,9,0,2*Math.PI);g.moveTo(z[0]-15,z[1]);g.lineTo(z[0]+15,z[1]);g.moveTo(z[0],z[1]-15);g.lineTo(z[0],z[1]+15);g.stroke()}
   if(p){const z=xy(p),metres=k/map.resolution;g.save();g.translate(...z);g.rotate(-p[2]);g.fillStyle='#87939f';g.fillRect(-(a.body_length_m||.6)*metres/2,-(a.body_width_m||.5)*metres/2,(a.body_length_m||.6)*metres,(a.body_width_m||.5)*metres);g.restore();g.fillStyle='#ee8e40';g.beginPath();g.arc(...z,7,0,2*Math.PI);g.fill();g.strokeStyle='#ee8e40';g.lineWidth=4;g.beginPath();g.moveTo(...z);g.lineTo(z[0]+24*Math.cos(p[2]),z[1]-24*Math.sin(p[2]));g.stroke()}
+  if(p){
+    g.strokeStyle='#ff534d';g.lineWidth=3;
+    for(const hit of a.footprint_obstacles||[]){
+      const z=xy([p[0]+Math.cos(p[2])*hit.body_x_m-Math.sin(p[2])*hit.body_y_m,p[1]+Math.sin(p[2])*hit.body_x_m+Math.cos(p[2])*hit.body_y_m]);
+      g.beginPath();g.moveTo(z[0]-8,z[1]-8);g.lineTo(z[0]+8,z[1]+8);g.moveTo(z[0]-8,z[1]+8);g.lineTo(z[0]+8,z[1]-8);g.stroke();
+    }
+  }
   g.fillStyle='#111923';g.font='16px system-ui';g.fillText(a.ready?'Map +X →   +Y ↑':a.localized?'Last map · waiting for positioning':'Planning map · stopped origin · waiting for positioning',12,size-14);
 }
 setInterval(async()=>{

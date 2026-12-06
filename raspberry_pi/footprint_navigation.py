@@ -97,19 +97,23 @@ class FootprintGrid(Grid):
             raise RuntimeError('Rover outside configured map')
         seen_free=np.zeros_like(self.free)
         hits=np.zeros_like(self.free)
+        scan_bounds={}
         for px, py in scan.points:
             wx,wy=x+co*px-si*py,y+si*px+co*py
             end = self.cell(wx,wy)
             if self.inside(end):
-                cx,cy=end;b=self.hit_bounds[cy,cx]
-                if not np.isfinite(b).all():self.hit_bounds[cy,cx]=(wx,wy,wx,wy)
-                else:self.hit_bounds[cy,cx]=(min(b[0],wx),min(b[1],wy),max(b[2],wx),max(b[3],wy))
+                b=scan_bounds.get(end)
+                scan_bounds[end]=(wx,wy,wx,wy) if b is None else (min(b[0],wx),min(b[1],wy),max(b[2],wx),max(b[3],wy))
             for cell in ray_cells(start, end):
                 if self.inside(cell):
                     if cell == end:
                         hits[cell[1], cell[0]] = True
                     else:
                         seen_free[cell[1], cell[0]] = True
+        # Refresh measured geometry per revolution; unioning all past hit bounds
+        # makes noise permanently thicken walls in narrow passages. Unobserved
+        # occupied cells still retain their last measured bounds.
+        for (cx,cy),bounds in scan_bounds.items():self.hit_bounds[cy,cx]=bounds
         # A hit wins over crossing rays within the same revolution. Clear an old
         # hit only after three consecutive revolutions explicitly see through it;
         # unseen/blind cells never age into free space. Count scans, not rays.
@@ -167,12 +171,31 @@ class FootprintGrid(Grid):
             if endpoint:
                 self.plan_reason='STRAIGHT_CLEARANCE_PREFIX'
                 return [tuple(pose[:2]),tuple(endpoint)]
+            if (self.cfg.get('navigation_allow_reverse',False)
+                    and abs(wrap(math.atan2(goal[1]-pose[1],goal[0]-pose[0])-pose[2]))>math.radians(40)):
+                # A tight pickup station may permit retreat but no in-place
+                # sweep. Back out only through observed space, to a position
+                # where the full turn toward the destination can fit.
+                for d in np.arange(self.res/2,.5+self.res/4,self.res/2):
+                    p=(pose[0]-d*math.cos(pose[2]),pose[1]-d*math.sin(pose[2]),pose[2])
+                    if not self.pose_clear(p):break
+                    if d<.15:continue
+                    bearing=math.atan2(goal[1]-p[1],goal[0]-p[0])
+                    delta=wrap(bearing-p[2])
+                    if abs(delta)>math.pi/2:delta=wrap(delta+math.pi)
+                    steps=max(1,math.ceil(abs(delta)/math.radians(5)))
+                    if all(self.pose_clear((p[0],p[1],p[2]+delta*i/steps)) for i in range(steps+1)):
+                        self.plan_reason='REVERSE_CLEARANCE_PREFIX'
+                        return [tuple(pose[:2]),tuple(p[:2])]
             self.plan_reason=reason
             return []
         # Prefer a continuously checked segment to cell-centre steering jitter.
         distance=math.dist(pose[:2],goal)
         bearing=math.atan2(goal[1]-pose[1],goal[0]-pose[0])
         turn=wrap(bearing-pose[2])
+        if self.cfg.get('navigation_allow_reverse',False) and abs(turn)>math.pi/2:
+            bearing=wrap(bearing+math.pi)
+            turn=wrap(bearing-pose[2])
         if abs(turn)<=math.radians(40):
             angles=max(1,math.ceil(abs(turn)/math.radians(5)))
             aligned=all(self.pose_clear((pose[0],pose[1],pose[2]+turn*i/angles))
@@ -252,6 +275,10 @@ class FootprintGrid(Grid):
                 nx,ny=x+dx,y+dy
                 if clear(nx,ny,h) and (not dx or not dy or clear(nx,y,h) and clear(x,ny,h)):
                     neighbors.append(((nx,ny,h),math.hypot(dx,dy)*self.res))
+                if self.cfg.get('navigation_allow_reverse',False):
+                    nx,ny=x-dx,y-dy
+                    if clear(nx,ny,h) and (not dx or not dy or clear(nx,y,h) and clear(x,ny,h)):
+                        neighbors.append(((nx,ny,h),1.15*math.hypot(dx,dy)*self.res))
                 for turn in (-1,1):
                     if clear(x,y,h,turn):neighbors.append(((x,y,(h+turn)%8),.15))
                 for nxt,increment in neighbors:
@@ -262,6 +289,26 @@ class FootprintGrid(Grid):
             if time.monotonic()>deadline:
                 break
         return partial()
+
+    def footprint_obstacles(self, pose):
+        """Report measured occupied geometry near the current chassis."""
+        x,y,yaw=pose;co,si=math.cos(yaw),math.sin(yaw)
+        radius=math.hypot(self.cfg['body_length_m']/2,self.cfg['body_width_m']/2)+self.cfg['margin_m']+self.res
+        lo,hi=self.cell(x-radius,y-radius),self.cell(x+radius,y+radius)
+        result=[]
+        for cy in range(max(0,lo[1]),min(self.n,hi[1]+1)):
+            for cx in range(max(0,lo[0]),min(self.n,hi[0]+1)):
+                if not self.occupied[cy,cx]:continue
+                b=self.hit_bounds[cy,cx]
+                if not np.isfinite(b).all():continue
+                wx,wy=(b[0]+b[2])/2-x,(b[1]+b[3])/2-y
+                hx,hy=(b[2]-b[0])/2,(b[3]-b[1])/2
+                bx,by=co*wx+si*wy,-si*wx+co*wy
+                ex,ey=abs(co)*hx+abs(si)*hy,abs(si)*hx+abs(co)*hy
+                gap=max(abs(bx)-self.cfg['body_length_m']/2-ex,abs(by)-self.cfg['body_width_m']/2-ey)
+                if gap<=self.cfg['margin_m']:
+                    result.append({'body_x_m':float(bx),'body_y_m':float(by),'clearance_m':float(gap)})
+        return sorted(result,key=lambda p:p['clearance_m'])[:12]
 
     def trajectory_clear(self, pose, left, right, scan, cfg, measured_v=0., measured_w=0.):
         if left == right == 0:

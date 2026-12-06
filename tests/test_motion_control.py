@@ -19,6 +19,45 @@ def config():
 
 
 class MotionControlTests(unittest.TestCase):
+    def test_minimum_pivot_is_checked_at_100_pwm_and_collision_still_stops(self):
+        c=config();c.update(lidar_drive_max_pwm=200,navigation_min_pivot_pwm=100,max_yaw_radps=.65,
+                            lidar_rectangular_footprint=True,waypoints=[[0,1]],waypoint_names=['Side'])
+        for safe in (True,False):
+            m=LidarMission(c);scan=scene_scan((0,0,0),c,0,[])
+            with patch('lidar_navigation.collision_free',return_value=safe) as check:
+                pwm=m.step(scan,0,True)
+            if safe:
+                self.assertEqual(pwm,(-100,100))
+                self.assertAlmostEqual(check.call_args.args[1],-.125)
+                self.assertAlmostEqual(check.call_args.args[2],.125)
+            else:self.assertEqual(pwm,(0,0))
+
+    def test_autonomous_ninety_degree_alignment_has_zero_translation(self):
+        c=config();m=SmoothFollower()
+        for i in range(40):
+            l,r=m.command((0,0,0),[(0,0),(0,1)],c,i*.05,1.)
+            m.commit(l,r,c)
+            self.assertAlmostEqual(l+r,0)
+        self.assertTrue(m.aligning)
+        self.assertLess(l,0);self.assertGreater(r,0)
+
+    def test_obstacle_avoidance_selects_only_the_checked_rolling_side(self):
+        for direction in (1,-1):
+            c=config();c.update(lidar_rectangular_footprint=True,waypoints=[[1,0]],waypoint_names=['Goal'],navigation_min_inner_ratio=.3)
+            m=LidarMission(c);m.motion.commit(.12,.12,c);m.motion.last=0
+            scan=scene_scan((0,0,0),c,.1,[])
+            def clear(pose,l,r,*args):return direction*(r-l)>.001 and l>0 and r>0
+            with patch('lidar_navigation.collision_free',side_effect=clear):
+                left,right=m.step(scan,.1,True)
+            self.assertEqual(m.state,'AVOID_OBSTACLE')
+            self.assertGreater(direction*(right-left),0)
+            self.assertGreaterEqual(min(left,right),.3*max(left,right)-1)
+            self.assertLessEqual(abs(m.motion.w),c['navigation_yaw_accel_radps2']*.1+1e-9)
+            # No candidate bypasses a complete live-obstacle veto.
+            with patch('lidar_navigation.collision_free',return_value=False):
+                self.assertEqual(m.step(scan,.11,True),(0,0))
+            self.assertEqual(m.state,'BLOCKED')
+
     def command(self, motion, cfg, now, angle=0):
         path=[(0.,0.),(2*math.cos(angle),2*math.sin(angle))]
         wheels=motion.command((0.,0.,0.),path,cfg,now,2.)
@@ -96,7 +135,7 @@ class MotionControlTests(unittest.TestCase):
             left,right=m.step(scan,0,True)
         self.assertLess(left,0)
         self.assertGreater(right,0)
-        self.assertEqual(m.state,'FOLLOW')
+        self.assertEqual(m.state,'TURN_IN_PLACE')
         self.assertAlmostEqual(m.motion.v,0)
         self.assertGreater(m.motion.w,0)
 
@@ -128,7 +167,8 @@ class MotionControlTests(unittest.TestCase):
         c=config();c.update(lidar_rectangular_footprint=True,lidar_self_mask_enabled=True,
                             operator_confirm_stations=False,waypoints=[[.2,.8]],waypoint_names=['Goal'])
         m=LidarMission(c);truth=(0.,0.,0.)
-        for i in range(100):
+        # Powered inside wheels take a wider, slower arc than a pivot.
+        for i in range(400):
             now=i*.1
             left,right=m.step(scene_scan(truth,c,now,[]),now,True)
             self.assertNotEqual(m.state,'BLOCKED')

@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'raspberry_pi'))
 from dashboard import Dashboard
-from keyboard_drive import KeyboardControl, mix
+from keyboard_drive import KeyboardControl, mix, arc_mix
 from protocol import Telemetry, frame, keyboard_command, parse_telemetry, unframe
 
 
@@ -28,6 +28,56 @@ class FakeLink:
 
 
 class KeyboardTests(unittest.TestCase):
+    def test_pivot_keys_have_zero_translation_and_require_released_throttle(self):
+        self.assertEqual(arc_mix({'q'},200,140),(-200,200))
+        self.assertEqual(arc_mix({'e'},200,140),(200,-200))
+        self.assertEqual(arc_mix({'q','e'},200,140),(0,0))
+        for key in ('q','e'):
+            for throttle in ('w','s'):
+                self.assertEqual(arc_mix({key,throttle},200,140),(0,0))
+        self.ready();self.control.arc_steering=True;self.control.effort=200
+        self.control.shaped_wheels=(120.,60.)
+        self.send(keys='q')
+        s=self.control.tick(self.link,packet(self.now.return_value,3,2),self.now.return_value)
+        self.assertEqual(s['wheel_pwm'],[0,0])
+        for _ in range(20):
+            self.now.return_value+=.05;self.send(keys='q')
+            s=self.control.tick(self.link,packet(self.now.return_value,3,2),self.now.return_value)
+            self.assertEqual(sum(s['wheel_pwm']),0)
+        self.assertEqual(s['wheel_pwm'],[-200,200])
+        self.send(keys=())
+        self.assertEqual(self.control.tick(self.link,packet(self.now.return_value,3,2),self.now.return_value)['wheel_pwm'],[0,0])
+
+    def test_powered_arcs_mirror_and_keep_both_sides_moving(self):
+        for prefix in ('', 'w', 's'):
+            left=arc_mix(set(prefix+'a'),200,200)
+            right=arc_mix(set(prefix+'d'),200,200)
+            self.assertEqual(left,right[::-1])
+            self.assertTrue(all(abs(v)>=60 for v in left+right))
+        self.assertEqual(arc_mix({'w','d'},200,200),(200,60))
+        self.assertEqual(arc_mix({'w','a'},200,200),(60,200))
+        self.assertEqual(arc_mix({'w','s','d'},200,200),(0,0))
+
+    def test_arc_ramps_both_turns_but_release_stops_immediately(self):
+        self.ready()
+        self.control.arc_steering=True
+        self.control.effort=200
+        self.control.turn_effort=200
+        previous=(0,0)
+        for keys in ('wd','wa','w','sd','a','d'):
+            for _ in range(25):
+                self.now.return_value+=.05
+                self.send(keys=keys)
+                status=self.control.tick(self.link,packet(self.now.return_value,3,2),self.now.return_value)
+                current=tuple(status['wheel_pwm'])
+                for old,new in zip(previous,current):
+                    if old*new>=0 and new!=0:self.assertLessEqual(abs(new-old),30)
+                previous=current
+            self.assertEqual(current,arc_mix(set(keys),200,200))
+        self.send(keys=())
+        status=self.control.tick(self.link,packet(self.now.return_value,3,2),self.now.return_value)
+        self.assertEqual(status['wheel_pwm'],[0,0])
+
     def setUp(self):
         self.clock = patch('keyboard_drive.time.monotonic', return_value=10.)
         self.now = self.clock.start()

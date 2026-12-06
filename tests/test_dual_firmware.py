@@ -21,6 +21,8 @@ void pinMode(int p,int){touched[p]=true;}
 STUB=STUB.replace('struct FakeSerial {', 'const char* fakeUsbInput=nullptr;int fakeUsbIndex=0;\nstruct FakeSerial {')
 STUB=STUB.replace('int available(){return 0;}int read(){return 0;}',
  'int available(){return fakeUsbInput && fakeUsbInput[fakeUsbIndex];}int read(){char c=fakeUsbInput[fakeUsbIndex++];if(c==10)fakeNow++;return c;}')
+STUB=STUB.replace('int uart_read_bytes(int,uint8_t*,int,int){return 0;}',
+ 'uint8_t fakeIbus[32]={};int fakeIbusPos=32;int uart_read_bytes(int,uint8_t* out,int,int){if(fakeIbusPos>=32)return 0;*out=fakeIbus[fakeIbusPos++];return 1;}')
 HARNESS=r'''
 #include "Controller.h"
 void frame(const char* body){char line[120];snprintf(line,sizeof(line),"%s*%04X",body,crc16(body));handleLine(line);}
@@ -62,6 +64,17 @@ int main(){
    assert(duties[FR_LPWM]==(turn>0?0:255));
    assert(levels[FL_REN] && levels[FR_REN]);
   }
+  for(int i=0;i<60;i++){drive(200,200);advance();}
+  for(int turn=0;turn<2;turn++){
+   for(int n=0;n<60;n++){
+    int old[4];for(int j=0;j<4;j++)old[j]=applied[j];
+    drive(turn?60:200,turn?200:60);advance();
+    for(int j=0;j<4;j++)assert(abs(applied[j]-old[j])<=8);
+   }
+   assert(abs(applied[0])==(turn?60:200));
+   assert(abs(applied[2])==(turn?200:60));
+  }
+  drive();advance();zeros();
  }else{
   assert(EXCAVATION_ENABLED);
   auto old=lastSeq;drive(10,10);assert(lastSeq==old);
@@ -78,15 +91,40 @@ int main(){
  }
  fakeNow+=301;arbitrate(fakeNow);assert(mode==0);zeros();
  telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
+ // Decode an actual checksum-protected six-channel iBUS frame.
+ fakeIbus[0]=0x20;fakeIbus[1]=0x40;
+ uint16_t transmitted[14];for(int i=0;i<14;i++)transmitted[i]=1500;
+ transmitted[0]=1600;transmitted[1]=1400;transmitted[2]=1550;transmitted[3]=1450;transmitted[4]=1000;transmitted[5]=2000;
+ uint16_t checksum=0xffff;
+ for(int i=0;i<14;i++){fakeIbus[2+2*i]=transmitted[i]&255;fakeIbus[3+2*i]=transmitted[i]>>8;}
+ for(int i=0;i<30;i++)checksum-=fakeIbus[i];fakeIbus[30]=checksum&255;fakeIbus[31]=checksum>>8;
+ fakeIbusPos=0;readReceiver();for(int i=0;i<6;i++)assert(channels[i]==transmitted[IBUS_CHANNELS[i]]);
  // Valid radio STOP takes priority, followed by neutral MANUAL entry.
  for(int i=0;i<6;i++){channels[i]=1500;channelSeen[i]=micros();}
  channels[2]=1000;channels[3]=2000;arbitrate(fakeNow);assert(mode==0);
  channels[2]=1500;arbitrate(fakeNow);assert(mode==1);
  if(DRIVE_ENABLED)channels[1]=2000;else channels[4]=channels[5]=2000;
  for(int i=0;i<40;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
- if(DRIVE_ENABLED)assert(duties[RL_PWM]==255);else assert(duties[BUCKET2_PWM]==255);
- if(EXCAVATION_ENABLED){fakeNow+=2001;control(fakeNow);zeros();channels[4]=channels[5]=1500;advance();}
+ if(DRIVE_ENABLED)assert(duties[RL_PWM]==RADIO_MAX_PWM);else assert(duties[BUCKET2_PWM]==255);
+ if(EXCAVATION_ENABLED){
+  // Radio permits a full 3.3-second bucket movement with fresh frames.
+  for(int i=0;i<170;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
+  assert(duties[BOOM_PWM]==255 && duties[BUCKET_PWM]==255 && !auxBlocked[1]);
+  for(int i=0;i<EXCAVATION_MAX_RUN_MS/20+1;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
+  assert(auxBlocked[0] && auxBlocked[1]);zeros();
+  channels[4]=channels[5]=1500;advance();assert(!auxBlocked[0] && !auxBlocked[1]);
+ }
  channels[3]=1000;arbitrate(fakeNow);assert(mode==0);zeros();
+ // All six channels must remain fresh; CH5 high waits for USB without fault4.
+ for(int i=0;i<6;i++){channels[i]=1500;channelSeen[i]=micros();}
+ channels[2]=1000;channels[3]=2000;arbitrate(fakeNow);assert(mode==0);
+ channels[2]=2000;arbitrate(fakeNow);assert(mode==0 && fault==0);
+ enter(); // USB keyboard is permitted with the live radio switches high.
+ for(int i=0;i<6;i++)channelSeen[i]=micros();
+ channels[2]=1000;arbitrate(fakeNow);assert(mode==0);zeros();
+ channels[2]=1500;arbitrate(fakeNow);assert(mode==1);
+ channelSeen[5]=micros()-RC_TIMEOUT_MS*1000-1;
+ arbitrate(fakeNow);assert(mode==0 && fault==2);zeros();
  return 0;
 }
 '''
