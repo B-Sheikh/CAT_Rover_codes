@@ -35,11 +35,25 @@ class DualSerialTests(unittest.TestCase):
   return self.link.get()
  def test_merge_and_role_tag_parser(self):
   p=self.link.get();self.assertEqual(p.counts,(1,2,3,4));self.assertTrue(p.implements_enabled)
-  self.a.latest=replace(self.a.latest,boom_output_pwm=255,bucket_output_pwm=-255)
-  self.assertEqual(self.link.get().bucket_output_pwm,-255)
+  self.a.latest=replace(self.a.latest,counts=(10,20,30,40),ms=90001)
+  self.w.latest=replace(self.w.latest,imu_yaw_rate_radps=.25,imu_valid=True,imu_age_ms=4)
+  self.a.latest=replace(self.a.latest,boom_output_pwm=255,bucket_output_pwm=-255,
+                        hx711_raw=123456,hx711_valid=True,hx711_samples=5,hx711_noise_raw=200,hx711_age_ms=10)
+  combined=self.link.get();self.assertEqual(combined.bucket_output_pwm,-255)
+  self.assertEqual(combined.counts,(10,20,30,40));self.assertEqual(combined.ms,90001)
+  self.assertEqual(combined.imu_yaw_rate_radps,.25);self.assertTrue(combined.imu_valid)
+  self.assertEqual(combined.hx711_raw,123456);self.assertTrue(combined.hx711_valid)
   p=parse_telemetry(frame('T,1000,7,3,0,0,0,0,0,0,0,0,0,1,1,0,255,-255,2'),100.)
   self.assertEqual(p.controller_role,2)
   with self.assertRaises(ValueError):parse_telemetry(frame('T,1000,7,3,0,0,0,0,0,0,0,0,0,1,1,0,255,-255,9'),100.)
+ def test_extended_sensor_telemetry_parses_imu_and_hx711(self):
+  wheel=parse_telemetry(frame('T,1000,7,2,0,1,2,3,4,1500,1500,1500,1500,0,0,0,0,0,1,10,20,30,40,15,125,1,8'),100.)
+  self.assertTrue(wheel.imu_valid);self.assertAlmostEqual(wheel.imu_yaw_rate_radps,.125)
+  self.assertEqual(wheel.imu_age_ms,8);self.assertEqual(wheel.wheel_output_pwm,(10,20,30,40))
+  arm=parse_telemetry(frame('T,1000,7,3,0,0,0,0,0,1500,1500,1500,1500,1,1,0,255,-255,2,123456,6,300,20,1'),100.)
+  self.assertTrue(arm.hx711_valid);self.assertEqual(arm.hx711_raw,123456)
+  self.assertEqual((arm.hx711_samples,arm.hx711_noise_raw,arm.hx711_age_ms),(6,300,20))
+  with self.assertRaises(ValueError):parse_telemetry(frame('T,1000,7,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,100,2,8'),100.)
  def test_routes_using_each_board_clock_and_epoch(self):
   p=self.keyboard();self.link.send_keyboard(p,255,-255,80,-90,True)
   self.assertEqual(self.w.events[-1],('K',255,-255,0,0,False))
@@ -160,7 +174,7 @@ class DualPtyTests(unittest.TestCase):
    masters.append(master);ports.append(os.ttyname(slave))
   link=DualSerialLink(*ports);self.addCleanup(link.close)
   for master,body in zip(masters,('T,1000,2,3,0,1,2,3,4,0,0,0,0,0,0,0,0,0,1',
-                                  'T,90000,7,3,0,0,0,0,0,0,0,0,0,1,1,0,0,0,2')):
+                                  'T,90000,7,3,0,10,20,30,40,0,0,0,0,1,1,0,0,0,2')):
    os.write(master,frame(body))
   deadline=time.monotonic()+1
   while time.monotonic()<deadline:
@@ -177,6 +191,7 @@ class DualPtyTests(unittest.TestCase):
    output.append(unframe(raw))
   self.assertEqual(output[0],['K','2','1','1000','200','-200'])
   self.assertEqual(output[1],['K','7','1','90000','0','0','255','-255','1'])
+  self.assertEqual(p.counts,(10,20,30,40))
 
 class DualConfigTests(unittest.TestCase):
  def test_examples_validate_and_single_profile_remains_compatible(self):

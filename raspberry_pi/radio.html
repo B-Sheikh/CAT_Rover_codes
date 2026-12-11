@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>FlySky rover control</title>
+<h1>FlySky transmitter control</h1>
+<p>Centre CH1–4. Set CH5 STOP and CH6 DISARM, raise CH6 while in STOP, then set CH5 to MANUAL (middle).</p>
+<p>CH1 steering · CH2 drive · CH3 boom · CH4 bucket. CH5 STOP or CH6 DISARM stops all motors. CH5 high also stops in this Pi radio mode.</p>
+<button id="stop">Stop all motors</button><pre id="status">Connecting…</pre>
+<script>
+const token='__TOKEN__';
+document.getElementById('stop').onclick=()=>fetch('/input',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({op:'stop'})});
+setInterval(async()=>{try{const r=await fetch('/status');if(!r.ok)throw Error();document.getElementById('status').textContent=JSON.stringify(await r.json(),null,2);}catch{document.getElementById('status').textContent='Disconnected';}},200);
+</script></html>

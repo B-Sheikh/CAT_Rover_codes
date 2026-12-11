@@ -1,5 +1,9 @@
 # FlySky six-channel control — dual ESP32 rover
 
+For the alternative receiver connection to the Raspberry Pi 5 header, use
+[PI_FLYSKY_CONTROL.md](PI_FLYSKY_CONTROL.md). That mode reads iBUS on the Pi
+and forwards USB commands to both ESP32s.
+
 The receiver is the existing FS-iA6B iBUS receiver. Both ESP32s independently
 receive all six channels over the single **SERVO iBUS signal**, at 115200 baud.
 The channel PWM headers do not need separate GPIO wires.

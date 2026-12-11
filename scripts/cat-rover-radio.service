@@ -1,0 +1,14 @@
+[Unit]
+Description=FlySky receiver on Pi UART to dual ESP32 rover
+Conflicts=cat-rover.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/CAT_Rover_ESP32
+ExecStart=%h/CAT_Rover_ESP32/.tools/venv/bin/python -u raspberry_pi/pi_radio.py --config raspberry_pi/config.dual.json --receiver-port /dev/ttyAMA0
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

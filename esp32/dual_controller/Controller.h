@@ -7,6 +7,7 @@
 #error Use classic ESP32 Dev Module and Espressif Arduino core 3.x
 #endif
 #include <math.h>
+#include <Wire.h>
 #include "DualConfig.h"
 // Explicit declarations: shared header is compiled by both sketch wrappers.
 float stick(uint16_t us);
@@ -29,6 +30,53 @@ uint32_t previousTicks[4]={}, stalledSince[4]={}, reverseUntil[4]={};
 int applied[4]={}, lastDriveSign[4]={};
 char rx[100], tx[180]; uint8_t rxLen=0; bool rxOverflow=false;
 uint16_t txLen=0, txPos=0;
+// Sensor values are invalid until a fresh successful read.
+bool imuValid=false,hx711Valid=false;
+float imuYawRateRadps=0;
+uint32_t imuLastRead=0,imuSampleAt=0,hx711LastRead=0;
+int32_t hx711Raw=0,hx711Window[5]={},hx711NoiseRaw=0;
+uint16_t hx711Samples=0;uint8_t hx711WindowCount=0,hx711WindowPos=0;
+
+bool writeMpuRegister(uint8_t reg,uint8_t value){
+  Wire.beginTransmission(0x68);Wire.write(reg);Wire.write(value);
+  return Wire.endTransmission()==0;
+}
+void initializeSensors(){
+  if(DRIVE_ENABLED){
+    Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(400000);Wire.setTimeOut(5);
+    imuValid=writeMpuRegister(0x6B,0x00) && writeMpuRegister(0x1A,0x03)
+      && writeMpuRegister(0x1B,0x00) && writeMpuRegister(0x19,0x04);
+    imuLastRead=millis();
+  } else {
+    pinMode(HX711_DOUT,INPUT);digitalWrite(HX711_SCK,LOW);pinMode(HX711_SCK,OUTPUT);
+    hx711Valid=false;hx711LastRead=millis();
+  }
+}
+void readWheelImu(uint32_t now){
+  if(!DRIVE_ENABLED || now-imuLastRead<5)return;
+  imuLastRead=now;Wire.beginTransmission(0x68);Wire.write(0x47);
+  if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)2)!=2){imuValid=false;return;}
+  int16_t raw=(int16_t)(((uint16_t)Wire.read()<<8)|Wire.read());
+  imuYawRateRadps=(raw/131.0f)*(3.14159265358979323846f/180.0f);imuSampleAt=now;imuValid=true;
+}
+void readExcavatorScale(uint32_t now){
+  if(DRIVE_ENABLED || digitalRead(HX711_DOUT)!=LOW)return;
+  uint32_t raw=0;
+  for(uint8_t i=0;i<24;i++){
+    digitalWrite(HX711_SCK,HIGH);delayMicroseconds(1);
+    raw=(raw<<1)|(digitalRead(HX711_DOUT)?1U:0U);
+    digitalWrite(HX711_SCK,LOW);delayMicroseconds(1);
+  }
+  // 25th pulse selects channel A, gain 128 for the next conversion.
+  digitalWrite(HX711_SCK,HIGH);delayMicroseconds(1);digitalWrite(HX711_SCK,LOW);
+  int32_t signedRaw=(raw&0x800000U)?(int32_t)(raw|0xFF000000U):(int32_t)raw;
+  hx711Raw=signedRaw;hx711Window[hx711WindowPos]=signedRaw;
+  hx711WindowPos=(hx711WindowPos+1)%5;if(hx711WindowCount<5)hx711WindowCount++;
+  int32_t lo=hx711Window[0],hi=hx711Window[0];
+  for(uint8_t i=1;i<hx711WindowCount;i++){lo=min(lo,hx711Window[i]);hi=max(hi,hx711Window[i]);}
+  hx711NoiseRaw=hi-lo;if(hx711Samples<65535)hx711Samples++;
+  hx711LastRead=now;hx711Valid=true;
+}
 
 void ARDUINO_ISR_ATTR countWheel(uint8_t i) {
   int8_t d=(gpio_get_level((gpio_num_t)ENC_A[i])==gpio_get_level((gpio_num_t)ENC_B[i]))?1:-1;
@@ -383,6 +431,14 @@ void telemetry(uint32_t now) {
       | (gpio_get_level((gpio_num_t)FR_REN)<<2) | (gpio_get_level((gpio_num_t)FR_LEN)<<3);
     uint16_t used=strlen(tx);
     snprintf(tx+used,sizeof(tx)-used,",%d,%d,%d,%d,%u",fl,rl,fr,rr,enables);
+    used=strlen(tx);
+    uint32_t age=imuSampleAt?min((uint32_t)65535,now-imuSampleAt):65535;
+    snprintf(tx+used,sizeof(tx)-used,",%ld,%u,%u",(long)lroundf(imuYawRateRadps*1000.0f),imuValid?1:0,(unsigned)age);
+  } else {
+    uint16_t used=strlen(tx);
+    uint32_t age=hx711Valid?min((uint32_t)65535,now-hx711LastRead):65535;
+    snprintf(tx+used,sizeof(tx)-used,",%ld,%u,%ld,%u,%u",(long)hx711Raw,(unsigned)hx711Samples,
+      (long)hx711NoiseRaw,(unsigned)age,hx711Valid?1:0);
   }
   uint16_t crc=crc16(tx);uint16_t n=strlen(tx);
   snprintf(tx+n,sizeof(tx)-n,"*%04X\n",crc);txLen=strlen(tx);txPos=0;
@@ -412,6 +468,7 @@ void setup() {
     uart_set_pin(UART_NUM_2,UART_PIN_NO_CHANGE,IBUS_RX,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)==ESP_OK &&
     uart_driver_install(UART_NUM_2,256,0,0,nullptr,0)==ESP_OK;
   Serial.begin(115200);lastControl=millis();
+  initializeSensors();
   esp_task_wdt_config_t config={};config.timeout_ms=300;
   config.idle_core_mask=0;config.trigger_panic=true;
   esp_err_t result=esp_task_wdt_init(&config);
@@ -420,6 +477,7 @@ void setup() {
 }
 void loop(){
   esp_task_wdt_reset();readReceiver();pollUSB();
+  uint32_t sensorNow=millis();readWheelImu(sensorNow);readExcavatorScale(sensorNow);
   // Command processing can advance millis(): sample after lastCommand is updated.
   uint32_t now=millis();
   arbitrate(now);control(now);telemetry(now);delay(1);

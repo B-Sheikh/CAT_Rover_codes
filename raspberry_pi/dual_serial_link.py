@@ -79,12 +79,18 @@ class DualSerialLink:
         self.previous = pair
         # During staggered mode acknowledgements expose STOP until both are ready.
         mode = w.mode if w.mode == a.mode else (2 if w.mode == 2 and a.mode == 0 else 0)
-        self.latest = replace(w, epoch=self.generation, mode=mode, fault=w.fault | a.fault,
-                              received=min(w.received, a.received),
+        # Role 2 owns the quadrature counters. Keep its clock paired with those
+        # counts; role 1 still supplies wheel outputs and the IMU sample.
+        self.latest = replace(w, ms=a.ms, counts=a.counts, epoch=self.generation,
+                              mode=mode, fault=w.fault | a.fault,
+                              received=a.received,
                               implements_enabled=a.implements_enabled,
                               implements_armed=a.implements_armed,
                               implement_limits=a.implement_limits,
                               boom_output_pwm=a.boom_output_pwm, bucket_output_pwm=a.bucket_output_pwm,
+                              hx711_raw=a.hx711_raw,hx711_valid=a.hx711_valid,
+                              hx711_samples=a.hx711_samples,hx711_noise_raw=a.hx711_noise_raw,
+                              hx711_age_ms=a.hx711_age_ms,
                               controller_role=0)
         return self.latest
 
@@ -117,6 +123,16 @@ class DualSerialLink:
         except Exception as exc:
             self._fail(exc)
 
+    def request_competition_mode(self, packet):
+        """Arm wheel AUTO and excavator USB control as separate board modes."""
+        w, a = self._packets(packet)
+        try:
+            self.requested_mode = 3
+            self.wheels.request_mode(w, 2)
+            self.excavator.request_mode(a, 3)
+        except Exception as exc:
+            self._fail(exc)
+
     def send_keyboard(self, packet, left=0, right=0, boom=0, bucket=0, implements=False):
         w, a = self._packets(packet)
         if w.mode != 3 or a.mode != 3:
@@ -133,6 +149,26 @@ class DualSerialLink:
         try:
             self.excavator.request_mode(a, 0)
             self.wheels.send(w, left_mps, right_mps)
+        except Exception as exc:
+            self._fail(exc)
+
+    def send_competition(self, packet, left_mps, right_mps, boom, bucket):
+        """Send closed-loop wheel speeds and bounded USB actuator PWM."""
+        w, a = self._packets(packet)
+        if w.mode != 2 or a.mode != 3:
+            self._fail('Competition commands require wheel AUTO and excavator USB modes')
+        if any(type(v) not in (int,float) for v in (left_mps,right_mps)):
+            self._fail('Wheel speed command is not numeric')
+        if any(type(v) is not int or abs(v)>255 for v in (boom,bucket)):
+            self._fail('Excavator command outside +/-255 PWM')
+        try:
+            self.wheels.send(w,left_mps,right_mps)
+            if (boom or bucket) and not a.implements_armed:
+                # Firmware requires an explicit neutral arm transition before
+                # accepting any nonzero implement command.
+                self.excavator.send_keyboard(a,0,0,0,0,True)
+            else:
+                self.excavator.send_keyboard(a,0,0,boom,bucket,bool(boom or bucket))
         except Exception as exc:
             self._fail(exc)
 

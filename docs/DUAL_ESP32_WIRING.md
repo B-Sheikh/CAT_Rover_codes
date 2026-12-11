@@ -5,8 +5,10 @@ without PSRAM occupying GPIO16/17**, with their GPIO pins exposed. It does not
 apply to ESP32-C3, S2, S3 or WROVER boards. All numbers below are GPIO numbers,
 not header positions. D-labels are on each individual Cytron shield.
 
-Board 1 owns four wheel motors and all wheel encoders. Board 2 owns the boom
-and both bucket actuators. Both connect separately to Raspberry Pi USB.
+Board 1 owns four wheel motors and the MPU-6050. Board 2 owns the four wheel
+encoders, boom, both bucket actuators, and HX711. Both connect separately to
+Raspberry Pi USB. The Pi combines encoder counts from role 2 with wheel/IMU
+telemetry from role 1.
 No data wire between the boards is required. Disconnect motor power before
 rewiring. Remove the old S3 signal wires; do not attach two controller outputs
 to one driver input.
@@ -41,7 +43,7 @@ Front/rear names retain the existing firmware/harness labels. Manual direction
 corrections are preserved: MANUAL_FORWARD_SIGN=-1 and STEERING_SIGN=-1.
 Verify physical orientation with short unloaded movements after rewiring.
 
-## Wheel encoders — board 1 only
+## Wheel encoders — board 2 only
 
 U1 is SN74LVC245A at 3.3 V. Encoder signals enter A; B goes to the ESP32.
 
@@ -52,17 +54,29 @@ U1 is SN74LVC245A at 3.3 V. Encoder signals enter A; B goes to the ESP32.
 | Front-right | U1 A3/B3 -> GPIO36 / VP | U1 A7/B7 -> GPIO17 |
 | Rear-right | U1 A4/B4 -> GPIO39 / VN | U1 A8/B8 -> GPIO33 |
 
+Connect U1 B1 DIR to role-2 GPIO34, B2 to GPIO35, B3 to GPIO36, B4 to GPIO39;
+connect B5 to GPIO4, B6 to GPIO16, B7 to GPIO17, and B8 to GPIO33. These are
+the same FL, RL, FR, RR encoder inputs as before, but now all terminate at the
+excavator ESP32. GPIO16/17 require a classic ESP32-WROOM board without PSRAM.
+
 Encoder VCC goes to its rated supply, GND to common ground. Never connect
 5 V encoder signals directly to the ESP32. Confirm output type and voltage;
 12/24 V encoder outputs require another interface. For confirmed open-collector
 outputs, use appropriate pullups on the encoder side of U1, accounting for
 existing pullups. GPIO34–39 are input-only and lack internal pull resistors.
 
-Encoders remain disabled by default (`ENCODERS_ENABLED=false`), preserving
-manual commissioning behavior. Their pins are reserved and can be wired now.
-Before encoder AUTO, enable encoders in DualConfig.h, calibrate wheel diameter,
-x2 counts per output wheel revolution and polarity, and confirm calibration.
-Do not enable AUTO using placeholder 600 counts/0.12 m values.
+Wheel encoder interrupts are enabled on role 2. The example 2520 counts per
+output revolution (7 PPR x 180:1 x both A edges) and 0.12 m wheel diameter are
+sample assumptions only. `CALIBRATION_CONFIRMED=false` and `MANUAL_ONLY=true`
+keep speed AUTO locked until measured circumference, output counts and signs
+are confirmed. Run the drive calibration tool before changing that gate.
+
+The wheel MPU-6050 connects SDA to GPIO5, SCL to GPIO15, AD0 to GND, and power
+to 3.3 V. These I2C pins stay separate from the normal signal-pin validator;
+GPIO5/15 are boot-strap pins. Perform the cold-boot check with motor power
+isolated before enabling autonomy. The wheel firmware now reports fresh gyro Z
+rate and age; compass/magnetometer readings are not used. Competition AUTO
+stops if that sample is invalid or stale.
 
 ## Excavator board — role 2
 
@@ -91,10 +105,16 @@ Same PWM does not guarantee matched position or speed. No actuator position,
 skew or end-limit feedback exists in this firmware. Retain suitable hardware
 end limits, reverse escape and mechanical load holding.
 
-## Radio and Pi
+The excavator HX711 connects DAT to GPIO21 and CLK to GPIO22. GPIO33 and GPIO4
+are now encoder inputs on this board. Complete, tare,
+and calibrate the half-bridge load cell. Firmware reports raw counts and
+short-window spread; Pi software must use a measured scale factor before
+converting counts to mass. GPIO4 is driven only after reset has sampled its
+boot strap state. The dashboard shows its raw reading, sample count, noise
+spread, and age; the dig/dump sequence still requires a measured conversion
+factor and stable samples.
 
-See [FLYSKY_CONTROL.md](FLYSKY_CONTROL.md) for the full six-channel mapping,
-receiver/buffer pin connections, radio arming sequence and failsafe setup.
+## Radio and Pi
 
 - Receiver SERVO iBUS S -> U2 A1; U2 B1 -> **GPIO23 on both boards**.
 - U2 SN74LVC245A uses 3.3 V supply. One B1 output fans out to two GPIO inputs.
@@ -110,9 +130,15 @@ receiver/buffer pin connections, radio arming sequence and failsafe setup.
 
 Join both ESP32 grounds, buffers, receiver/encoders and all driver grounds.
 Route motor current through suitable motor returns, not through ESP32 wires.
-Battery -> main fuse -> emergency cutoff -> separately fused driver branches.
-The independent cutoff must remove power from every wheel and implement driver.
-Motor supply voltage must match each actuator/motor and driver rating.
+For rulebook compliance, wire battery positive -> main fuse -> COTS DC energy
+logger current path -> high-current emergency cutoff -> separately fused
+wheel/implement driver branches. Connect the logger's voltage sense on the
+battery side of the cutoff so its energy record remains visible after E-stop.
+The logger must be mounted visibly at the highest practical location. The
+single accessible E-stop must disconnect every wheel and implement driver;
+verify this with motor power isolated from control electronics. Match motor
+supply voltage to every actuator and driver rating. The Pi's independent
+computer supply does not replace the required COTS battery energy logger.
 
 Fit 10 kOhm pulldowns on every used U3/U4 input and driver PWM/enable input.
 Fit 10 kOhm pulldowns from board 2's PWM GPIO18/25/27 signals to ground.
@@ -172,7 +198,7 @@ The Pi uses each board's own epoch and timestamp, requires fresh telemetry
 from both, and stops keyboard commands to both on a role mismatch, USB error,
 stale telemetry or board restart. Physical radio MANUAL remains under the
 radio operator's control and its receiver failsafe. Radio run caps remain
-10 seconds for radio implements; re-centre to reset. Continuous keyboard holds require fresh commands.
+2 seconds for implements; continuous keyboard holds require fresh commands.
 
 For a boot service after commissioning, copy `scripts/cat-rover.service` to
 `~/.config/systemd/user/cat-rover.service`, then run `systemctl --user daemon-reload`
@@ -202,18 +228,3 @@ unavailable for this profile. On this Pi, the installed service was temporarily
 configured on 22 November for config.wheel-test.json at effort 64 and explicit
 arming. While it is running, just use its dashboard; do not launch a duplicate.
 Restore the dual service template after both controllers are ready.
-
-## Turn-in-place control
-
-With keyboard armed, hold **Q** for a left pivot or **E** for a right pivot.
-Both wheels on the left side receive one signed PWM command and both on the
-right side receive the equal opposite command. At current settings the target
-is 200 PWM per side. Release W/S first; pivot combined with W/S or Q+E commands
-zero wheel motion. Switching from rolling travel to a pivot first sends neutral,
-then ramps the opposite side commands. Release stops immediately.
-
-Autonomous heading alignment also uses opposite side commands when a checked
-in-place rotation fits. Its state is `TURN_IN_PLACE`; a blocked turn instead
-uses the existing checked reverse-clearance recovery or stops. Equal opposite
-PWM requests zero net translation but cannot guarantee zero physical drift
-without measured wheel-speed feedback and adequate traction.

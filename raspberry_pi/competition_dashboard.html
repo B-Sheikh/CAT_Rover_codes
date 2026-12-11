@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>CAT Rover competition console</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#101923;color:#edf4fa}body{max-width:1180px;margin:22px auto;padding:0 16px}button,.tab{font:inherit;padding:10px 17px;border:0;border-radius:6px;background:#23384a;color:#f4f7fa;cursor:pointer}.start{background:#167d66}.stop{background:#bd453f}.tabs{display:flex;gap:8px;margin:18px 0}.tab.active{outline:2px solid #62cbb3}.panel{display:none}.panel.active{display:block}.card{background:#192734;border:1px solid #2a3d4d;border-radius:8px;padding:14px;margin:10px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0 0}small,.muted{color:#abc0d0}.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(320px,.9fr);gap:12px}.camera{width:100%;max-height:70vh;object-fit:contain;background:#070b10;border-radius:6px}.scroll{max-height:46vh;overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px}th,td{text-align:left;padding:6px;border-bottom:1px solid #344654;white-space:nowrap}@media(max-width:760px){.layout{grid-template-columns:1fr}body{margin:10px auto}}
+</style>
+<h1>CAT Rover · Competition console</h1>
+<p>Before each attempt, announce hands-free operation to the judge, then click Start. The rover checks its pose against the approved start-zone markers before travelling.</p>
+<button class="start" id="start">Start autonomous mission</button>
+<button class="stop" id="stop">Stop rover</button>
+<p id="message" class="muted">Connecting…</p>
+<nav class="tabs"><button class="tab active" data-panel="run">Run status</button><button class="tab" data-panel="sensors">Live sensors and camera</button></nav>
+<section class="panel active" id="run"><div class="card"><strong>Current state</strong><pre id="runStatus">Waiting for telemetry</pre></div></section>
+<section class="panel" id="sensors">
+  <div class="layout">
+    <div>
+      <div class="card"><strong>Live camera</strong><p class="muted" id="cameraState">Waiting for camera frame…</p><img class="camera" id="camera" alt="Live rover camera output"></div>
+      <div class="card"><strong>Sensor log history</strong><div class="scroll"><table><thead><tr><th>Time</th><th>State</th><th>Encoders FL/RL/FR/RR</th><th>Gyro Z</th><th>HX711 raw</th><th>LiDAR points</th></tr></thead><tbody id="history"></tbody></table></div></div>
+    </div>
+    <div>
+      <div class="card"><strong>Wheel controller</strong><pre id="wheelData">—</pre></div>
+      <div class="card"><strong>Excavator controller</strong><pre id="armData">—</pre></div>
+      <div class="card"><strong>Navigation and perception</strong><pre id="navData">—</pre></div>
+    </div>
+  </div>
+</section>
+<small>Physical E-stop and judge power-off commands remain authoritative.</small>
+<script>
+const token='__TOKEN__';
+async function command(action){try{const r=await fetch('/command',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({action})});if(!r.ok)throw Error(action+' request rejected');document.querySelector('#message').textContent=action==='start'?'Start requested; waiting for start-zone localization.':'Stop requested.'}catch(e){document.querySelector('#message').textContent=e.message}}
+document.querySelector('#start').onclick=()=>command('start');document.querySelector('#stop').onclick=()=>command('stop');
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab,.panel').forEach(x=>x.classList.remove('active'));b.classList.add('active');document.querySelector('#'+b.dataset.panel).classList.add('active')});
+const show=(v)=>JSON.stringify(v??null,null,2);const history=[];
+async function poll(){try{const r=await fetch('/status',{cache:'no-store'});if(!r.ok)throw Error('Status request failed');const s=await r.json();document.querySelector('#message').textContent=s.state+' | '+(s.error||s.reason||'');document.querySelector('#runStatus').textContent=show(s);const t=s.telemetry||{},w=t.wheel||{},a=t.excavator||{},l=s.lidar||{};document.querySelector('#wheelData').textContent=show({age_s:w.age_s,mode:w.mode,fault:w.fault,encoder_counts_FL_RL_FR_RR:w.encoder_counts,receiver_channels:w.receiver_channels,gyro_z_radps:w.imu_yaw_rate_radps,gyro_valid:w.imu_valid,gyro_age_ms:w.imu_age_ms,wheel_pwm_FL_RL_FR_RR:w.wheel_output_pwm,enable_bits:w.front_enable_bits});document.querySelector('#armData').textContent=show({age_s:a.age_s,mode:a.mode,fault:a.fault,receiver_channels:a.receiver_channels,boom_pwm:a.boom_output_pwm,bucket_pwm:a.bucket_output_pwm,implements_armed:a.implements_armed,limits:a.implement_limits,hx711_raw:a.hx711_raw,hx711_valid:a.hx711_valid,hx711_samples:a.hx711_samples,hx711_noise_raw:a.hx711_noise_raw,hx711_age_ms:a.hx711_age_ms});document.querySelector('#navData').textContent=show({pose_arena_m_rad:s.pose,pose_std_m:s.pose_std_m,mission_index:s.mission_index,goal:s.mission_goal,wheel_command_mps:s.wheel_mps,actuator_command:s.actuators,lidar_age_s:l.age_s,lidar_points:l.point_count,lidar_max_gap_deg:l.max_gap_deg,lidar_returns_xy_m:l.points_xy_m,camera_age_s:s.camera_age_s,camera_error:s.camera_error,lidar_error:s.lidar_error,tags:s.tag_observations,timings_ms:s.timings_ms});history.unshift({time:new Date().toLocaleTimeString(),state:s.state,enc:w.encoder_counts,gyro:w.imu_yaw_rate_radps,hx:a.hx711_raw,points:l.point_count});history.length=Math.min(history.length,120);const body=document.querySelector('#history');body.replaceChildren(...history.map(x=>{const tr=document.createElement('tr');for(const value of [x.time,x.state,x.enc,x.gyro,x.hx,x.points]){const td=document.createElement('td');td.textContent=value==null?'—':Array.isArray(value)?value.join(', '):String(value);tr.appendChild(td)}return tr}))}catch(e){document.querySelector('#message').textContent='Telemetry unavailable. Use the physical E-stop if required.'}}
+async function cameraLoop(){try{const r=await fetch('/camera.jpg',{headers:{'X-Rover-Token':token},cache:'no-store'});if(!r.ok)throw Error();const blob=await r.blob(),url=URL.createObjectURL(blob),img=document.querySelector('#camera'),old=img.dataset.url;img.onload=()=>{if(old)URL.revokeObjectURL(old)};img.src=url;img.dataset.url=url;document.querySelector('#cameraState').textContent='Live newest frame'}catch{const img=document.querySelector('#camera'),old=img.dataset.url;if(old)URL.revokeObjectURL(old);img.removeAttribute('src');delete img.dataset.url;document.querySelector('#cameraState').textContent='Camera unavailable or frame stale'}finally{setTimeout(cameraLoop,350)}}
+setInterval(poll,250);poll();cameraLoop();
+</script></html>

@@ -4,6 +4,74 @@ import math
 from pathlib import Path
 
 
+def autonomy_ready(c):
+    """Fail-closed competition gate; sample or incomplete profiles never arm."""
+    samples=c.get('assumed_samples')
+    if not isinstance(samples,dict):return False
+    if c.get('hardware_confirmed') is not True:return False
+    if c.get('calibration_confirmed') is not True:return False
+    if c.get('measurement_status')!='CONFIRMED':return False
+    if c.get('lidar_mode')!='pitched':return False
+    if c.get('competition_mode') is not True:return False
+    if c.get('controller_layout')!='dual':return False
+    # Competition localization depends on an onboard gyro and surveyed visual
+    # references. Keep the gate closed until these measured inputs are explicit.
+    if samples.get('imu_confirmed') is not True:return False
+    if samples.get('camera_mount')!='fixed_rear':return False
+    calibration_path=samples.get('camera_calibration_path')
+    if not isinstance(calibration_path,str) or calibration_path in ('','MEASURE'):return False
+    if not Path(calibration_path).is_file():return False
+    for key in ('webcam_width_px','webcam_height_px'):
+        if type(samples.get(key)) is not int or samples[key]<=0:return False
+    for key in ('camera_latency_s','camera_exposure','tag_size_m','tag_max_range_m',
+                'lidar_mount_height_m','lidar_pitch_deg'):
+        value=samples.get(key)
+        if type(value) not in (int,float) or not math.isfinite(value):return False
+    # Tag fixes older than the mission's 0.5 s freshness window cannot safely
+    # authorize dump alignment; require latency headroom for capture/processing.
+    if not 0<=samples['camera_latency_s']<.5 or samples['tag_size_m']<=0 or samples['tag_max_range_m']<=0:return False
+    if type(samples.get('webcam_fps')) is not int or not 5<=samples['webcam_fps']<=60:return False
+    if samples['lidar_mount_height_m']<=0 or not 0<samples['lidar_pitch_deg']<60:return False
+    extrinsics=samples.get('camera_extrinsics')
+    if not isinstance(extrinsics,dict) or any(type(extrinsics.get(k)) not in (int,float)
+            or not math.isfinite(extrinsics[k]) for k in ('x_m','y_m','z_m','roll_rad','pitch_rad','yaw_rad')):
+        return False
+    tags=samples.get('tag_map')
+    required_tag=('id','x_rulebook','y_rulebook','z_m','roll_rad','pitch_rad','yaw_internal_rad')
+    if not isinstance(tags,list) or not tags:return False
+    if any(not isinstance(tag,dict) or any(k not in tag for k in required_tag) for tag in tags):return False
+    if any(type(tag['id']) is not int or not 0<=tag['id']<=586 for tag in tags):return False
+    if len({tag['id'] for tag in tags})!=len(tags):return False
+    if any(type(tag[k]) not in (int,float) or not math.isfinite(tag[k])
+           for tag in tags for k in required_tag if k!='id'):return False
+    stops=samples.get('mission_stops_rulebook')
+    if not isinstance(stops,list) or not stops:return False
+    if any(not isinstance(stop,dict) or stop.get('kind') not in ('waypoint','pickup','drop')
+           or any(type(stop.get(k)) not in (int,float) or not math.isfinite(stop[k]) for k in ('x','y'))
+           for stop in stops):return False
+    if any('heading_cw_rad' in stop and (type(stop['heading_cw_rad']) not in (int,float)
+           or not math.isfinite(stop['heading_cw_rad'])) for stop in stops):return False
+    try:
+        from hands_free_mission import MissionStop,validate_stops
+        validate_stops([MissionStop(s['kind'],s['x'],s['y']) for s in stops])
+    except (ValueError,KeyError,TypeError):return False
+    if not any(s['kind']=='pickup' for s in stops) or not any(s['kind']=='drop' for s in stops):return False
+    if any(s['kind']=='pickup' and s['x']<c['arena_zones_rulebook']['excavation_x_min'] for s in stops):
+        return False
+    timings=samples.get('actuator_times_s')
+    timed_states=('APPROACH','ALIGN','BUCKET_POSITIONING','PENETRATION','SCOOP','LIFT','DUMP','RESET')
+    if not isinstance(timings,dict) or any(type(timings.get(k)) not in (int,float)
+            or not math.isfinite(timings[k]) or timings[k]<=0 for k in timed_states):return False
+    if samples.get('require_hx711') is True:
+        scale=samples.get('hx711_scale_kg_per_count')
+        if type(scale) not in (int,float) or not math.isfinite(scale) or scale<=0:return False
+        load_min,empty_max=samples.get('load_min_kg'),samples.get('empty_max_kg')
+        if any(type(v) not in (int,float) or not math.isfinite(v) for v in (load_min,empty_max)):
+            return False
+        if load_min<=empty_max or empty_max<0:return False
+    return True
+
+
 def load_config(path):
     defaults = json.loads(Path(__file__).with_name('config.example.json').read_text())
     supplied = json.loads(Path(path).read_text())
@@ -21,6 +89,21 @@ def validate(c):
                 raise ValueError(f'{key}: must be finite')
     if c['controller_layout'] not in ('single', 'dual'):
         raise ValueError('controller_layout must be single or dual')
+    if type(c['competition_mode']) is not bool or type(c['calibration_confirmed']) is not bool:
+        raise ValueError('Competition and calibration gates must be boolean')
+    if c['measurement_status'] not in ('MEASURE', 'CONFIRMED'):
+        raise ValueError('measurement_status must be MEASURE or CONFIRMED')
+    if c['lidar_mode'] not in ('level', 'pitched'):
+        raise ValueError('lidar_mode must be level or pitched')
+    if c['arena_width_m'] <= 0 or c['arena_height_m'] <= 0 or c['competition_run_limit_s'] <= 0:
+        raise ValueError('Arena dimensions and competition run limit must be positive')
+    zones=c['arena_zones_rulebook'];start=zones['start']
+    if not (0 <= start['x_min'] < start['x_max'] <= c['arena_width_m']
+            and 0 <= start['y_min'] < start['y_max'] <= c['arena_height_m']
+            and 0 <= zones['excavation_x_min'] <= c['arena_width_m']):
+        raise ValueError('Invalid rulebook arena zones')
+    if not isinstance(c['assumed_samples'], dict):
+        raise ValueError('assumed_samples must be an object')
     if not isinstance(c['excavator_port'], str):
         raise ValueError('excavator_port must be a USB device path')
     if c['controller_layout'] == 'dual':
