@@ -1,5 +1,5 @@
 """Minimum running effort; explicit zero always remains a stop."""
-MIN_PWM = 80
+MIN_PWM = 200
 
 
 def running_pwm(value):

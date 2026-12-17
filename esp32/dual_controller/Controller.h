@@ -99,6 +99,8 @@ uint16_t crc16(const char* s) {
 }
 void rawMotor(uint8_t i, int value) {
   if(!DRIVE_ENABLED)return;
+  int magnitude=(abs(value)*MOTOR_PWM_GAIN_MILLI[i]+500)/1000;
+  value=value<0?-magnitude:magnitude;
   value=constrain(value,-MAX_PWM,MAX_PWM)*MOTOR_SIGN[i];
   if(i==0 || i==2) {
     uint8_t rp=i==0?FL_RPWM:FR_RPWM, lp=i==0?FL_LPWM:FR_LPWM;

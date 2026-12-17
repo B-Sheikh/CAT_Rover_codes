@@ -29,7 +29,11 @@ Fields marked `MEASURE`, empty, or zero are placeholders, not measurements.
 `measurement_status` remains
 `MEASURE`, `hardware_confirmed` remains false, and competition autonomy must
 stay inhibited until real measurements and hardware checks are recorded and
-confirmed. Competition mode also enforces a 0.10 m minimum keep-out margin.
+confirmed. Before opening hardware, the gate validates the camera calibration
+file against the measured image resolution, the survey coordinates and tag
+reacquisition waypoint against the arena bounds, the LiDAR geometry and slip
+threshold, and requires HX711 load and empty-bucket checks. Competition mode
+also enforces a 0.10 m minimum keep-out margin.
 
 `competition_mode` is opt-in in the examples so existing bench workflows stay
 available. The competition browser exposes Start and Stop only; it rejects all

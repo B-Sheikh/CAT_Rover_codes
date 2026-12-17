@@ -22,6 +22,7 @@ static_assert(MANUAL_ONLY || ENCODERS_ENABLED,"AUTO requires encoder feedback");
 constexpr uint8_t ENC_A[4]={34,35,36,39};
 constexpr uint8_t ENC_B[4]={4,16,17,33};
 constexpr int8_t ENC_SIGN[4]={1,1,1,1}, MOTOR_SIGN[4]={1,1,1,1};
+constexpr uint16_t MOTOR_PWM_GAIN_MILLI[4]={1000,1000,1000,1000};
 // Wheel board only: one signal drives both enables on each BTS7960.
 constexpr uint8_t FL_RPWM=13,FL_LPWM=14,FR_RPWM=26,FR_LPWM=27;
 constexpr uint8_t RL_PWM=18,RL_DIR=19,RR_PWM=21,RR_DIR=22;

@@ -9,12 +9,13 @@ Provides:
   telemetry HUD, and interactive controls
 """
 import math
+from typing import Any, cast
 
 try:
     import pygame
     PYGAME_AVAILABLE = True
 except ImportError:
-    pygame = None
+    pygame = cast(Any, None)
     PYGAME_AVAILABLE = False
 
 

@@ -3,7 +3,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>CAT Rover · control</title>
 <style>
-body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin:30px auto;padding:20px}button{font:inherit;padding:14px 22px;border:0;border-radius:8px;cursor:pointer;margin:6px}#stop{background:#ff786e}#arm{background:#8bddb4}.keys{display:grid;grid-template-columns:repeat(3,80px);gap:10px;margin:30px 0}.key{padding:20px;text-align:center;border:2px solid #52677d;border-radius:10px;font:bold 24px monospace}.held{background:#8bddb4;color:#101923}.muted{color:#b3c4d4}pre{white-space:pre-wrap;font-size:15px}#state{font-size:28px}#error{color:#ffb8ab;min-height:2em}
+body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin:30px auto;padding:20px}button{font:inherit;padding:14px 22px;border:0;border-radius:8px;cursor:pointer;margin:6px}#stop{background:#ff786e}#arm{background:#8bddb4}.keys{display:grid;grid-template-columns:repeat(3,80px);gap:10px;margin:30px 0}.key{padding:20px;text-align:center;border:2px solid #52677d;border-radius:10px;font:bold 24px monospace;touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}.held{background:#8bddb4;color:#101923}.muted{color:#b3c4d4}pre{white-space:pre-wrap;font-size:15px}#state{font-size:28px}#error{color:#ffb8ab;min-height:2em}
 
 [hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-bottom:20px}.tabs button[aria-selected="true"]{background:#8bddb4;color:#101923}.tabs button{background:#293b4d;color:#eef4fa}input{font:inherit;width:110px;padding:10px;border:1px solid #52677d;border-radius:6px;background:#192939;color:#eef4fa}label{display:inline-block;margin:8px}.auto-actions{display:flex;flex-wrap:wrap;align-items:center}#lidar-map{display:block;width:100%;height:auto;background:#26384a;border-radius:8px;cursor:crosshair;touch-action:manipulation}#auto-start{background:#8bddb4}button:disabled{opacity:.45;cursor:not-allowed}#auto-error{color:#ffb8ab;min-height:1.5em}.legend span{display:inline-block;margin-right:16px;font-size:14px}#auto-state{font-size:24px}.map-help{font-size:15px;color:#b3c4d4}
 </style>
@@ -12,7 +12,7 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <section id="keyboard-panel" role="tabpanel" aria-labelledby="keyboard-tab">
 <p id="state">Connecting…</p>
 <button id="arm">Arm keyboard</button><button id="aux" disabled>Arm excavator (R)</button><button id="stop">Stop ALL / disarm</button>
-<p>Hold <b>W / S</b> to drive. <b>A / D</b> make rolling turns with both sides powered. Combine <b>W+A</b> or <b>W+D</b> for tight forward turns; S+A/S+D make reverse turns. Release keys to stop. <b>Space / Escape</b> stops and disarms.</p>
+<p>Hold <b>W / S</b> on your keyboard or press and hold the on-screen keys to drive. <b>A / D</b> make rolling turns with both sides powered. Combine <b>W+A</b> or <b>W+D</b> for tight forward turns; S+A/S+D make reverse turns. Release to stop. <b>Space / Escape</b> stops and disarms.</p>
 <div class="keys"><span></span><div class="key" id="w">W</div><span></span><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
 <p>Hold <b>Q</b> to rotate left in place or <b>E</b> to rotate right in place. Release W/S first. Q+E stops wheel motion.</p><div class="keys"><div class="key" id="q">Q ↶</div><span></span><div class="key" id="e">E ↷</div></div>
 <h2>Excavator</h2>
@@ -111,6 +111,24 @@ document.querySelector('#aux').onclick=async()=>{
 };
 document.querySelector('#stop').onclick=()=>stop();
 const movement={KeyW:'w',KeyA:'a',KeyS:'s',KeyD:'d',KeyQ:'q',KeyE:'e',KeyI:'i',KeyK:'k',KeyJ:'j',KeyL:'l'};
+for(const [code,key] of Object.entries(movement)){
+  const tile=document.getElementById(key);
+  const release=event=>{
+    if(held.delete(key)){paint();sendState()}
+    if(tile.hasPointerCapture(event.pointerId))tile.releasePointerCapture(event.pointerId);
+  };
+  tile.addEventListener('pointerdown',event=>{
+    if(event.button!==0||activeTab!=='keyboard')return;
+    event.preventDefault();
+    tile.setPointerCapture(event.pointerId);
+    held.add(key);paint();sendState();
+  });
+  tile.addEventListener('pointerup',release);
+  tile.addEventListener('pointercancel',release);
+  tile.addEventListener('lostpointercapture',event=>{
+    if(held.delete(key)){paint();sendState()}
+  });
+}
 window.addEventListener('keydown',e=>{
   if(['Space','Escape'].includes(e.code)){e.preventDefault();if(!e.repeat)stop();return}
   if(activeTab!=='keyboard'||e.target.matches('input,textarea,select'))return;
