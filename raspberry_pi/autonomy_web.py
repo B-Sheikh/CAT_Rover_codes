@@ -295,12 +295,46 @@ class RoverControl:
         self.worker_wait_since = None
         self.rotate_after_pickup=False
         self.post_pickup_spin=False
+        self.camera_nav=None
+        self.preview_camera=None
+        self.preview_error=''
+        self.preview_tags = (0., [])
+        self.camera_active=False
+        self.camera_stop_requested=False
+        self.stop_sent_at=None
+        self.stop_confirmed_at=None
+        self.camera_mission=None
+        self.camera_arm_started=None
+        self.camera_drive_ready=False
+        self.camera_notice=''
+        self.camera_setup=self._camera_setup()
 
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
                 and 0 <= now-snapshot.get('scan_received', 0) <= self.cfg['lidar_max_age_s'])
 
+    def _camera_setup(self):
+        from config import load_config
+        from competition_arena import reference_setup, validate_zones
+        try:
+            cfg = load_config(self.config_path)
+            validate_zones(cfg)
+            survey = reference_setup(cfg)
+            return {'max_duration_s': cfg['competition_run_limit_s'],
+                    'arena_m': [cfg['arena_width_m'], cfg['arena_height_m']],
+                    'zones': cfg['arena_zones_rulebook'],
+                    'tag_ids': [int(tag_id) for tag_id in survey['tags']],
+                    'offsets': cfg['competition_tag_offsets'],
+                    'survey': survey}
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            return {'error': f'Cannot load the arena setup: {exc}'}
+
     def halt(self, reason):
+        if self.camera_active:
+            self.camera_notice=reason
+            self.camera_active=False
+            self.camera_stop_requested=True
+            self.stop_sent_at=None
         self.rotate_after_pickup=False
         self.post_pickup_spin=False
         self.pending_revision = None
@@ -325,22 +359,74 @@ class RoverControl:
             if not isinstance(data, dict):
                 raise ValueError('Expected an input object')
             now = time.monotonic()
-            session, seq, stamp = (data.get(k) for k in ('session', 'seq', 'stamp'))
+            op, session, seq, stamp = (data.get(k) for k in ('op', 'session', 'seq', 'stamp'))
+            timely = type(stamp) in (int, float) and now-.25 <= stamp <= now
             if (not isinstance(session, str) or not 1 <= len(session) <= 64
                     or type(seq) is not int or not 0 <= seq <= 0xffffffff
-                    or type(stamp) not in (int, float) or not math.isfinite(stamp)
-                    or not 0 <= now-stamp <= .25):
+                    or not (timely or op == 'camera_stop')):
                 raise ValueError('Invalid or expired operator input')
             if seq <= self.sequences.get(session, -1):
                 raise ValueError('Out-of-order operator input')
             if session not in self.sequences and len(self.sequences) >= 128:
                 raise ValueError('Too many browser sessions; restart application')
             self.sequences[session] = seq
-            op = data.get('op')
             if op == 'stop':
                 self.halt('Stopped by operator')
                 self.keyboard.accept(data)
                 return
+            if op in ('camera_stop', 'camera_teleop'):
+                reason = ('Switching to keyboard control. Arm keyboard after STOP.'
+                          if op == 'camera_teleop' else 'Force-stopped by operator')
+                self.halt(reason)
+                self.keyboard.disarm(reason)
+                self.keyboard.startup_pending = False
+                self.camera_notice = reason
+                self.camera_stop_requested = True
+                self.stop_sent_at = None
+                self.stop_confirmed_at = None
+                return
+            if op == 'camera_start':
+                if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
+                    raise ValueError('Wait for all other drive modes to stop')
+                if self.packet is None or not 0 <= now-self.packet.received <= .25 or self.packet.mode != 0:
+                    raise ValueError('Wait for fresh STOP telemetry from both ESP32 controllers')
+                try:
+                    from config import load_config, camera_navigation_ready
+                    from camera_mission import CameraMission
+                    from competition_arena import apply_survey, reference_setup
+                    cfg = load_config(self.config_path)
+                    if 'arena_survey' in data:
+                        cfg = apply_survey(cfg, data['arena_survey'])
+                    if not camera_navigation_ready(cfg):
+                        raise ValueError('Confirm controller, wheel, camera, IMU and LiDAR calibration in the Pi config and enter the measured arena survey')
+                    offsets = data.get('tag_offsets', cfg['competition_tag_offsets'])
+                    mission = CameraMission(cfg, offsets, now, round_limit=data.get('round_limit', 1),
+                                            duration_s=data.get('duration_s'))
+                    if self.worker:
+                        self.worker.close()
+                        self.worker = None
+                    if self.preview_camera:
+                        self.preview_camera.close()
+                        self.preview_camera = None
+                    from camera_navigation import CameraNavigation
+                    self.camera_nav = CameraNavigation(cfg)
+                except (OSError, ValueError, ImportError, RuntimeError) as exc:
+                    raise ValueError(f'Cannot start the full mission: {exc}') from exc
+                self.keyboard.disarm('Keyboard standby yielded to the full mission')
+                self.keyboard.startup_pending = False
+                self.cfg = cfg
+                self.camera_mission = mission
+                self.camera_setup = self._camera_setup()
+                self.camera_setup['offsets'] = offsets
+                self.camera_setup['survey'] = reference_setup(cfg)
+                self.camera_active = True
+                self.camera_notice = ''
+                self.stop_confirmed_at = None
+                self.camera_arm_started = None
+                self.camera_drive_ready = False
+                return
+            if self.camera_active or self.camera_stop_requested:
+                raise ValueError('Stop the full mission before changing another control mode')
             if not isinstance(op, str) or not op.startswith('auto_'):
                 if self.active:
                     raise ValueError('Stop autonomous navigation before arming keyboard')
@@ -529,6 +615,88 @@ class RoverControl:
                 self.map_reset_pending=True
             # The worker may publish after the caller sampled the loop start time.
             now = max(now, time.monotonic())
+            if self.camera_active:
+                try:
+                    if pkt is None or not 0 <= now-pkt.received <= .25:
+                        raise RuntimeError('ESP32 telemetry lost during the full mission')
+                    if pkt.fault & 4:
+                        raise RuntimeError('ESP32 setup/calibration fault. Confirm the commissioned firmware.')
+                    if not callable(getattr(link, 'request_competition_mode', None)) or not getattr(link, 'previous', None):
+                        raise RuntimeError('Both ESP32 roles are required for the full mission')
+                    wheels, implements = link.previous
+                    if wheels.mode == 1 or implements.mode == 1:
+                        raise RuntimeError('Radio MANUAL took control')
+                    if (wheels.fault | implements.fault) & 24:
+                        raise RuntimeError('ESP32 command timeout or encoder fault')
+                    if wheels.wheel_output_pwm is None or not implements.implements_enabled:
+                        raise RuntimeError('Wheel PWM readback and role-2 implement control are required')
+                    drive_ready = wheels.mode == 2 and implements.mode == 3
+                    if self.camera_drive_ready and (not drive_ready or pkt.fault):
+                        raise RuntimeError('A controller left its authorized mode. Start again explicitly.')
+                    mission = self.camera_mission
+                    command = mission.tick(self.camera_nav, pkt, now,
+                                           drive_ready=drive_ready and self.camera_drive_ready)
+                    if mission.finished:
+                        self.halt(mission.state)
+                    elif time.monotonic() >= mission.deadline:
+                        self.halt('TIME_LIMIT_REACHED')
+                    elif mission.state == 'ARMING':
+                        if drive_ready:
+                            # Establish both firmware zero handshakes before any nonzero command.
+                            link.send_competition(pkt, 0., 0.)
+                            self.camera_drive_ready = True
+                        else:
+                            if self.camera_arm_started is None:
+                                self.camera_arm_started = now
+                            if now-self.camera_arm_started > 1.5:
+                                raise RuntimeError('AUTO mode acknowledgement timed out. Check radio permission and firmware.')
+                            link.request_competition_mode(pkt)
+                    elif self.camera_drive_ready:
+                        if time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']:
+                            raise RuntimeError('LiDAR scan expired while computing the mission command')
+                        link.send_competition(pkt, *command.wheels, boom=command.boom,
+                                              bucket=command.bucket, implements=command.implements)
+                    else:
+                        link.request_mode(pkt, 0)
+                    if self.camera_active:
+                        return {'state': mission.state, 'armed': False, 'ready': True, 'error': '',
+                                'mode_name': 'AUTO' if drive_ready else 'STOP', 'telemetry_fresh': True,
+                                'autonomy': dict(snapshot, active=False, notice=''),
+                                'camera_navigation': self._camera_status(now)}
+                except Exception as exc:
+                    self.halt(str(exc))
+            if self.camera_stop_requested:
+                # Wait for telemetry newer than the STOP command from each board.
+                stopped = False
+                if link is not None and pkt is not None and self.stop_sent_at is not None:
+                    packets = getattr(link, 'previous', None) or (pkt,)
+                    stopped = all(0 <= now-p.received <= .25 and p.received > self.stop_sent_at
+                                  and p.mode == 0 and not p.implements_armed
+                                  and not any(p.wheel_output_pwm or ())
+                                  and not (p.boom_output_pwm or p.bucket_output_pwm) for p in packets)
+                if stopped:
+                    self.camera_stop_requested = False
+                    self.stop_confirmed_at = now
+                    self.keyboard.startup_pending = False
+                else:
+                    if link is not None:
+                        if self.stop_sent_at is None:
+                            self.stop_sent_at = now
+                        try:
+                            if callable(getattr(link, 'stop_all', None)):
+                                link.stop_all()
+                            elif pkt is not None:
+                                link.request_mode(pkt, 0)
+                        except (OSError, RuntimeError):
+                            pass  # Firmware watchdogs remain the fallback.
+                    if self.camera_nav:
+                        self.camera_nav.close()
+                        self.camera_nav = None
+                    return {'state': 'STOPPING', 'armed': False, 'ready': False,
+                            'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode] if pkt else 'UNKNOWN',
+                            'telemetry_fresh': pkt is not None and 0 <= now-pkt.received <= .25,
+                            'autonomy': dict(snapshot, active=False, notice=self.auto_error),
+                            'camera_navigation': self._camera_status(now)}
             if self.active:
                 try:
                     aux=None
@@ -673,13 +841,77 @@ class RoverControl:
             else:
                 goal_status='READY' if snapshot.get('reachable') else 'WAIT_ROUTE'
             status['autonomy']['goal_status']=goal_status
+            status['camera_navigation'] = self._camera_status(now)
             return status
+
+    def _camera_status(self, now):
+        nav, mission = self.camera_nav, self.camera_mission
+        camera = nav.camera if nav else self.preview_camera
+        preview_stamp, preview_ids = self.preview_tags
+        visible_ids = (nav.visible_tag_ids(now) if nav else
+                       preview_ids if camera and 0 <= now-preview_stamp <= .75 else [])
+        return {'active': self.camera_active,
+                'state': mission.state if self.camera_active else self.camera_notice or 'STOPPED',
+                'rounds': mission.rounds if mission else 0,
+                'round_limit': mission.round_limit if mission else None,
+                'stop_pending': self.camera_stop_requested,
+                'stop_confirmed_at': self.stop_confirmed_at,
+                'remaining_s': max(0., mission.deadline-now) if self.camera_active else None,
+                'goal': mission.goal if mission else None,
+                'pose': tuple(nav.ekf.state[:3]) if nav and nav.localization.locked else None,
+                'pose_std_m': nav.ekf.position_std if nav and nav.localization.locked else None,
+                'tag_locked': bool(nav and nav.localization.locked),
+                'visible_tag_ids': visible_ids,
+                'preview_error': camera.error if camera else self.preview_error,
+                'setup': self.camera_setup}
 
     def disarm(self, reason):
         with self.lock:
             self.halt(reason)
             self.keyboard.disarm(reason)
 
+    def camera_image(self):
+        with self.lock:
+            if self.camera_nav:
+                return self.camera_nav.jpeg()
+            if self.preview_camera is None:
+                try:
+                    from config import load_config
+                    cfg=load_config(self.config_path)
+                    if cfg.get('camera')!='usb':return None
+                    from camera_capture import NewestCamera
+                    self.preview_camera=NewestCamera(device=cfg['camera_device'],width=640,height=480,
+                                                     fps=15,autofocus=True,require_calibration=False)
+                    self.preview_error=''
+                except Exception as exc:
+                    self.preview_error=str(exc)
+                    return None
+                self.preview_tags = (0., [])
+            preview = self.preview_camera
+            image = preview.get_jpeg()
+            frame = preview.get()
+            tag_ids = self.camera_setup.get('tag_ids', ())
+            prior_stamp = self.preview_tags[0]
+        if frame is not None and frame[0] > prior_stamp and tag_ids:
+            # Preview identification has no access to steering or pose state.
+            # Run OpenCV outside the control loop lock.
+            from apriltag_localizer import AprilTagDecoder
+            import cv2
+            try:
+                ids = sorted(AprilTagDecoder(tag_ids).detect(frame[1]))
+            except cv2.error:
+                ids = []
+            with self.lock:
+                if self.preview_camera is preview and frame[0] > self.preview_tags[0]:
+                    self.preview_tags = frame[0], ids
+        return image
+
     def close(self):
+        if self.camera_nav:
+            self.camera_nav.close()
+            self.camera_nav=None
+        if self.preview_camera:
+            self.preview_camera.close()
+            self.preview_camera=None
         if self.worker:
             self.worker.close()

@@ -331,7 +331,8 @@ def main():
         if args.auto_arm:startup_telemetry(link)
         controller_started=time.monotonic()
         stack.callback(control.close)
-        dashboard = Dashboard(args.port, page_name='keyboard.html', input_handler=control.accept)
+        dashboard = Dashboard(args.port, page_name='keyboard.html', input_handler=control.accept,
+                              image_provider=control.camera_image)
         stack.callback(dashboard.close)
         print(f'Keyboard: http://127.0.0.1:{args.port} | wheel USB: {args.device}' +
               (f" | excavator USB: {connection_config['excavator_port']}" if connection_config['controller_layout']=='dual' else ''), flush=True)
@@ -351,8 +352,8 @@ def main():
                             last_telemetry_at = start
                             if controller_error:
                                 controller_error = ''
-                                if not control.armed:
-                                    control.error = 'ESP32 telemetry restored. Click Arm keyboard to resume.'
+                                if not control.keyboard.armed:
+                                    control.keyboard.error = 'ESP32 telemetry restored. Click Arm keyboard to resume.'
                         elif start-last_telemetry_at > 1.0:
                             raise RuntimeError('No ESP32 telemetry for 1 second; stopped and reconnecting USB')
                     except RuntimeError as exc:

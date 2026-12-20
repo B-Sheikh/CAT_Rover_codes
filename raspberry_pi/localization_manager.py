@@ -13,17 +13,26 @@ class LocalizationManager:
             x,y=observation['pose'][:2]
             if self.start_zone is not None:
                 x0,x1,y0,y1=self.start_zone
-                if not (x0-.5<=x<=x1+.5 and y0-.5<=y<=y1+.5):return False  # implausible start pose
+                if not (x0 <= x <= x1 and y0 <= y <= y1):return False
             if not self.ekf.initialize_from_tag(observation['stamp'],observation['pose'],observation['std']):return False
             self.initialized=True
+            # Initialization resets history to the latest prediction. Count the
+            # accepted seed once instead of correcting against discarded history.
+            self.last_tag=observation['stamp']
+            self.last_lock_stamp=observation['stamp']
+            self.stable=[observation['pose']]
+            return True
         ok=self.ekf.correct_tag(observation['stamp'],observation['pose'],observation['std'])
         if ok:
             self.last_tag=observation['stamp']
             if observation['stamp']!=self.last_lock_stamp:
                 self.last_lock_stamp=observation['stamp'];self.stable.append(observation['pose']);self.stable=self.stable[-self.lock_samples:]
             if len(self.stable)==self.lock_samples:
-                spread=max(math.dist(p[:2],self.stable[0][:2]) for p in self.stable)
-                if spread<self.lock_std:self.locked=True
+                first = self.stable[0]
+                spread = max(math.dist(p[:2], first[:2]) for p in self.stable)
+                yaw_spread = max(abs(math.remainder(p[2] - first[2], math.tau)) for p in self.stable)
+                if spread < self.lock_std and yaw_spread < math.radians(12):
+                    self.locked = True
         return ok
 
     def initial_lock(self,now,*,inside_start_zone,tag_seen):

@@ -55,13 +55,45 @@ keyboard control. Motor-current protection, end limits and emergency power
 cutoff remain hardware responsibilities. Equal effort does not synchronize
 actuator positions.
 
+### Start the wheel dashboard at boot
+
+The installed `cat-rover.service` runs `scripts/start_dashboard.sh`. The script
+prefers the configured CP2102 `/dev/serial/by-id/` name, falls back only when
+there is exactly one CP2102 adapter, and logs detected USB details. If no
+controller is present, it still starts the dashboard disarmed; the controller
+link retries in the background. Ambiguous adapters are not selected.
+
+Install or refresh the user service with:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp scripts/cat-rover.service ~/.config/systemd/user/cat-rover.service
+systemctl --user daemon-reload
+systemctl --user enable --now cat-rover.service
+```
+
+The Pi user manager must have linger enabled for this user service to start
+before login. Check startup and USB troubleshooting with:
+
+```bash
+loginctl show-user "$USER" -p Linger
+journalctl --user -u cat-rover.service -b
+ls -l /dev/serial/by-id/
+```
+
+Set `ROVER_WHEEL_USB_ID` in the unit when the controller adapter has a
+different by-id name. `ROVER_EFFORT` can lower keyboard PWM; startup never
+auto-arms the motors.
+
 Wheel, boom and bucket defaults are 255/255 effort. `--effort`, `--boom-effort`
 and `--bucket-effort` accept lower values. Existing observed forward/steering
-corrections are preserved. Encoders remain disabled until measured calibration
-is completed; encoder-based AUTO remains locked. The Autonomous tab retains
-LiDAR-based USB PWM driving with the excavator neutral.
+corrections are preserved. Wheel encoders and the MPU-6050 are captured by
+role 2. AUTO remains locked until wheel calibration is measured and confirmed.
+The Autonomous tab retains LiDAR-based navigation. The **Full autonomy** tab uses
+four surveyed AprilTags, wheel encoders, the IMU, and LiDAR to repeat excavation
+and unloading rounds. See the [full autonomy setup](docs/CAMERA_ENCODER_AUTONOMY.md).
 
-The supplied [systemd template](scripts/cat-rover.service) uses config.dual.json
+The supplied [systemd template](scripts/cat-rover.service) uses config.wheel-test.json
 and explicit browser arming. Installation and optional neutral auto-arming
 are described in the wiring guide. Only one program may own the USB ports.
 

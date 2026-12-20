@@ -1,0 +1,210 @@
+"""AprilTag, LiDAR and encoder/gyro fused navigation for the shared dashboard."""
+from collections import deque
+import math
+import threading
+import time
+
+from apriltag_localizer import AprilTagLocalizer
+from clock_sync import ClockOffset
+from competition_navigation import CompetitionNavigator
+from ekf_localization import EncoderGyroEKF
+from localization_manager import LocalizationManager
+from protocol import delta32
+
+
+class CameraNavigation:
+    """Camera tags anchor arena pose; encoders/gyro propagate between tags."""
+    def __init__(self, cfg):
+        from camera_capture import NewestCamera, load_calibration
+        from lidar import Lidar
+        from arena_frame import rulebook_to_internal
+
+        self.cfg = cfg
+        samples = cfg['assumed_samples']
+        calibration_path = samples['camera_calibration_path']
+        calibration=load_calibration(calibration_path,
+            (samples['webcam_width_px'], samples['webcam_height_px']))
+        calibration['arena_height_m']=cfg['arena_height_m']
+        self.tagger = AprilTagLocalizer(
+            calibration,
+            samples['tag_size_m'], samples['tag_map'], samples['camera_mount'],
+            samples['camera_extrinsics'], max_range_m=samples['tag_max_range_m'])
+        self.navigator = CompetitionNavigator(cfg)
+        self.lidar = Lidar(cfg)
+        try:
+            self.camera = NewestCamera(device=cfg['camera_device'],
+                width=samples['webcam_width_px'], height=samples['webcam_height_px'],
+                fps=samples['webcam_fps'], calibration_path=calibration_path,
+                autofocus=False, exposure=samples['camera_exposure'],
+                latency_s=samples['camera_latency_s'])
+        except Exception:
+            self.lidar.close()
+            raise
+        self.tags = []
+        self.tag_error = ''
+        self.tag_lock = threading.Lock()
+        self.done = threading.Event()
+        self.tag_thread = threading.Thread(target=self._detect_tags, daemon=True)
+        self.tag_thread.start()
+        self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
+            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'])
+        zone = cfg['arena_zones_rulebook']['start']
+        _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
+        _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
+        self.localization = LocalizationManager(self.ekf,
+            start_zone=(zone['x_min'], zone['x_max'], min(ya, yb), max(ya, yb)))
+        self.clock_offset = ClockOffset()
+        self.previous_counts = None
+        self.previous_esp_ms = None
+        self.unwrapped_ms = None
+        self.gyro_samples = []
+        self.gyro_sign = samples.get('imu_yaw_sign', 1)
+        self.measured_motion = (0., 0.)
+        self.stationary = False
+        self.scan = None
+        self.motion_window = deque()
+        self.wheel_metres_per_count = tuple(
+            math.pi * diameter / counts
+            for diameter, counts in zip(cfg['wheel_diameter_m'], cfg['counts_per_rev'])
+        )
+        self.last_stamp = None
+        self.processed_frame = None
+        self.last_detection = None
+        self.slip_limit = samples['slip_threshold_m']
+        self.started_at=time.monotonic()
+        self.state = 'WAIT_TAG_LOCK'
+        self.closed = False
+
+    def _detect_tags(self):
+        last_stamp = None
+        while not self.done.is_set():
+            frame = self.camera.get()
+            if frame is None or frame[0] == last_stamp:
+                self.done.wait(.01)
+                continue
+            last_stamp = frame[0]
+            try:
+                result = self.tagger.detect(frame[1], frame[0])
+                with self.tag_lock:
+                    self.last_detection = frame[0]
+                    self.tags = result
+                    self.tag_error = ''
+            except Exception as exc:
+                with self.tag_lock:
+                    self.tags = []
+                    self.tag_error = str(exc)
+
+    def visible_tag_ids(self, now):
+        with self.tag_lock:
+            if self.last_detection is None or not 0 <= now - self.last_detection <= .75:
+                return []
+            return sorted(tag['id'] for tag in self.tags)
+
+    def jpeg(self):
+        return self.camera.get_jpeg()
+
+    def observe(self, packet, now):
+        from lidar import scan_usable
+
+        frame = self.camera.get()
+        scan = self.lidar.get()
+        if frame is None and now - self.started_at <= 5.:
+            return 'WAIT_CAMERA'
+        if self.camera.error:
+            raise RuntimeError(f'Camera capture failed: {self.camera.error}')
+        if frame is None or not 0 <= now - frame[0] <= .5:
+            raise RuntimeError('Camera frame is missing or stale')
+        if not scan_usable(scan, self.cfg, now):
+            if now - self.started_at <= 5. and not self.localization.locked:
+                return 'WAIT_LIDAR'
+            raise RuntimeError(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
+        if (packet is None or not packet.imu_valid or packet.imu_yaw_rate_radps is None
+                or packet.imu_age_ms is None or packet.imu_age_ms > 50):
+            raise RuntimeError('Fresh role-2 MPU-6050 telemetry is required')
+        if not 0 <= now - packet.received <= .20:
+            raise RuntimeError('Wheel encoder telemetry is stale')
+
+        if self.ekf.stamp is None and now-self.started_at > 30.:
+            raise RuntimeError('Could not calibrate gyro bias while stationary')
+        if self.previous_esp_ms != packet.ms:
+            gyro = self.gyro_sign * packet.imu_yaw_rate_radps
+            if self.previous_esp_ms is None:
+                self.unwrapped_ms = packet.ms
+                deltas = (0, 0, 0, 0)
+                dt = 0.
+            else:
+                dt_ms = delta32(packet.ms, self.previous_esp_ms)
+                if not 0 < dt_ms <= 500:
+                    raise RuntimeError('Encoder telemetry clock gap exceeds 0.5 s')
+                self.unwrapped_ms += dt_ms
+                dt = dt_ms / 1000.
+                deltas = tuple(delta32(a, b) for a, b in zip(packet.counts, self.previous_counts))
+            self.clock_offset.observe_arrival(self.unwrapped_ms, packet.received)
+            stamp = min(packet.received, self.clock_offset.to_pi_time(self.unwrapped_ms))
+            if self.last_stamp is not None:
+                stamp = max(stamp, self.last_stamp + dt / 2)
+            self.previous_esp_ms, self.previous_counts = packet.ms, packet.counts
+
+            distances = [n * scale for n, scale in zip(deltas, self.wheel_metres_per_count)]
+            left, right = sum(distances[:2]) / 2, sum(distances[2:]) / 2
+            moving = max(abs(value) for value in distances) > .002
+            if self.ekf.stamp is None:
+                if packet.mode != 0 or moving:
+                    self.gyro_samples.clear()
+                else:
+                    self.gyro_samples.append(gyro)
+                if len(self.gyro_samples) < 20:
+                    return 'CALIBRATING_IMU'
+                self.ekf.calibrate_gyro_bias(self.gyro_samples, still=True)
+                self.gyro_samples.clear()
+            if dt:
+                self.measured_motion = ((left + right) / (2 * dt),
+                    (right - left) / (self.cfg['track_width_m'] * dt))
+            self.motion_window.append((stamp, moving or abs(gyro - self.ekf.state[3]) > .08))
+            while len(self.motion_window) > 1 and self.motion_window[1][0] <= stamp - .3:
+                self.motion_window.popleft()
+            self.stationary = (stamp - self.motion_window[0][0] >= .25
+                               and not any(motion for _, motion in self.motion_window))
+            self.ekf.predict_counts(stamp, left / self.ekf.wheel_m, right / self.ekf.wheel_m,
+                                    gyro, slip_limit_m=self.slip_limit)
+            self.last_stamp = stamp
+
+        if self.ekf.stamp is None:
+            return 'CALIBRATING_IMU'
+        if self.ekf.slip_detected:
+            raise RuntimeError(f'Encoder/gyro slip estimate {self.ekf.slip_m:.3f} m exceeds configured limit')
+
+        with self.tag_lock:
+            detected, observations, error = self.last_detection, list(self.tags), self.tag_error
+        if error:
+            raise RuntimeError(f'AprilTag processing failed: {error}')
+        if (detected is not None and self.ekf.stamp is not None
+                and detected <= self.ekf.stamp and detected != self.processed_frame):
+            self.processed_frame = detected
+            if 0 <= now - detected <= .5 and observations:
+                # A frame supplies one correction. Contradictory tag poses cannot establish a lock.
+                best = min(observations, key=lambda obs: obs['distance_m'])
+                if ((self.localization.locked or self.stationary)
+                        and all(math.dist(best['pose'][:2], obs['pose'][:2]) <= .20 for obs in observations)):
+                    self.localization.observe_tag(best)
+        if not self.localization.locked:
+            if now - self.started_at > self.localization.lock_timeout:
+                raise RuntimeError('No stable AprilTag lock in the surveyed start area')
+            return 'WAIT_TAG_LOCK'
+        if self.ekf.position_std > .25:
+            raise RuntimeError('Fused pose uncertainty exceeded 0.25 m')
+        self.scan = scan
+        self.navigator.mapper.update(self.ekf, scan)
+        return 'LOCALIZED_STOPPED'
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.done.set()
+        self.tag_thread.join(timeout=1.)
+        for device in (self.lidar, self.camera):
+            try:
+                device.close()
+            except Exception:
+                pass

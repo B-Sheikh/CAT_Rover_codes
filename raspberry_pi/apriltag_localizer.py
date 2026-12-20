@@ -1,4 +1,5 @@
 """AprilTag pose estimation; calibration and camera extrinsics are mandatory."""
+from collections import Counter
 import math
 import numpy as np
 from arena_frame import rulebook_to_internal
@@ -14,12 +15,38 @@ def transform(xyz,rpy):
     m=np.eye(4);m[:3,:3]=_rpy(*rpy);m[:3,3]=xyz;return m
 
 
+class AprilTagDecoder:
+    """Decode surveyed 36h11 patterns by their embedded ID."""
+    def __init__(self, tag_ids):
+        import cv2
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
+        params = cv2.aruco.DetectorParameters()
+        # Pose uses the four corners of the black square. Refine those corners
+        # at subpixel accuracy when the printed tag is small or off-axis.
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.detector = cv2.aruco.ArucoDetector(dictionary, params)
+        self.tag_ids = set(tag_ids)
+
+    def detect(self, frame):
+        import cv2
+        gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        corners, ids, _ = self.detector.detectMarkers(gray)
+        if ids is None:
+            return {}
+        decoded = ids.ravel().tolist()
+        counts = Counter(decoded)
+        # Two copies of the same surveyed ID make its physical location ambiguous.
+        return {tag_id: corner for tag_id, corner in zip(decoded, corners)
+                if tag_id in self.tag_ids and counts[tag_id] == 1}
+
+
 class AprilTagLocalizer:
     def __init__(self, calibration, tag_size_m, tags, camera_mount, camera_extrinsics, *, max_range_m):
         if tag_size_m<=0 or not tags: raise ValueError('Tag size and surveyed tag map are required')
         if max_range_m is None or max_range_m<=0:raise ValueError('Tag acceptance range must come from the measured tag range test')
         if camera_mount not in ('fixed_rear','pan_servo'):raise ValueError('Unknown camera mount')
         self.calibration=calibration;self.tag_size=tag_size_m;self.tags={int(t['id']):t for t in tags}
+        self.decoder = AprilTagDecoder(self.tags)
         self.mount=camera_mount;self.extrinsics=camera_extrinsics
         self.max_range=max_range_m
 
@@ -31,10 +58,9 @@ class AprilTagLocalizer:
             raise ValueError('Tag image resolution does not match calibration')
         if self.mount=='pan_servo' and servo_position not in self.extrinsics:
             raise ValueError('Missing calibrated extrinsics for current pan position')
-        d=cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
-        params=cv2.aruco.DetectorParameters();det=cv2.aruco.ArucoDetector(d,params)
-        corners,ids,_=det.detectMarkers(cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY))
-        if ids is None:return []
+        detections = self.decoder.detect(frame)
+        if not detections:
+            return []
         k=np.asarray(self.calibration['camera_matrix'],dtype=float)
         dist=np.asarray(self.calibration['distortion'],dtype=float)
         half=self.tag_size/2
@@ -43,11 +69,11 @@ class AprilTagLocalizer:
         T_robot_camera=transform((extr['x_m'],extr['y_m'],extr['z_m']),
                                  (extr['roll_rad'],extr['pitch_rad'],extr['yaw_rad']))
         observations=[]
-        for corner,tag_id in zip(corners,ids.ravel()):
-            tag=self.tags.get(int(tag_id))
-            if not tag:continue
+        for tag_id, corner in detections.items():
+            tag = self.tags[tag_id]
             ok,rvec,tvec=cv2.solvePnP(obj,corner.reshape(4,2),k,dist,flags=cv2.SOLVEPNP_IPPE_SQUARE)
-            if not ok or float(tvec[2])<=0:continue
+            if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all() or tvec[2, 0] <= 0:
+                continue
             R,_=cv2.Rodrigues(rvec);T_camera_tag=np.eye(4);T_camera_tag[:3,:3]=R;T_camera_tag[:3,3]=tvec.ravel()
             tx,ty=rulebook_to_internal(tag['x_rulebook'],tag['y_rulebook'],self.calibration.get('arena_height_m',5.0))
             T_world_tag=transform((tx,ty,tag['z_m']),(tag['roll_rad'],tag['pitch_rad'],tag['yaw_internal_rad']))

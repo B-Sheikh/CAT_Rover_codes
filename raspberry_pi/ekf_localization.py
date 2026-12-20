@@ -54,27 +54,25 @@ class EncoderGyroEKF:
             return tuple(self.state)
         dt=stamp-self.stamp
         if not 0<dt<=.5: raise ValueError('Encoder/gyro sample gap outside 0..0.5 s')
-        gyro_dyaw=(gyro_rate_radps-self.state[3])*dt
-        dyaw=.5*(gyro_dyaw+wheel_dyaw)
-        mid=self.state[2]+dyaw/2
-        self.state[0]+=ds*math.cos(mid);self.state[1]+=ds*math.sin(mid)
-        self.state[2]=wrap(self.state[2]+dyaw)
-        self._propagate_covariance(ds,mid,dt)
-        self.stamp=stamp
-        self.slip_m=(abs(ds-ekf_distance_m) if ekf_distance_m is not None
-                     else self.track*.5*abs(gyro_dyaw-wheel_dyaw))
-        self.slip_detected=self.slip_m>slip_limit_m
-        self.events.append((stamp,'predict',(ds,dyaw,dt,mid)))
+        gyro_dyaw = (gyro_rate_radps - self.state[3]) * dt
+        prediction = ds, wheel_dyaw, gyro_rate_radps, dt
+        self._apply_prediction(self.state, self.P, prediction)
+        self.stamp = stamp
+        self.slip_m = (abs(ds - ekf_distance_m) if ekf_distance_m is not None
+                       else self.track * .5 * abs(gyro_dyaw - wheel_dyaw))
+        self.slip_detected = self.slip_m > slip_limit_m
+        self.events.append((stamp, 'predict', prediction))
         self._trim(stamp)
         return tuple(self.state)
 
-    def _propagate_covariance(self, ds, mid, dt):
-        f=[[1,0,-ds*math.sin(mid),0],[0,1,ds*math.cos(mid),0],
-           [0,0,1,-dt],[0,0,0,1]]
-        fp=[[sum(f[r][k]*self.P[k][c] for k in range(4)) for c in range(4)] for r in range(4)]
-        p=[[sum(fp[r][k]*f[c][k] for k in range(4)) for c in range(4)] for r in range(4)]
-        for i,q in enumerate(self.q):p[i][i]+=q*(abs(ds) if i<2 else max(dt,0.))
-        self.P=p
+    def _apply_prediction(self, state, covariance, prediction):
+        ds, wheel_yaw, gyro_rate, dt = prediction
+        dyaw = .5 * (wheel_yaw + (gyro_rate - state[3]) * dt)
+        midpoint = state[2] + dyaw / 2
+        state[0] += ds * math.cos(midpoint)
+        state[1] += ds * math.sin(midpoint)
+        state[2] = wrap(state[2] + dyaw)
+        self._propagate_local(covariance, ds, midpoint, dt)
 
     def initialize_from_tag(self, stamp, pose, std=(.05,.05,.04)):
         """Seed the pose from the FIRST tag fix. The start pose is random, so a
@@ -106,44 +104,35 @@ class EncoderGyroEKF:
         # timestamp just below an exact sample does not move a future fix back
         # one entire EKF interval.
         idx=next((i for i,event in enumerate(states) if event[0]>=stamp),len(states)-1)
-        x,p=self._state_at(idx)
-        residual=[pose[0]-x[0],pose[1]-x[1],wrap(pose[2]-x[2])]
-        innovation=[[p[r][c]+(std[r]**2 if r==c else 0) for c in range(3)] for r in range(3)]
-        inv=_inverse3(innovation)
-        mahal=sum(residual[r]*inv[r][c]*residual[c] for r in range(3) for c in range(3))
-        if mahal>self.tag_gate:
-            self.rejected_tags+=1;return False
-        k=[[sum(p[r][c]*inv[c][j] for c in range(3)) for j in range(3)] for r in range(4)]
-        for r in range(4): x[r]+=sum(k[r][c]*residual[c] for c in range(3))
-        x[2]=wrap(x[2])
-        old_p=p
-        p=[[old_p[r][c]-sum(k[r][j]*old_p[j][c] for j in range(3)) for c in range(4)] for r in range(4)]
-        # Rebuild forward from the corrected event. Later wheel/gyro increments replay.
-        observation=(tuple(pose),tuple(std))
-        prior=states[idx]
-        base_prediction=(prior[2] if prior[1]=='predict' else
-                         (prior[2][3] if prior[1]=='fix' and len(prior[2])>3 else None))
-        rebuilt=[]
-        for i,(t,kind,data) in enumerate(states):
-            if i<idx: rebuilt.append((t,kind,data));continue
-            if i==idx:
-                rebuilt.append((t,'fix',(tuple(x),p,observation,base_prediction)));continue
-            if kind=='predict':
-                ds,dyaw,dt,mid=data;x[0]+=ds*math.cos(mid);x[1]+=ds*math.sin(mid);x[2]=wrap(x[2]+dyaw)
-                self._propagate_local(p,ds,mid,dt)
-                rebuilt.append((t,kind,data))
-            elif kind=='fix' and len(data)>2:
-                later_pose,later_std=data[2]
-                base_prediction=data[3] if len(data)>3 else None
-                if base_prediction is not None:
-                    ds,dyaw,dt,mid=base_prediction
-                    x[0]+=ds*math.cos(mid);x[1]+=ds*math.sin(mid);x[2]=wrap(x[2]+dyaw)
-                    self._propagate_local(p,ds,mid,dt)
-                updated=self._measurement_update(x,p,later_pose,later_std)
-                if updated is not None:x,p=updated
-                rebuilt.append((t,'fix',(tuple(x),[r[:] for r in p],data[2],base_prediction)))
-        self.events=deque(rebuilt)
-        self.state=x;self.P=p
+        x, p = self._state_at(idx)
+        updated = self._measurement_update(x, p, pose, std)
+        if updated is None:
+            self.rejected_tags += 1
+            return False
+        x, p = updated
+        stamp, kind, prior = states[idx]
+        prediction = prior if kind == 'predict' else prior[3] if kind == 'fix' else None
+        fixes = prior[2] if kind == 'fix' else ()
+        fixes += ((tuple(pose), tuple(std)),)
+        rebuilt = states[:idx]
+        rebuilt.append((stamp, 'fix', (tuple(x), [row[:] for row in p], fixes, prediction)))
+        # Replay raw motion so corrections to yaw and gyro bias also correct
+        # the direction of the distance travelled since the image was captured.
+        for stamp, kind, data in states[idx+1:]:
+            if kind == 'predict':
+                self._apply_prediction(x, p, data)
+                rebuilt.append((stamp, kind, data))
+            elif kind == 'fix':
+                fixes, prediction = data[2:]
+                if prediction is not None:
+                    self._apply_prediction(x, p, prediction)
+                for later_pose, later_std in fixes:
+                    updated = self._measurement_update(x, p, later_pose, later_std)
+                    if updated is not None:
+                        x, p = updated
+                rebuilt.append((stamp, kind, (tuple(x), [row[:] for row in p], fixes, prediction)))
+        self.events = deque(rebuilt)
+        self.state, self.P = x, p
         return True
 
     def _measurement_update(self,x,p,pose,std):
@@ -159,24 +148,18 @@ class EncoderGyroEKF:
         new_p=[[old_p[r][c]-sum(k[r][j]*old_p[j][c] for j in range(3)) for c in range(4)] for r in range(4)]
         return updated,new_p
 
-    def _state_at(self,idx):
-        x=list(self.state);p=[row[:] for row in self.P]
-        # Stored events contain increments, so reconstruct from the oldest fixed anchor.
-        x=[0.,0.,0.,0.];p=[[0.]*4 for _ in range(4)]
-        first=self.events[0]
-        if first[1] in ('anchor','fix'): x=list(first[2][0]);p=[r[:] for r in first[2][1]];start=1
-        else: start=0
-        for i,event in enumerate(self.events):
-            if i>idx:break
-            t,kind,data=event
-            if kind=='fix':x=list(data[0]);p=[r[:] for r in data[1]]
-            elif kind=='predict':
-                ds,dyaw,dt,mid=data;x[0]+=ds*math.cos(mid);x[1]+=ds*math.sin(mid);x[2]=wrap(x[2]+dyaw)
-                self._propagate_local(p,ds,mid,dt)
-        return x,p
+    def _state_at(self, idx):
+        # Begin at the newest fixed event at or before the requested prediction.
+        events = list(self.events)
+        anchor = next(i for i in range(idx, -1, -1) if events[i][1] in ('anchor', 'fix'))
+        state, covariance = events[anchor][2][:2]
+        x, p = list(state), [row[:] for row in covariance]
+        for _, _, prediction in events[anchor+1:idx+1]:
+            self._apply_prediction(x, p, prediction)
+        return x, p
 
     def _propagate_local(self,p,ds,mid,dt):
-        f=[[1,0,-ds*math.sin(mid),0],[0,1,ds*math.cos(mid),0],[0,0,1,-dt],[0,0,0,1]]
+        f=[[1,0,-ds*math.sin(mid),0],[0,1,ds*math.cos(mid),0],[0,0,1,-dt/2],[0,0,0,1]]
         fp=[[sum(f[r][k]*p[k][c] for k in range(4)) for c in range(4)] for r in range(4)]
         for r in range(4):
             for c in range(4):p[r][c]=sum(fp[r][k]*f[c][k] for k in range(4))

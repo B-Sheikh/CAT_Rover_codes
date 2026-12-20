@@ -49,10 +49,10 @@ class NewestCamera:
         self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start()
 
     def _run(self):
-        import cv2
         capture=None
         while not self.done.is_set():
             try:
+                import cv2
                 capture=cv2.VideoCapture(self.device,cv2.CAP_V4L2)
                 if not capture.isOpened(): raise RuntimeError('Cannot open UVC camera')
                 capture.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*'MJPG'))

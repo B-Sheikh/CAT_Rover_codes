@@ -10,7 +10,6 @@ ROOT=Path(__file__).resolve().parents[1]
 STUB=STUB.replace('#define CONFIG_IDF_TARGET_ESP32S3 1','#define CONFIG_IDF_TARGET_ESP32 1')
 # Track pin ownership and enforce zero PWM before either bucket DIR changes.
 STUB=STUB.replace('int levels[64]={}', 'bool touched[64]={};int levels[64]={}')
-STUB=STUB.replace('void delay(int n){fakeNow+=n;}', 'void delay(int n){fakeNow+=n;}\nvoid delayMicroseconds(int){}\nint digitalRead(int p){return levels[p];}')
 a=STUB.index('void digitalWrite(');b=STUB.index('void attachInterrupt',a)
 STUB=STUB[:a]+'''void digitalWrite(int p,int v){touched[p]=true;
  if((p==26 || p==32) && levels[p]!=v && attached[25])assert(duties[25]==0 && duties[27]==0);
@@ -26,7 +25,6 @@ STUB=STUB.replace('int uart_read_bytes(int,uint8_t*,int,int){return 0;}',
  'uint8_t fakeIbus[32]={};int fakeIbusPos=32;int uart_read_bytes(int,uint8_t* out,int,int){if(fakeIbusPos>=32)return 0;*out=fakeIbus[fakeIbusPos++];return 1;}')
 HARNESS=r'''
 #include "Controller.h"
-FakeWireType Wire;
 void frame(const char* body){char line[120];snprintf(line,sizeof(line),"%s*%04X",body,crc16(body));handleLine(line);}
 uint32_t sequence=0;
 void drive(int l=0,int r=0,int boom=0,int bucket=0,bool aux=false){
@@ -37,14 +35,13 @@ void enter(){char body[120];snprintf(body,sizeof(body),"R,%lu,%lu,%lu,3",(unsign
 void advance(){fakeNow+=20;control(fakeNow);}
 void zeros(){for(int p=0;p<64;p++)assert(duties[p]==0);}
 int main(){
- setup();assert(outputsReady);zeros();assert(interrupts==(ENCODERS_ENABLED?4:0));
+ setup();assert(outputsReady);zeros();assert(interrupts==(ENCODER_CAPTURE_ENABLED?4:0));
  for(int p=0;p<64;p++)if(touched[p]){
   bool allowed=p==IBUS_RX;for(uint8_t q:OUTPUT_PINS)allowed|=p==q;
-  if(ENCODERS_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
-  if(!DRIVE_ENABLED)allowed|=p==HX711_DOUT || p==HX711_SCK;
+  if(ENCODER_CAPTURE_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
   assert(allowed); // catches wheel pins accidentally driven by excavator stop/setup
  }
- if(ENCODERS_ENABLED){
+ if(ENCODER_CAPTURE_ENABLED){
   for(uint8_t i=0;i<4;i++){levels[ENC_A[i]]=1;levels[ENC_B[i]]=1;countWheel(i);assert(ticks[i]==1);}
  }
  enter();
@@ -93,7 +90,7 @@ int main(){
   drive();advance();zeros();assert(!keyboardAuxArmed);
  }
  fakeNow+=301;arbitrate(fakeNow);assert(mode==0);zeros();
- telemetry(fakeNow);char roleField[8];snprintf(roleField,sizeof(roleField),",%u,",CONTROLLER_ROLE);assert(strstr(tx,roleField));
+ telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
  // Decode an actual checksum-protected six-channel iBUS frame.
  fakeIbus[0]=0x20;fakeIbus[1]=0x40;
  uint16_t transmitted[14];for(int i=0;i<14;i++)transmitted[i]=1500;
@@ -135,19 +132,14 @@ int main(){
 @unittest.skipUnless(shutil.which('g++'),'g++ required')
 class DualFirmwareTests(unittest.TestCase):
  def test_both_roles_pin_ownership_routing_and_stops(self):
-  for role,sign in ((1,1),(2,1),(2,-1)):
-   enc=role==2
+  for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,1,True),(2,-1,True)):
    with self.subTest(role=role,sign=sign,encoders=enc),tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp);(folder/'driver').mkdir();(folder/'Arduino.h').write_text(STUB)
     for name in ('esp_task_wdt.h','esp_arduino_version.h','driver/gpio.h','driver/uart.h'):
      (folder/name).write_text('#include <Arduino.h>\n')
-    (folder/'Wire.h').write_text('''#pragma once
-#include <Arduino.h>
-struct FakeWireType { void begin(int,int){} void setClock(int){} void setTimeOut(int){} void beginTransmission(int){} void write(uint8_t){} int endTransmission(bool=true){return 0;} int requestFrom(uint8_t,uint8_t){return 2;} int available(){return 2;} int read(){return 0;} };
-extern FakeWireType Wire;
-''')
     for name in ('Controller.h','DualConfig.h'):
      content=(ROOT/'esp32/dual_controller'/name).read_text().replace('BUCKET2_SIGN=1;',f'BUCKET2_SIGN={sign};')
+     content=content.replace('ENCODERS_ENABLED=true',f'ENCODERS_ENABLED={str(enc).lower()}')
      (folder/name).write_text(content)
     (folder/'test.cpp').write_text(f'#define ROVER_ROLE {role}\n'+HARNESS)
     result=subprocess.run(['g++','-std=c++17','-I',tmp,str(folder/'test.cpp'),'-o',str(folder/'check')],capture_output=True,text=True)

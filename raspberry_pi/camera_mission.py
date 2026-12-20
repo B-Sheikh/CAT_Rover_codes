@@ -1,0 +1,210 @@
+"""Resolve the surveyed work points and sequence a repeatable excavation mission."""
+from dataclasses import dataclass
+import math
+
+from arena_frame import heading_rulebook_to_internal, internal_to_rulebook, rulebook_to_internal
+from competition_arena import berm_bounds, inside_rect, numbers
+from excavation_cycle import ExcavationCycle, validate_drop_recipe, validate_recipe
+
+
+def work_points(cfg, offsets):
+    """Offset vectors use the arena axes, with each tag as their origin."""
+    tags = cfg['assumed_samples']['tag_map']
+    if len(tags) != 4 or len({tag['id'] for tag in tags}) != 4:
+        raise ValueError('Survey exactly four distinct AprilTags before starting')
+    if not isinstance(offsets, dict) or set(offsets) != {str(tag['id']) for tag in tags}:
+        raise ValueError('Enter excavation and drop offsets for all four surveyed AprilTag IDs')
+    width, height = cfg['arena_width_m'], cfg['arena_height_m']
+    margin = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + cfg['margin_m']
+    zones = cfg['arena_zones_rulebook']
+    sections = {'excavation': {'x_min': zones['excavation_x_min'], 'x_max': width, 'y_min': 0., 'y_max': height},
+                'drop': zones['construction']}
+    goals = {}
+    for name in ('excavation', 'drop'):
+        surveyed = []
+        for tag in tags:
+            row = offsets[str(tag['id'])]
+            delta = row.get(name) if isinstance(row, dict) else None
+            if (not isinstance(delta, (tuple, list)) or len(delta) != 2
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in delta)):
+                raise ValueError(f'Tag {tag["id"]}: enter both {name} offsets in metres')
+            point = (tag['x_rulebook'] + delta[0], tag['y_rulebook'] + delta[1])
+            if not (margin <= point[0] <= width - margin and margin <= point[1] <= height - margin):
+                raise ValueError(f'Tag {tag["id"]}: {name} point is too close to or outside the arena boundary')
+            if not inside_rect(point, sections[name]):
+                raise ValueError(f'Tag {tag["id"]}: {name} point is outside its assigned zone')
+            surveyed.append(point)
+        if any(math.dist(point, other) > .15 for i, point in enumerate(surveyed)
+               for other in surveyed[:i]):
+            raise ValueError(f'The four {name} measurements must agree within 0.15 m')
+        x, y = (sum(axis) / len(surveyed) for axis in zip(*surveyed))
+        goals[name] = rulebook_to_internal(x, y, height)
+    if math.dist(*goals.values()) <= 2 * max(cfg['goal_tolerance_m'], cfg['grid_resolution_m']):
+        raise ValueError('Excavation and drop need distinct arrival areas')
+    return goals
+
+
+@dataclass(frozen=True)
+class MissionCommand:
+    wheels: tuple = (0., 0.)
+    boom: int = 0
+    bucket: int = 0
+    implements: bool = False
+
+
+class CameraMission:
+    def __init__(self, cfg, offsets, now, *, round_limit=1, duration_s=None):
+        self.cfg = cfg
+        self.goals = work_points(cfg, offsets)
+        recipe = cfg['competition_recipe']
+        self.recipes = {'excavation': validate_recipe(recipe), 'drop': validate_drop_recipe(recipe)}
+        if not self.recipes['drop']:
+            raise ValueError('Verify and configure an open-bucket step for unloading')
+        self.headings = {}
+        for name in self.goals:
+            heading = recipe.get(f'{name}_heading_clockwise_deg')
+            if heading is not None:
+                if type(heading) not in (int, float) or not math.isfinite(heading) or abs(heading) > 360:
+                    raise ValueError(f'{name} heading must be in clockwise degrees')
+                self.headings[name] = heading_rulebook_to_internal(math.radians(heading))
+        self.berm = berm_bounds(cfg)
+        self.dump_offset = cfg['competition_dump_offset_m']
+        if not numbers(self.dump_offset, 2) or 'drop' not in self.headings:
+            raise ValueError('Enter the measured discharge offset and drop heading')
+        if not self._allowed_station((*self.goals['drop'], self.headings['drop']), 'drop'):
+            raise ValueError('The drop goal and heading place the measured discharge outside the berm target')
+        if type(round_limit) is not int or round_limit < 1:
+            raise ValueError('Enter a positive whole number of rounds')
+        max_duration = cfg['competition_run_limit_s']
+        if duration_s is None:
+            duration_s = max_duration
+        if type(duration_s) not in (int, float) or not 0 < duration_s <= max_duration:
+            raise ValueError(f'Enter a time limit greater than zero and at most {max_duration:g} seconds')
+        self.round_limit = round_limit
+        self.deadline = now + duration_s
+        self.leg = 'excavation'
+        self.state = 'WAIT_TAG_LOCK'
+        self.rounds = 0
+        self.finished = False
+        self.home = None
+        self.cycle = None
+        self.still_since = None
+        self.best_distance = math.inf
+        self.last_progress = now
+        self.waiting_since = None
+        self.next_leg = 'excavation'
+
+    @property
+    def goal(self):
+        return self.home[:2] if self.leg == 'tags' else self.goals[self.leg]
+
+    def _allowed_station(self, pose, leg):
+        x, y, yaw = pose
+        zones = self.cfg['arena_zones_rulebook']
+        if leg == 'excavation':
+            return x >= zones['excavation_x_min']
+        if not inside_rect(internal_to_rulebook(x, y, self.cfg['arena_height_m']), zones['construction']):
+            return False
+        forward, left = self.dump_offset
+        discharge = (x + math.cos(yaw)*forward - math.sin(yaw)*left,
+                     y + math.sin(yaw)*forward + math.cos(yaw)*left)
+        return inside_rect(discharge, self.berm)
+
+    def _advance(self, leg, nav, now):
+        self.leg = leg
+        self.best_distance = math.inf
+        self.last_progress = now
+        self.waiting_since = None
+        self.still_since = None
+        self.cycle = None
+        nav.navigator.follower.reset(now)
+        self.state = f'TRAVEL_{leg.upper()}'
+
+    def tick(self, nav, packet, now, *, drive_ready):
+        if self.finished:
+            return MissionCommand()
+        if now >= self.deadline:
+            self.finished = True
+            self.state = 'TIME_LIMIT_REACHED'
+            return MissionCommand()
+        self.state = nav.observe(packet, now)
+        if self.state != 'LOCALIZED_STOPPED':
+            return MissionCommand()
+        if self.home is None:
+            self.home = tuple(nav.ekf.state[:3])
+            self.last_progress = now
+        if not drive_ready:
+            self.state = 'ARMING'
+            return MissionCommand()
+
+        navigator = nav.navigator
+        pose = tuple(nav.ekf.state[:3])
+        distance = math.dist(pose[:2], self.goal)
+        if self.cycle is not None:
+            if (distance > self.cfg['goal_tolerance_m'] or not self._allowed_station(pose, self.leg)
+                    or not navigator.station_clear(pose, self.goal)
+                    or nav.ekf.position_std > .15 or not nav.stationary):
+                raise RuntimeError('Lost verified stationary pose during the implement sequence')
+            (boom, bucket), done = self.cycle.tick(packet, now)
+            if not done:
+                self.state = f'{self.leg.upper()}_{self.cycle.state}'
+                return MissionCommand(boom=boom, bucket=bucket, implements=True)
+            if self.leg == 'drop':
+                self.rounds += 1
+                if self.rounds == self.round_limit:
+                    self.finished = True
+                    self.state = 'ROUNDS_COMPLETE'
+                    return MissionCommand()
+                next_leg = 'excavation'
+            else:
+                next_leg = 'drop'
+            self.next_leg = next_leg
+            # Get a new absolute fix after unloading when drift is building.
+            revisit_tags = next_leg == 'excavation' and nav.ekf.position_std > .12
+            self._advance('tags' if revisit_tags else next_leg, nav, now)
+            return MissionCommand()
+
+        if packet.implements_armed or packet.boom_output_pwm or packet.bucket_output_pwm:
+            self.state = 'WAIT_EXCAVATOR_DISARM'
+            return MissionCommand()
+        if distance > self.cfg['goal_tolerance_m']:
+            self.still_since = None
+            if distance < self.best_distance - .04:
+                self.best_distance, self.last_progress = distance, now
+            if now - self.last_progress > self.cfg['no_progress_timeout_s']:
+                raise RuntimeError(f'No progress toward {self.leg} within the configured timeout')
+            wheels, detail = navigator.step(nav.ekf, nav.scan, self.goal, now, *nav.measured_motion)
+            self.state = f'{self.leg.upper()}_{detail}'
+            return MissionCommand(wheels=wheels)
+
+        self.waiting_since = now if self.waiting_since is None else self.waiting_since
+        if now - self.waiting_since > self.cfg['navigation_route_wait_timeout_s']:
+            raise RuntimeError(f'Could not align, settle, or verify clearance at {self.leg}')
+        heading = self.home[2] if self.leg == 'tags' else self.headings.get(self.leg)
+        if heading is not None:
+            wheels, state = navigator.align(nav.ekf, nav.scan, heading, *nav.measured_motion)
+            if state != 'ALIGNED':
+                self.still_since = None
+                self.state = f'{self.leg.upper()}_{state}'
+                return MissionCommand(wheels=wheels)
+        if not nav.stationary:
+            self.still_since = None
+        elif self.still_since is None:
+            self.still_since = now
+        if self.still_since is None or now - self.still_since < .3:
+            self.state = f'{self.leg.upper()}_SETTLING'
+            return MissionCommand()
+        if self.leg == 'tags':
+            if (nav.localization.last_tag is not None and nav.localization.last_tag >= self.still_since
+                    and nav.ekf.position_std <= .10):
+                self._advance(self.next_leg, nav, now)
+            else:
+                self.state = 'WAIT_TAG_REACQUISITION'
+            return MissionCommand()
+        if (not self._allowed_station(pose, self.leg) or not navigator.station_clear(pose, self.goal)
+                or nav.ekf.position_std > .15):
+            self.state = f'{self.leg.upper()}_WAIT_CLEARANCE'
+            return MissionCommand()
+        self.cycle = ExcavationCycle(self.recipes[self.leg])
+        self.state = f'{self.leg.upper()}_ARM_EXCAVATOR'
+        return MissionCommand(implements=True)

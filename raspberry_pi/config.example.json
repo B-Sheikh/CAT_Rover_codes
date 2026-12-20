@@ -85,15 +85,39 @@
   "calibration_confirmed": false,
   "measurement_status": "MEASURE",
   "lidar_mode": "level",
-  "arena_width_m": 9.5,
-  "arena_height_m": 5.5,
+  "arena_width_m": 9.0,
+  "arena_height_m": 5.0,
   "arena_zones_rulebook": {
-    "start": {"x_min": 0.0, "x_max": 2.0, "y_min": 0.0, "y_max": 5.0},
+    "start": {
+      "x_min": 0.0,
+      "x_max": 2.0,
+      "y_min": 0.0,
+      "y_max": 2.0
+    },
+    "construction": {
+      "x_min": 0.0,
+      "x_max": 2.0,
+      "y_min": 3.5,
+      "y_max": 5.0
+    },
     "excavation_x_min": 7.5
   },
   "competition_run_limit_s": 600.0,
+  "competition_tag_offsets": {},
+  "competition_berm_center_rulebook": null,
+  "competition_dump_offset_m": null,
+  "competition_recipe": {
+    "verified": false,
+    "lower": {"key": null, "seconds": null},
+    "close": {"key": null, "seconds": null},
+    "raise": {"key": null, "seconds": null},
+    "open": {"key": null, "seconds": null},
+    "excavation_heading_clockwise_deg": null,
+    "drop_heading_clockwise_deg": null
+  },
   "assumed_samples": {
     "imu_confirmed": false,
+    "imu_yaw_sign": 1,
     "camera_mount": "MEASURE",
     "webcam_width_px": 0,
     "webcam_height_px": 0,
@@ -105,7 +129,10 @@
     "tag_size_m": 0.0,
     "tag_map": [],
     "tag_max_range_m": null,
-    "tag_reacquisition_waypoint_rulebook": [1.5, 2.4],
+    "tag_reacquisition_waypoint_rulebook": [
+      1.5,
+      2.4
+    ],
     "mission_stops_rulebook": [],
     "lidar_mount_height_m": 0.0,
     "lidar_pitch_deg": 0.0,
