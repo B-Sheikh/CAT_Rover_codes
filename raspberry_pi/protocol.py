@@ -42,6 +42,9 @@ class Telemetry:
     controller_role: int = 0 # 0 legacy single board, 1 wheels, 2 excavator
     wheel_output_pwm: tuple | None = None # FL, RL, FR, RR peripheral settings
     front_enable_bits: int | None = None # FL R/L bits 0/1, FR R/L bits 2/3
+    imu_yaw_rate_radps: float | None = None
+    imu_valid: bool = False
+    imu_age_ms: int | None = None
 
 
 def signed_pwm(value):
@@ -54,7 +57,7 @@ def signed_pwm(value):
 
 def parse_telemetry(raw, now):
     p = unframe(raw)
-    if len(p) not in (13, 16, 18, 19, 24) or p[0] != 'T':
+    if len(p) not in (13, 16, 18, 19, 22, 24) or p[0] != 'T':
         raise ValueError('Unexpected telemetry format')
     n = [uint(s) for s in p[1:16]]
     if n[2] not in (0, 1, 2, 3) or n[3] > 31 or any(v > 2100 for v in n[8:12]):
@@ -74,7 +77,17 @@ def parse_telemetry(raw, now):
     enables = uint(p[23]) if len(p)==24 else None
     if enables is not None and enables > 15:
         raise ValueError('Invalid front enable bits')
-    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs, role, wheels, enables)
+    imu_rate=None;imu_valid=False;imu_age=None
+    if len(p)==22:
+        if role!=2:
+            raise ValueError('This IMU telemetry extension is assigned to controller role 2')
+        milli=int(p[19])
+        valid=uint(p[20]);imu_age=uint(p[21])
+        if not -100000<=milli<=100000 or valid>1 or imu_age>65535:
+            raise ValueError('Invalid IMU telemetry')
+        imu_rate=milli/1000.;imu_valid=bool(valid)
+    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs,
+                     role, wheels, enables, imu_rate, imu_valid, imu_age)
 
 
 def delta32(new, old):

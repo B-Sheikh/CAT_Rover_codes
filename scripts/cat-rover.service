@@ -1,11 +1,15 @@
 [Unit]
-Description=CAT dual ESP32 rover and excavator keyboard control
+Description=CAT Rover dashboard and wheel controller
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-WorkingDirectory=%h/CAT_Rover_ESP32
-ExecStart=%h/CAT_Rover_ESP32/.tools/venv/bin/python -u raspberry_pi/keyboard_drive.py --config raspberry_pi/config.dual.json --effort 200 --turn-effort 140 --arc-steering
+WorkingDirectory=%h/CAT_Rover_codes-dual_ESP32_auto_nav
+Environment=ROVER_CONFIG=%h/CAT_Rover_codes-dual_ESP32_auto_nav/raspberry_pi/config.dual.json
+Environment=ROVER_PYTHON=%h/CAT_Rover_codes-dual_ESP32_auto_nav/.venv/bin/python
+Environment=ROVER_WHEEL_USB_ID=usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0
+Environment=ROVER_EFFORT=255
+ExecStart=%h/CAT_Rover_codes-dual_ESP32_auto_nav/scripts/start_dashboard.sh
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=8

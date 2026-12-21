@@ -4,11 +4,55 @@ import math
 from pathlib import Path
 
 
+def camera_navigation_ready(c):
+    """Require measured camera, tag, IMU, LiDAR and arena data before arming."""
+    s=c.get('assumed_samples')
+    if (not isinstance(s,dict) or c.get('hardware_confirmed') is not True
+            or c.get('calibration_confirmed') is not True
+            or c.get('measurement_status')!='CONFIRMED'
+            or c.get('competition_mode') is not True or c.get('controller_layout')!='dual'
+            or s.get('imu_confirmed') is not True or s.get('camera_mount')!='fixed_rear'):
+        return False
+    if c.get('camera')!='usb' or c.get('lidar_mode')!='pitched':
+        return False
+    try:
+        from competition_arena import validate_zones, validate_marker_positions, berm_bounds, numbers
+        validate_zones(c)
+        berm_bounds(c)
+        if not numbers(c['competition_dump_offset_m'], 2):
+            return False
+        width,height=s['webcam_width_px'],s['webcam_height_px']
+        if type(width) is not int or type(height) is not int or width<=0 or height<=0:return False
+        from camera_capture import load_calibration
+        load_calibration(s['camera_calibration_path'],(width,height))
+        numeric=('camera_latency_s','camera_exposure','tag_size_m','tag_max_range_m','slip_threshold_m')
+        if any(type(s.get(k)) not in (int,float) or not math.isfinite(s[k]) for k in numeric):return False
+        if not 0<=s['camera_latency_s']<.5 or s['tag_size_m']<=0 or not 0<s['tag_max_range_m']<=c['lidar_max_m']:
+            return False
+        if not .005<=s['slip_threshold_m']<=.20 or not 5<=s['webcam_fps']<=60:return False
+        extr=s.get('camera_extrinsics')
+        keys=('x_m','y_m','z_m','roll_rad','pitch_rad','yaw_rad')
+        if not isinstance(extr,dict) or any(type(extr.get(k)) not in (int,float) or not math.isfinite(extr[k]) for k in keys):return False
+        validate_marker_positions(c, s['tag_map'], s['tag_size_m'])
+        if type(s.get('imu_yaw_sign', 1)) is not int or s.get('imu_yaw_sign', 1) not in (-1, 1): return False
+        if (type(s.get('lidar_mount_height_m')) not in (int,float)
+                or type(s.get('lidar_pitch_deg')) not in (int,float)
+                or s['lidar_mount_height_m']<=0 or not 0<s['lidar_pitch_deg']<60):return False
+        return True
+    except (OSError,ValueError,TypeError,KeyError):
+        return False
+
+
 def load_config(path):
     defaults = json.loads(Path(__file__).with_name('config.example.json').read_text())
     supplied = json.loads(Path(path).read_text())
     if set(supplied) - set(defaults):
         raise ValueError(f'Unknown settings: {set(supplied) - set(defaults)}')
+    zones = defaults['arena_zones_rulebook']
+    if isinstance(supplied.get('arena_zones_rulebook'), dict):
+        supplied['arena_zones_rulebook'] = dict(zones, **supplied['arena_zones_rulebook'])
+    if isinstance(supplied.get('assumed_samples'), dict):
+        supplied['assumed_samples'] = dict(defaults['assumed_samples'], **supplied['assumed_samples'])
     defaults.update(supplied)
     validate(defaults)
     return defaults
@@ -27,6 +71,11 @@ def validate(c):
         import os
         if not c['excavator_port'] or os.path.realpath(c['controller_port']) == os.path.realpath(c['excavator_port']):
             raise ValueError('Dual layout requires distinct wheel and excavator ports')
+    run_limit = c['competition_run_limit_s']
+    if type(run_limit) not in (int, float) or run_limit <= 0:
+        raise ValueError('competition_run_limit_s must be a positive number')
+    if not isinstance(c['competition_tag_offsets'], dict) or not isinstance(c['competition_recipe'], dict):
+        raise ValueError('Competition offsets and implement recipe must be objects')
     positive = ('track_width_m', 'body_length_m', 'body_width_m', 'margin_m',
                 'cruise_mps', 'max_wheel_mps', 'max_yaw_radps', 'braking_mps2',
                 'reaction_s', 'grid_resolution_m', 'map_size_m', 'goal_tolerance_m',

@@ -35,13 +35,13 @@ void enter(){char body[120];snprintf(body,sizeof(body),"R,%lu,%lu,%lu,3",(unsign
 void advance(){fakeNow+=20;control(fakeNow);}
 void zeros(){for(int p=0;p<64;p++)assert(duties[p]==0);}
 int main(){
- setup();assert(outputsReady);zeros();assert(interrupts==(ENCODERS_ENABLED?4:0));
+ setup();assert(outputsReady);zeros();assert(interrupts==(ENCODER_CAPTURE_ENABLED?4:0));
  for(int p=0;p<64;p++)if(touched[p]){
   bool allowed=p==IBUS_RX;for(uint8_t q:OUTPUT_PINS)allowed|=p==q;
-  if(ENCODERS_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
+  if(ENCODER_CAPTURE_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
   assert(allowed); // catches wheel pins accidentally driven by excavator stop/setup
  }
- if(ENCODERS_ENABLED){
+ if(ENCODER_CAPTURE_ENABLED){
   for(uint8_t i=0;i<4;i++){levels[ENC_A[i]]=1;levels[ENC_B[i]]=1;countWheel(i);assert(ticks[i]==1);}
  }
  enter();
@@ -132,14 +132,14 @@ int main(){
 @unittest.skipUnless(shutil.which('g++'),'g++ required')
 class DualFirmwareTests(unittest.TestCase):
  def test_both_roles_pin_ownership_routing_and_stops(self):
-  for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,-1,False)):
+  for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,1,True),(2,-1,True)):
    with self.subTest(role=role,sign=sign,encoders=enc),tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp);(folder/'driver').mkdir();(folder/'Arduino.h').write_text(STUB)
     for name in ('esp_task_wdt.h','esp_arduino_version.h','driver/gpio.h','driver/uart.h'):
      (folder/name).write_text('#include <Arduino.h>\n')
     for name in ('Controller.h','DualConfig.h'):
      content=(ROOT/'esp32/dual_controller'/name).read_text().replace('BUCKET2_SIGN=1;',f'BUCKET2_SIGN={sign};')
-     if enc:content=content.replace('ENCODERS_ENABLED=false','ENCODERS_ENABLED=true')
+     content=content.replace('ENCODERS_ENABLED=true',f'ENCODERS_ENABLED={str(enc).lower()}')
      (folder/name).write_text(content)
     (folder/'test.cpp').write_text(f'#define ROVER_ROLE {role}\n'+HARNESS)
     result=subprocess.run(['g++','-std=c++17','-I',tmp,str(folder/'test.cpp'),'-o',str(folder/'check')],capture_output=True,text=True)

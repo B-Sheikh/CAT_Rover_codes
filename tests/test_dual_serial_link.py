@@ -10,7 +10,8 @@ from protocol import Telemetry, frame, parse_telemetry
 
 class Link:
  def __init__(self,role):
-  self.latest=Telemetry(1000 if role==1 else 90000,2 if role==1 else 7,0,2,(1,2,3,4),(0,0,0,0),100.,role==2,False,0,0,0,role)
+  self.latest=Telemetry(1000 if role==1 else 90000,2 if role==1 else 7,0,2,
+   (11,12,13,14) if role==1 else (21,22,23,24),(0,0,0,0),100.,role==2,False,0,0,0,role)
   self.events=[];self.failure=False;self.closed=False
  def get(self):
   if self.failure:raise RuntimeError('USB disconnected')
@@ -34,7 +35,7 @@ class DualSerialTests(unittest.TestCase):
   for l in (self.w,self.a):l.latest=replace(l.latest,mode=3,fault=0)
   return self.link.get()
  def test_merge_and_role_tag_parser(self):
-  p=self.link.get();self.assertEqual(p.counts,(1,2,3,4));self.assertTrue(p.implements_enabled)
+  p=self.link.get();self.assertEqual(p.counts,(21,22,23,24));self.assertTrue(p.implements_enabled)
   self.a.latest=replace(self.a.latest,boom_output_pwm=255,bucket_output_pwm=-255)
   self.assertEqual(self.link.get().bucket_output_pwm,-255)
   p=parse_telemetry(frame('T,1000,7,3,0,0,0,0,0,0,0,0,0,1,1,0,255,-255,2'),100.)
@@ -64,6 +65,29 @@ class DualSerialTests(unittest.TestCase):
   self.assertEqual(p.mode,3)
   self.link.send_keyboard(p,0,0,0,0,True)
   self.assertEqual(self.a.events[-1],('K',0,0,0,0,True))
+ def test_competition_handles_staggered_ack_and_routes_implements_only_to_role_two(self):
+  packet = self.link.get()
+  self.link.request_competition_mode(packet)
+  self.a.latest = replace(self.a.latest, mode=3, fault=0, epoch=8)
+  self.link.request_competition_mode(packet)
+  packet = self.link.get()
+  self.w.latest = replace(self.w.latest, mode=2, fault=0, epoch=3, wheel_output_pwm=(0,)*4)
+  self.link.request_competition_mode(packet)
+  packet = self.link.get()
+  self.link.send_competition(packet, 0, 0, boom=100, implements=True)
+  self.assertEqual(self.w.events[-1], ('C', 0, 0))
+  self.assertEqual(self.a.events[-1], ('K', 0, 0, 100, 0, True))
+ def test_competition_blocks_both_directions_of_motion_interlock(self):
+  for wheel_pwm, armed, wheel, boom in (((40,)*4, False, 0, 100), ((0,)*4, True, .1, 0)):
+   with self.subTest(wheel_pwm=wheel_pwm, armed=armed):
+    self.link.failure = None
+    self.w.latest = replace(self.w.latest, mode=2, fault=0, wheel_output_pwm=wheel_pwm)
+    self.a.latest = replace(self.a.latest, mode=3, fault=0, implements_armed=armed)
+    packet = self.link.get()
+    with self.assertRaises(RuntimeError):
+     self.link.send_competition(packet, wheel, wheel, boom=boom, implements=bool(boom))
+    self.assertEqual(self.w.events[-1], ('R', 0))
+    self.assertEqual(self.a.events[-1], ('R', 0))
  def test_wrong_port_role_fails_closed(self):
   self.w.latest=replace(self.w.latest,controller_role=2)
   with self.assertRaisesRegex(RuntimeError,'role mismatch'):self.link.get()

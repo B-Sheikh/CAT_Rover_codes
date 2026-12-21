@@ -159,11 +159,14 @@ loss or disarm stops radio control. The keyboard app may stay open while the
 radio is in MANUAL, but stop the app before starting the navigation dashboard.
 See [FS_I6_TELEOP.md](FS_I6_TELEOP.md) for failsafe checks.
 
-Encoders are disabled by default, so their counts stay zero. Do not interpret
-those zero counts as proof of a stationary rover. `EXCAVATION_ENABLED=true`
-now enables the SHIELD-MD10 boom and two SHIELD-MDD10 bucket channels. The existing
-inhibit, hardware end limits, physical motor-power cutoff and load holding
-remain necessary: the firmware has no implement position/limit feedback.
+On the split dual-controller profile, encoder capture runs on role 2 using the
+GPIO map in [DUAL_ESP32_WIRING.md](DUAL_ESP32_WIRING.md); the Pi merges those
+counts with role 1 wheel telemetry. The legacy S3 profile still has encoders
+disabled by default, so its counts stay zero. Do not interpret zero counts as
+proof of a stationary rover. `EXCAVATION_ENABLED=true` enables the SHIELD-MD10
+boom and two SHIELD-MDD10 bucket channels. The existing inhibit, hardware end
+limits, physical motor-power cutoff and load holding remain necessary: the
+firmware has no implement position/limit feedback.
 
 ### Keyboard excavator controls
 
@@ -222,9 +225,9 @@ in AUTO; autonomous station confirmation never commands excavation motors.
 
 ## Retained navigation
 
-For physical AUTO, first restore encoders and measure x2 counts per output
-wheel turn, wheel diameters and track/body geometry. Set `ENCODERS_ENABLED=true`,
-`MANUAL_ONLY=false`, and `CALIBRATION_CONFIRMED=true` after calibration.
+For physical AUTO, measure x2 counts per output-wheel turn, wheel diameters and
+track/body geometry with role 2 reporting the encoder counts. Only after
+calibration set `MANUAL_ONLY=false` and `CALIBRATION_CONFIRMED=true`.
 Keep HARDWARE_CONFIRMED true only for verified wiring. Update matching measured
 values and USB/LiDAR paths in a copy of `raspberry_pi/config.example.json`.
 Then confirm Pi `hardware_confirmed` for AUTO. Keyboard control needs no config.

@@ -5,10 +5,10 @@
 <style>
 body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin:30px auto;padding:20px}button{font:inherit;padding:14px 22px;border:0;border-radius:8px;cursor:pointer;margin:6px}#stop{background:#ff786e}#arm{background:#8bddb4}.keys{display:grid;grid-template-columns:repeat(3,80px);gap:10px;margin:30px 0}.key{padding:20px;text-align:center;border:2px solid #52677d;border-radius:10px;font:bold 24px monospace}.held{background:#8bddb4;color:#101923}.muted{color:#b3c4d4}pre{white-space:pre-wrap;font-size:15px}#state{font-size:28px}#error{color:#ffb8ab;min-height:2em}
 
-[hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-bottom:20px}.tabs button[aria-selected="true"]{background:#8bddb4;color:#101923}.tabs button{background:#293b4d;color:#eef4fa}input{font:inherit;width:110px;padding:10px;border:1px solid #52677d;border-radius:6px;background:#192939;color:#eef4fa}label{display:inline-block;margin:8px}.auto-actions{display:flex;flex-wrap:wrap;align-items:center}#lidar-map{display:block;width:100%;height:auto;background:#26384a;border-radius:8px;cursor:crosshair;touch-action:manipulation}#auto-start{background:#8bddb4}button:disabled{opacity:.45;cursor:not-allowed}#auto-error{color:#ffb8ab;min-height:1.5em}.legend span{display:inline-block;margin-right:16px;font-size:14px}#auto-state{font-size:24px}.map-help{font-size:15px;color:#b3c4d4}
+[hidden]{display:none!important}.tabs{display:flex;gap:8px;margin-bottom:20px}.tabs button[aria-selected="true"]{background:#8bddb4;color:#101923}.tabs button{background:#293b4d;color:#eef4fa}input{font:inherit;width:110px;padding:10px;border:1px solid #52677d;border-radius:6px;background:#192939;color:#eef4fa}label{display:inline-block;margin:8px}.auto-actions{display:flex;flex-wrap:wrap;align-items:center}#lidar-map{display:block;width:100%;height:auto;background:#26384a;border-radius:8px;cursor:crosshair;touch-action:manipulation}#auto-start,#camera-start{background:#8bddb4}button:disabled{opacity:.45;cursor:not-allowed}#auto-error,#camera-error{color:#ffb8ab;min-height:1.5em}.legend span{display:inline-block;margin-right:16px;font-size:14px}#auto-state,#camera-state{font-size:24px}.map-help{font-size:15px;color:#b3c4d4}#camera-feed{display:block;width:100%;max-height:60vh;object-fit:contain;background:#070b10;border-radius:8px}#camera-panel.teleop #camera-setup{display:none}#camera-telerobotic{border-top:1px solid #52677d;margin-top:20px;padding-top:8px}
 </style>
 <h1>CAT Rover</h1><p id="controller-status" role="alert"></p>
-<nav class="tabs" role="tablist" aria-label="Rover controls"><button id="keyboard-tab" role="tab" aria-selected="true" aria-controls="keyboard-panel">Keyboard</button><button id="autonomous-tab" role="tab" aria-selected="false" aria-controls="autonomous-panel">Autonomous</button></nav>
+<nav class="tabs" role="tablist" aria-label="Rover controls"><button id="keyboard-tab" role="tab" aria-selected="true" aria-controls="keyboard-panel">Keyboard</button><button id="autonomous-tab" role="tab" aria-selected="false" aria-controls="autonomous-panel">Autonomous</button><button id="camera-tab" role="tab" aria-selected="false" aria-controls="camera-panel">Full autonomy</button></nav>
 <section id="keyboard-panel" role="tabpanel" aria-labelledby="keyboard-tab">
 <p id="state">Connecting…</p>
 <button id="arm">Arm keyboard</button><button id="aux" disabled>Arm excavator (R)</button><button id="stop">Stop ALL / disarm</button>
@@ -60,27 +60,86 @@ body{font:18px system-ui;background:#101923;color:#eef4fa;max-width:780px;margin
 <p class="map-help">The rover navigates to the selected point and stops automatically. Keep this page open and focused. Switching control tabs, closing the page, Space / Escape, or a lost connection stops the trip. Brief LiDAR delays pause movement while tracking recovers; a persistent failure cancels the trip. Radio STOP/disarm takes priority. Use the physical power cutoff for emergencies.</p>
 <details><summary>Navigation details</summary><pre id="auto-details"></pre></details>
 </section>
+<section id="camera-panel" role="tabpanel" aria-labelledby="camera-tab" hidden>
+<h2>Excavation and unloading mission</h2>
+<p id="camera-state" aria-live="polite">Waiting for rover status</p>
+<p id="camera-progress"></p>
+<p id="camera-visible-tags"></p>
+<img id="camera-feed" alt="Live rover camera feed" hidden>
+<form id="camera-setup">
+<p id="camera-setup-message"></p>
+<details open id="camera-survey">
+  <summary>Arena and AprilTag survey</summary>
+  <p id="camera-arena"></p>
+  <p>Measure from the top-left arena corner. X increases toward excavation; Y increases down the diagram. Z is height above the sand. The prefilled tag coordinates are proposed mounting positions.</p>
+  <table><thead><tr><th scope="col">AprilTag / wall</th><th scope="col">X (m)</th><th scope="col">Y (m)</th><th scope="col">Z (m)</th></tr></thead>
+  <tbody id="camera-tags"></tbody></table>
+  <label>Black tag width (m) <input name="tag-size" type="number" min="0.001" max="0.21" step="any" required></label>
+  <label>Berm centre X (m) <input name="berm-x" type="number" min="0" step="any" required></label>
+  <label>Berm centre Y (m) <input name="berm-y" type="number" min="0" step="any" required></label>
+  <p>Measure where sand lands relative to the rover centre at the dumping height. Positive offsets point forward and left. Heading is clockwise from arena +X.</p>
+  <label>Discharge forward (m) <input name="dump-forward" type="number" step="any" required></label>
+  <label>Discharge left (m) <input name="dump-left" type="number" step="any" required></label>
+  <label>Drop heading (°) <input name="dump-heading" type="number" min="-360" max="360" step="any" required></label>
+  <label><input name="survey-verified" type="checkbox" required style="width:auto"> I measured the arena, marker positions, berm and discharge</label>
+</details>
+<p>Enter the rover-centre position for each stop as signed offsets from each tag centre, along the arena X/Y axes.</p>
+<table id="camera-offset-table" hidden>
+  <thead><tr><th scope="col">AprilTag</th><th scope="col">Excavation ΔX (m)</th><th scope="col">Excavation ΔY (m)</th><th scope="col">Drop ΔX (m)</th><th scope="col">Drop ΔY (m)</th></tr></thead>
+  <tbody id="camera-offsets"></tbody>
+</table>
+<div class="auto-actions">
+  <label>Rounds <input id="camera-round-limit" name="round-limit" type="number" min="1" step="1" value="1" required></label>
+  <label>Time limit (seconds) <input id="camera-duration" name="duration" type="number" min="0.1" step="any" required></label>
+  <button id="camera-start" type="submit" disabled>Start mission</button>
+</div>
+</form>
+<p id="camera-error" role="alert"></p>
+<div class="auto-actions">
+  <button id="camera-stop" type="button" style="background:#ff786e">Force stop</button>
+  <button id="camera-teleop" type="button" disabled>Switch to telerobotic control</button>
+</div>
+<section id="camera-telerobotic" hidden aria-label="Telerobotic keyboard controls">
+  <h2>Telerobotic controls</h2>
+  <p id="camera-control-state" aria-live="polite">Waiting for STOP confirmation</p>
+  <div class="auto-actions">
+    <button id="camera-arm" type="button">Arm telerobotic driving</button>
+    <button id="camera-aux" type="button" disabled>Arm excavator</button>
+    <button id="camera-keyboard-stop" type="button" style="background:#ff786e">Stop ALL / disarm</button>
+  </div>
+  <p>Use this page while the rover is visible in the live camera feed. Hold <b>W / S</b> to drive, <b>A / D</b> to steer, and <b>Q / E</b> to pivot. After arming the excavator, hold <b>I / K</b> for the boom and <b>J / L</b> for the bucket. Releasing a key stops that motion. <b>Space / Escape</b> stops and disarms.</p>
+  <p id="camera-aux-status">Excavator disarmed</p>
+</section>
+</section>
 <script>
 const token='__TOKEN__', session=crypto.randomUUID(), held=new Set();
 let seq=0, stamp=null, localArmed=false, inFlight=false, pollBusy=false, status=null, startupClaimed=false;
 let activeTab='keyboard', autoBusy=false, autoBeatBusy=false, autoClientError='';
+let cameraSetupKey='', cameraStarting=false, cameraOffsetsReady=false, cameraHandoff=null, cameraTeleop=false;
 let cachedMap=null,cachedMapId=null,cachedMapVersion='',paintedMapVersion=null;
 const gridCanvas=document.createElement('canvas'),gridContext=gridCanvas.getContext('2d');
 let generation=0, armPending=false, auxPending=false, armedAt=0, seenArmed=false, lastStatus=0;
 const notice=document.querySelector('#error');
 function paint(){for(const k of ['w','a','s','d','q','e','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
 async function post(op,extra={}){
-  if(stamp===null)throw Error('Waiting for connection');
-  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),450);
+  if(stamp===null&&op!=='camera_stop')throw Error('Waiting for connection');
+  const timeout=op==='camera_start'?7500:op==='camera_stop'||op==='camera_teleop'?750:450;
+  const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),timeout);
   try{
     const r=await fetch('/input',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({op,session,seq:++seq,stamp,keys:op==='stop'?[]:[...held],...extra}),signal:controller.signal});
-    const data=await r.json();if(!r.ok)throw Error(data.error||'Input rejected');
+    const data=await r.json();
+    if(r.status===403)throw Error('Dashboard session expired after a service restart. Reload this page, then retry.');
+    if(!r.ok)throw Error(data.error||'Input rejected');
   }finally{clearTimeout(timer)}
 }
-function stop(reason='Stopped. Release keys and click Arm to drive again.'){
+function clearLocalDrive(){
   startupClaimed=true;
+  generation++;localArmed=false;armPending=false;seenArmed=false;held.clear();paint();
+}
+function stop(reason='Stopped. Release keys and click Arm to drive again.'){
+  clearLocalDrive();
   autoClientError='';document.querySelector('#auto-error').textContent=reason;
-  generation++;localArmed=false;armPending=false;seenArmed=false;held.clear();paint();notice.textContent=reason;
+  notice.textContent=reason;
   // Stop may overtake a state request. Server sequence checks reject the older input.
   post('stop').catch(()=>{});
 }
@@ -113,16 +172,19 @@ document.querySelector('#stop').onclick=()=>stop();
 const movement={KeyW:'w',KeyA:'a',KeyS:'s',KeyD:'d',KeyQ:'q',KeyE:'e',KeyI:'i',KeyK:'k',KeyJ:'j',KeyL:'l'};
 window.addEventListener('keydown',e=>{
   if(['Space','Escape'].includes(e.code)){e.preventDefault();if(!e.repeat)stop();return}
-  if(activeTab!=='keyboard'||e.target.matches('input,textarea,select'))return;
+  if((activeTab!=='keyboard'&&!(activeTab==='camera'&&cameraTeleop))||e.target.matches('input,textarea,select'))return;
   if(e.code==='KeyR'){e.preventDefault();if(e.ctrlKey||e.metaKey||e.altKey){stop();return}if(!e.repeat)document.querySelector('#aux').click();return}
   const k=movement[e.code];if(!k)return;e.preventDefault();
   if(e.ctrlKey||e.metaKey||e.altKey){stop();return}
   held.add(k);paint();sendState();
 });
 window.addEventListener('keyup',e=>{const k=movement[e.code];if(k){e.preventDefault();held.delete(k);paint();sendState()}});
-window.addEventListener('blur',()=>stop('Window lost focus. Click Arm when ready.'));
-document.addEventListener('visibilitychange',()=>{if(document.hidden)stop('Tab hidden. Click Arm when ready.')});
-window.addEventListener('pagehide',()=>stop());
+function stopBrowserDrive(reason){
+  if(localArmed||armPending||status?.autonomy?.active)stop(reason);
+}
+window.addEventListener('blur',()=>stopBrowserDrive('Window lost focus. Click Arm when ready.'));
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stopBrowserDrive('Tab hidden. Click Arm when ready.')});
+window.addEventListener('pagehide',()=>stopBrowserDrive());
 async function refresh(){
   if(pollBusy)return;pollBusy=true;
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),450);
@@ -153,21 +215,198 @@ async function refresh(){
       if(!status.telemetry_fresh || (!status.armed&&(seenArmed||performance.now()-armedAt>1000)))stop(status.error||'Controller disarmed. Click Arm when ready.');
       else if(status.ready)notice.textContent=status.implements_ready?'WASD drive · I/K boom · J/L bucket · Space stops ALL':'Keyboard active. Hold WASD to drive. Arm excavator separately for I/K and J/L.';
     }else if(!armPending)notice.textContent=status.error||'Release keys and click Arm.';
-  }catch(e){if(localArmed||armPending||status?.autonomy?.active)stop('Dashboard connection lost. Reconnect and re-arm.');document.querySelector('#state').textContent='Disconnected'}
+    const cn=status.camera_navigation;
+    if(cn)renderCameraMission(cn);
+  }catch(e){stopBrowserDrive('Dashboard connection lost. Reconnect and re-arm.');document.querySelector('#state').textContent='Disconnected'}
   finally{clearTimeout(timer);pollBusy=false}
 }
-setInterval(()=>{if((localArmed||status?.autonomy?.active)&&performance.now()-lastStatus>300)stop('Status heartbeat lost. Re-arm when connected.');sendState()},50);
+setInterval(()=>{if(performance.now()-lastStatus>300)stopBrowserDrive('Status heartbeat lost. Re-arm when connected.');sendState()},50);
 
 function switchTab(tab){
   if(activeTab===tab)return;
-  stop('Control tab changed. All motors disarmed.');activeTab=tab;
-  for(const name of ['keyboard','autonomous']){
+  stopBrowserDrive('Control tab changed. Browser drive disarmed.');activeTab=tab;
+  for(const name of ['keyboard','autonomous','camera']){
     document.getElementById(name+'-panel').hidden=name!==tab;
     document.getElementById(name+'-tab').setAttribute('aria-selected',String(name===tab));
   }
 }
 document.getElementById('keyboard-tab').onclick=()=>switchTab('keyboard');
 document.getElementById('autonomous-tab').onclick=()=>switchTab('autonomous');
+document.getElementById('camera-tab').onclick=()=>switchTab('camera');
+function renderCameraMission(mission){
+  const setup=mission.setup||{};
+  const key=JSON.stringify(setup.tag_ids||[]);
+  document.getElementById('camera-state').textContent=mission.stop_pending
+    ? 'Waiting for both ESP32s to confirm STOP' : mission.state.replaceAll('_',' ');
+  const total=Math.ceil(mission.remaining_s??0);
+  const timer=mission.remaining_s==null?'':` · ${Math.floor(total/60)}:${String(total%60).padStart(2,'0')} remaining`;
+  const rounds=mission.round_limit==null?mission.rounds:`${mission.rounds} / ${mission.round_limit}`;
+  document.getElementById('camera-progress').textContent=`Completed rounds: ${rounds}${timer}`;
+  const visible=mission.visible_tag_ids||[];
+  document.getElementById('camera-visible-tags').textContent=visible.length
+    ? `AprilTags detected: ${visible.join(', ')}` : 'No surveyed AprilTags detected';
+  document.getElementById('camera-setup-message').textContent=setup.error||'';
+  const zones=setup.zones;
+  if(zones&&setup.arena_m){
+    document.getElementById('camera-arena').textContent=
+      `Configured boundary ${setup.arena_m.join(' × ')} m. Excavation begins at X = ${zones.excavation_x_min} m. `+
+      `Construction zone X ${zones.construction.x_min}–${zones.construction.x_max} m, Y ${zones.construction.y_min}–${zones.construction.y_max} m.`;
+  }
+  const duration=document.getElementById('camera-duration');
+  if(setup.max_duration_s!=null){
+    if(!duration.max)duration.value=setup.max_duration_s;
+    duration.max=setup.max_duration_s;
+  }
+  if(key!==cameraSetupKey){
+    cameraSetupKey=key;
+    const rows=document.getElementById('camera-offsets');
+    const tags=document.getElementById('camera-tags');
+    const form=document.getElementById('camera-setup');
+    rows.replaceChildren();
+    tags.replaceChildren();
+    cameraOffsetsReady=setup.tag_ids?.length===4&&Boolean(setup.survey);
+    document.getElementById('camera-survey').hidden=!cameraOffsetsReady;
+    const survey=setup.survey||{};
+    for(const [field,value] of Object.entries({
+      'tag-size':survey.tag_size_m,
+      'berm-x':survey.berm_center_xy?.[0],
+      'berm-y':survey.berm_center_xy?.[1],
+      'dump-forward':survey.dump_offset_m?.[0],
+      'dump-left':survey.dump_offset_m?.[1],
+      'dump-heading':survey.dump_heading_deg
+    }))form.elements.namedItem(field).value=value??'';
+    document.getElementById('camera-offset-table').hidden=!cameraOffsetsReady;
+    for(const id of setup.tag_ids||[]){
+      const tag=survey.tags?.[id];
+      const tagRow=tags.insertRow();
+      const tagLabel=document.createElement('th');
+      tagLabel.scope='row';tagLabel.textContent=`${id} · ${tag?.wall??''}`;tagRow.append(tagLabel);
+      for(const [index,axis] of ['X','Y','Z'].entries()){
+        const input=document.createElement('input');
+        input.type='number';input.step='any';input.min='0';input.required=true;
+        input.name=`tag-${id}-${index}`;
+        input.setAttribute('aria-label',`Tag ${id} ${axis} in metres`);
+        input.value=tag?.xyz[index]??'';
+        tagRow.insertCell().append(input);
+      }
+      const row=rows.insertRow();
+      const label=document.createElement('th');
+      label.scope='row';label.textContent=id;row.append(label);
+      for(const target of ['excavation','drop']){
+        for(const [index,axis] of ['X','Y'].entries()){
+          const input=document.createElement('input');
+          input.type='number';input.step='any';input.required=true;
+          input.name=`${id}-${target}-${index}`;
+          input.setAttribute('aria-label',`Tag ${id} ${target} Δ${axis} in metres`);
+          input.value=setup.offsets?.[id]?.[target]?.[index]??'';
+          row.insertCell().append(input);
+        }
+      }
+    }
+  }
+  const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff);
+  document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy;
+  document.getElementById('camera-teleop').disabled=Boolean(cameraHandoff)||cameraTeleop;
+  document.getElementById('camera-teleop').textContent=cameraTeleop?'Telerobotic controls active':'Switch to telerobotic control';
+  document.getElementById('camera-panel').classList.toggle('teleop',cameraTeleop);
+  document.getElementById('camera-telerobotic').hidden=!cameraTeleop;
+  document.getElementById('camera-arm').disabled=localArmed||armPending||!cameraTeleop;
+  document.getElementById('camera-arm').textContent=status?.ready&&localArmed?'Telerobotic driving armed':'Arm telerobotic driving';
+  document.getElementById('camera-aux').disabled=document.getElementById('aux').disabled||!cameraTeleop;
+  document.getElementById('camera-aux').textContent=document.getElementById('aux').textContent;
+  document.getElementById('camera-aux-status').textContent=document.getElementById('aux-status').textContent;
+  document.getElementById('camera-control-state').textContent=!cameraTeleop?'Waiting for STOP confirmation':
+    status?.ready&&localArmed?'Keyboard ready · rover and boom/bucket keys enabled':
+    localArmed?'Arming keyboard control…':
+    status?.error&&status.error!=='Disarmed. Check wiring, then click Arm with all keys released.'?status.error:
+    'Click Arm telerobotic driving. Arm the excavator separately before I/K/J/L.';
+  for(const input of document.querySelectorAll('#camera-setup input'))input.disabled=busy;
+  if(cameraHandoff&&mission.stop_confirmed_at!=null&&mission.stop_confirmed_at>=cameraHandoff.after&&!mission.stop_pending
+      &&status.telemetry_fresh&&status.mode_name==='STOP'){
+    cameraHandoff=null;
+    cameraTeleop=true;
+    document.getElementById('camera-teleop').disabled=false;
+    document.getElementById('camera-error').textContent='';
+    notice.textContent='STOP confirmed. Telerobotic keyboard control is available on this page.';
+    renderCameraMission(mission);
+    document.querySelector('#arm').click();
+  }
+}
+document.getElementById('camera-setup').onsubmit=async event=>{
+  event.preventDefault();
+  if(cameraStarting||status?.camera_navigation?.active)return;
+  const form=event.currentTarget;
+  const offsets={}, tags={};
+  const number=name=>form.elements.namedItem(name).valueAsNumber;
+  for(const id of status.camera_navigation.setup.tag_ids){
+    tags[id]=[0,1,2].map(index=>number(`tag-${id}-${index}`));
+    offsets[id]={};
+    for(const target of ['excavation','drop']){
+      offsets[id][target]=[0,1].map(index=>form.elements.namedItem(`${id}-${target}-${index}`).valueAsNumber);
+    }
+  }
+  const round_limit=form.elements.namedItem('round-limit').valueAsNumber;
+  const duration_s=form.elements.namedItem('duration').valueAsNumber;
+  const arena_survey={tags,tag_size_m:number('tag-size'),berm_center_xy:[number('berm-x'),number('berm-y')],
+    dump_offset_m:[number('dump-forward'),number('dump-left')],dump_heading_deg:number('dump-heading'),
+    verified:form.elements.namedItem('survey-verified').checked};
+  const error=document.getElementById('camera-error');
+  cameraStarting=true;error.textContent='';renderCameraMission(status.camera_navigation);
+  try{await post('camera_start',{tag_offsets:offsets,arena_survey,round_limit,duration_s});await refresh()}
+  catch(e){error.textContent=e.message}
+  finally{cameraStarting=false;renderCameraMission(status.camera_navigation)}
+};
+document.getElementById('camera-stop').onclick=async()=>{
+  clearLocalDrive();
+  cameraHandoff=null;
+  const error=document.getElementById('camera-error');
+  error.textContent='';
+  try{await post('camera_stop');await refresh()}
+  catch(e){error.textContent='Force stop could not be confirmed over the dashboard. '+e.message}
+};
+document.getElementById('camera-teleop').onclick=async()=>{
+  clearLocalDrive();
+  const request={after:stamp};
+  cameraHandoff=request;
+  const error=document.getElementById('camera-error');
+  error.textContent='Stopping both controllers before enabling telerobotic controls on this page.';
+  renderCameraMission(status.camera_navigation);
+  try{
+    await post('camera_teleop');
+    await refresh();
+    setTimeout(()=>{
+      if(cameraHandoff!==request)return;
+      cameraHandoff=null;
+      error.textContent='STOP has not been confirmed. Check controller telemetry or the radio switch.';
+      renderCameraMission(status.camera_navigation);
+    },4000);
+  }catch(e){
+    if(cameraHandoff!==request)return;
+    cameraHandoff=null;
+    error.textContent=e.message;
+    renderCameraMission(status.camera_navigation);
+  }
+};
+document.getElementById('camera-arm').onclick=()=>document.querySelector('#arm').click();
+document.getElementById('camera-aux').onclick=()=>document.querySelector('#aux').click();
+document.getElementById('camera-keyboard-stop').onclick=()=>stop('Telerobotic stop requested. Release keys before re-arming.');
+async function cameraLoop(){
+  const img=document.getElementById('camera-feed');
+  let previous;
+  try{
+    if(activeTab!=='camera')return;
+    const r=await fetch('/camera.jpg',{headers:{'X-Rover-Token':token},cache:'no-store'});
+    if(!r.ok)throw Error();
+    const url=URL.createObjectURL(await r.blob());
+    previous=img.dataset.url;img.src=url;img.dataset.url=url;img.hidden=false;
+  }catch{
+    previous=img.dataset.url;img.removeAttribute('src');delete img.dataset.url;img.hidden=true;
+  }finally{
+    if(previous)URL.revokeObjectURL(previous);
+    setTimeout(cameraLoop,250);
+  }
+}
+cameraLoop();
 async function autoAction(op,extra={}){
   if(autoBusy)return;autoBusy=true;
   try{await post(op,extra);autoClientError='';document.getElementById('auto-error').textContent=''}

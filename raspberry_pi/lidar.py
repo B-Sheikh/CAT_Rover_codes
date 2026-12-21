@@ -1,5 +1,6 @@
 """Standard-scan RPLIDAR A1/A2 adapter. Model/baud must be confirmed."""
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -11,11 +12,12 @@ class Scan:
     received: float
     max_gap_deg: float
     frame_points: tuple = ()  # returns inside the configured chassis, excluded from navigation
+    return_times: tuple = ()
 
 
-def convert_scan(raw, cfg, now):
-    points, angles, frame_points = [], [], []
-    for quality, degrees, mm in raw:
+def convert_scan(raw, cfg, now, return_times=()):
+    points, angles, frame_points, stamps = [], [], [], []
+    for index, (quality, degrees, mm) in enumerate(raw):
         if quality <= 0 or not all(math.isfinite(v) for v in (degrees, mm)) or mm <= 0:
             continue
         # Out-of-range rays do not establish free space. Close valid hits remain obstacles.
@@ -32,10 +34,12 @@ def convert_scan(raw, cfg, now):
             frame_points.append(point)
             continue
         points.append(point)
+        if return_times:
+            stamps.append(return_times[index])
         angles.append(math.degrees(a) % 360)
     angles.sort()
     gap = max((b-a for a,b in zip(angles, angles[1:] + [angles[0]+360])), default=360) if angles else 360
-    return Scan(tuple(points), now, gap, tuple(frame_points))
+    return Scan(tuple(points), now, gap, tuple(frame_points), tuple(stamps))
 
 
 def scan_usable(scan, cfg, now):
@@ -46,6 +50,11 @@ def scan_usable(scan, cfg, now):
 class Lidar:
     def __init__(self, cfg):
         self.cfg = cfg
+        lidar_device=os.path.realpath(cfg['lidar_port'])
+        for key in ('controller_port','excavator_port'):
+            port=cfg.get(key)
+            if port and os.path.realpath(port)==lidar_device:
+                raise ValueError(f'LiDAR port {cfg["lidar_port"]} resolves to the same device as {key} ({lidar_device}); mapping was not opened')
         self.latest = None
         self.error = None
         self.lock = threading.Lock()
@@ -67,7 +76,7 @@ class Lidar:
                 raise RuntimeError(f'LiDAR health: {health}')
             # The driver's iter_scans filters empty revolutions. Assemble from
             # measurements so open ground still produces a fresh empty Scan.
-            raw=[]
+            raw, stamps = [], []
             started=None
             # This spelling is the actual API in the pinned rplidar==0.9.2.
             for new_scan,quality,degrees,mm in device.iter_measurments(max_buf_meas=0):
@@ -79,14 +88,16 @@ class Lidar:
                         raise RuntimeError('LiDAR serial backlog; processing cannot keep up')
                     now=time.monotonic()
                     if started is not None:
-                        scan=convert_scan(raw,self.cfg,started)
+                        scan=convert_scan(raw, self.cfg, started, stamps)
                         with self.lock:
                             self.latest=scan
                     # Include queued serial time in the acquisition-age estimate.
                     started=now-queued/(self.cfg['lidar_baud']/10)
-                    raw=[]
+                    raw, stamps = [], []
                 if started is not None:
                     raw.append((quality,degrees,mm))
+                    stamps.append(max(started, time.monotonic()
+                                      - device._serial_port.in_waiting / (self.cfg['lidar_baud'] / 10)))
                     if len(raw)>4000:
                         raise RuntimeError('LiDAR revolution boundary missing')
         except Exception as exc:

@@ -7,6 +7,7 @@
 #error Use classic ESP32 Dev Module and Espressif Arduino core 3.x
 #endif
 #include <math.h>
+#include <Wire.h>
 #include "DualConfig.h"
 // Explicit declarations: shared header is compiled by both sketch wrappers.
 float stick(uint16_t us);
@@ -14,6 +15,7 @@ void stopMotors();
 
 portMUX_TYPE tickMux=portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t ticks[4]={};
+volatile uint32_t encoderLastEdgeUs[4]={};
 bool outputsReady=false;
 bool receiverReady=false;
 uint16_t channels[6]={};
@@ -29,8 +31,41 @@ uint32_t previousTicks[4]={}, stalledSince[4]={}, reverseUntil[4]={};
 int applied[4]={}, lastDriveSign[4]={};
 char rx[100], tx[180]; uint8_t rxLen=0; bool rxOverflow=false;
 uint16_t txLen=0, txPos=0;
+bool imuValid=false;
+float imuYawRateRadps=0;
+uint32_t imuLastRead=0,imuSampleAt=0;
+
+bool readMpuRegister(uint8_t reg,uint8_t &value){
+  Wire.beginTransmission(0x68);Wire.write(reg);
+  if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)1)!=1)return false;
+  value=Wire.read();return true;
+}
+bool writeMpuRegister(uint8_t reg,uint8_t value){
+  Wire.beginTransmission(0x68);Wire.write(reg);Wire.write(value);
+  return Wire.endTransmission()==0;
+}
+void initializeSensors(){
+  // The MPU-6500 is wired to role 2 on GPIO21/22 alongside its encoder inputs.
+  if(CONTROLLER_ROLE!=2)return;
+  Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(400000);Wire.setTimeOut(5);
+  uint8_t identity=0;
+  imuValid=readMpuRegister(0x75,identity) && identity==0x70
+    && writeMpuRegister(0x6B,0x00) && writeMpuRegister(0x1A,0x03)
+    && writeMpuRegister(0x1B,0x00) && writeMpuRegister(0x19,0x04);
+  imuLastRead=millis();
+}
+void readWheelImu(uint32_t now){
+  if(CONTROLLER_ROLE!=2 || now-imuLastRead<5)return;
+  imuLastRead=now;Wire.beginTransmission(0x68);Wire.write(0x47);
+  if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)2)!=2){imuValid=false;return;}
+  int16_t raw=(int16_t)(((uint16_t)Wire.read()<<8)|Wire.read());
+  imuYawRateRadps=(raw/131.0f)*(3.14159265358979323846f/180.0f);imuSampleAt=now;imuValid=true;
+}
 
 void ARDUINO_ISR_ATTR countWheel(uint8_t i) {
+  uint32_t now=micros();
+  if((uint32_t)(now-encoderLastEdgeUs[i])<ENCODER_MIN_EDGE_US)return;
+  encoderLastEdgeUs[i]=now;
   int8_t d=(gpio_get_level((gpio_num_t)ENC_A[i])==gpio_get_level((gpio_num_t)ENC_B[i]))?1:-1;
   portENTER_CRITICAL_ISR(&tickMux);
   ticks[i]+=(uint32_t)(int32_t)(d*ENC_SIGN[i]);
@@ -326,6 +361,13 @@ void control(uint32_t now) {
     int output=0;float desired=target[i<2?0:1];
     if(mode==1){output=(i<2?left:right)*RADIO_MAX_PWM;integral[i]=0;}
     else if(mode==3){output=haveCommand?(int)desired:0;integral[i]=0;}
+    else if(mode==2 && ENCODER_ROLE!=CONTROLLER_ROLE && haveCommand && fabs(desired)>0.005f) {
+      // Role 2 owns the wheel encoders. Role 1 uses measured feed-forward only;
+      // the Pi fuses role-2 counts/gyro with AprilTags and stops on excess slip.
+      desired=constrain(desired,-MAX_WHEEL_MPS,MAX_WHEEL_MPS);
+      output=constrain(KF[i]*desired,-(float)MAX_PWM,(float)MAX_PWM);
+      integral[i]=0;stalledSince[i]=0;
+    }
     else if(haveCommand && fabs(desired)>0.005f) {
       desired=constrain(desired,-MAX_WHEEL_MPS,MAX_WHEEL_MPS);
       float err=desired-speed[i];
@@ -384,6 +426,11 @@ void telemetry(uint32_t now) {
     uint16_t used=strlen(tx);
     snprintf(tx+used,sizeof(tx)-used,",%d,%d,%d,%d,%u",fl,rl,fr,rr,enables);
   }
+  if(CONTROLLER_ROLE==2){
+    uint16_t used=strlen(tx);
+    uint32_t age=imuSampleAt?min((uint32_t)65535,now-imuSampleAt):65535;
+    snprintf(tx+used,sizeof(tx)-used,",%ld,%u,%u",(long)lroundf(imuYawRateRadps*1000.0f),imuValid?1:0,(unsigned)age);
+  }
   uint16_t crc=crc16(tx);uint16_t n=strlen(tx);
   snprintf(tx+n,sizeof(tx)-n,"*%04X\n",crc);txLen=strlen(tx);txPos=0;
 }
@@ -398,8 +445,11 @@ void setup() {
     if(!ledcAttach(BOOM_PWM,1000,8) || !ledcAttach(BUCKET_PWM,1000,8) || !initBucket2Pwm())outputsReady=false;
   }
   stopMotors();
-  if(ENCODERS_ENABLED) {
-  for(uint8_t i=0;i<4;i++){pinMode(ENC_A[i],INPUT);pinMode(ENC_B[i],INPUT);}
+  if(ENCODER_CAPTURE_ENABLED) {
+  // GPIO34-39 cannot enable internal pulls; A-side encoder/buffer inputs need
+  // external bias when the encoder output is open-collector or disconnected.
+  // B-side pullups give a defined idle level if the level-shifter is disabled.
+  for(uint8_t i=0;i<4;i++){pinMode(ENC_A[i],INPUT);pinMode(ENC_B[i],INPUT_PULLUP);}
   attachInterrupt(ENC_A[0],enc0,CHANGE);attachInterrupt(ENC_A[1],enc1,CHANGE);
   attachInterrupt(ENC_A[2],enc2,CHANGE);attachInterrupt(ENC_A[3],enc3,CHANGE);
   }
@@ -412,6 +462,7 @@ void setup() {
     uart_set_pin(UART_NUM_2,UART_PIN_NO_CHANGE,IBUS_RX,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)==ESP_OK &&
     uart_driver_install(UART_NUM_2,256,0,0,nullptr,0)==ESP_OK;
   Serial.begin(115200);lastControl=millis();
+  initializeSensors();
   esp_task_wdt_config_t config={};config.timeout_ms=300;
   config.idle_core_mask=0;config.trigger_panic=true;
   esp_err_t result=esp_task_wdt_init(&config);
@@ -420,6 +471,7 @@ void setup() {
 }
 void loop(){
   esp_task_wdt_reset();readReceiver();pollUSB();
+  readWheelImu(millis());
   // Command processing can advance millis(): sample after lastCommand is updated.
   uint32_t now=millis();
   arbitrate(now);control(now);telemetry(now);delay(1);

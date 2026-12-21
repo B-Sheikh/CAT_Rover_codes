@@ -5,7 +5,7 @@ without PSRAM occupying GPIO16/17**, with their GPIO pins exposed. It does not
 apply to ESP32-C3, S2, S3 or WROVER boards. All numbers below are GPIO numbers,
 not header positions. D-labels are on each individual Cytron shield.
 
-Board 1 owns four wheel motors and all wheel encoders. Board 2 owns the boom
+Board 1 owns four wheel motors. Board 2 owns all four wheel encoders, the boom
 and both bucket actuators. Both connect separately to Raspberry Pi USB.
 No data wire between the boards is required. Disconnect motor power before
 rewiring. Remove the old S3 signal wires; do not attach two controller outputs
@@ -41,28 +41,35 @@ Front/rear names retain the existing firmware/harness labels. Manual direction
 corrections are preserved: MANUAL_FORWARD_SIGN=-1 and STEERING_SIGN=-1.
 Verify physical orientation with short unloaded movements after rewiring.
 
-## Wheel encoders — board 1 only
+## Wheel encoders — role 2 only
 
 U1 is SN74LVC245A at 3.3 V. Encoder signals enter A; B goes to the ESP32.
 
 | Wheel | A signal path | B signal path |
 | --- | --- | --- |
-| Front-left | U1 A1/B1 -> GPIO34 | U1 A5/B5 -> GPIO4 |
-| Rear-left | U1 A2/B2 -> GPIO35 | U1 A6/B6 -> GPIO16 |
-| Front-right | U1 A3/B3 -> GPIO36 / VP | U1 A7/B7 -> GPIO17 |
-| Rear-right | U1 A4/B4 -> GPIO39 / VN | U1 A8/B8 -> GPIO33 |
+| Front-left | U1 A1/B1 -> role 2 GPIO34 | U1 A5/B5 -> role 2 GPIO4 |
+| Rear-left | U1 A2/B2 -> role 2 GPIO35 | U1 A6/B6 -> role 2 GPIO16 |
+| Front-right | U1 A3/B3 -> role 2 GPIO36 / VP | U1 A7/B7 -> role 2 GPIO17 |
+| Rear-right | U1 A4/B4 -> role 2 GPIO39 / VN | U1 A8/B8 -> role 2 GPIO33 |
 
-Encoder VCC goes to its rated supply, GND to common ground. Never connect
+Connect U1's B outputs to the role 2 ESP32. Encoder VCC goes to its rated
+supply, GND to common ground. Never connect
 5 V encoder signals directly to the ESP32. Confirm output type and voltage;
 12/24 V encoder outputs require another interface. For confirmed open-collector
-outputs, use appropriate pullups on the encoder side of U1, accounting for
-existing pullups. GPIO34–39 are input-only and lack internal pull resistors.
+outputs, use 4.7–10 kOhm pullups to 3.3 V on the encoder side of U1, accounting
+for existing pullups. Keep U1 DIR high and /OE low so A-side signals reach B.
+GPIO34–39 are input-only and lack internal pull resistors, so their A-side
+signals must not be left floating. The firmware also rejects encoder edges
+closer than 1 ms; this filters fast chatter but cannot replace correct signal
+biasing and common ground.
 
-Encoders remain disabled by default (`ENCODERS_ENABLED=false`), preserving
-manual commissioning behavior. Their pins are reserved and can be wired now.
-Before encoder AUTO, enable encoders in DualConfig.h, calibrate wheel diameter,
-x2 counts per output wheel revolution and polarity, and confirm calibration.
-Do not enable AUTO using placeholder 600 counts/0.12 m values.
+Encoder capture is enabled on role 2 (`ENCODER_CAPTURE_ENABLED`). The role 1
+wheel controller still owns motor outputs. Dual Pi telemetry takes encoder
+counts from role 2. AUTO remains locked until wheel diameter, x2 counts per
+output-wheel revolution, encoder polarity and calibration are measured and
+confirmed; current placeholder values do not enable AUTO. Once commissioned,
+role 1 uses bounded feed-forward wheel effort because it has no local encoder;
+the Pi uses role-2 encoder/gyro data and AprilTag corrections to estimate path.
 
 ## Excavator board — role 2
 
@@ -74,7 +81,7 @@ reuse the same GPIO numbers because they are electrically separate outputs.
 | --- | --- | --- |
 | Boom PWM | 18 | Boom SHIELD-MD10 PWM D9 |
 | Boom DIR | 19 | Boom SHIELD-MD10 DIR D12 |
-| Bucket channel 1 PWM | 25 | Bucket SHIELD-MDD10 PWM1 D3 |
+| Bucket channel 1 PWM | 25 | Bucket SHIELD-MDD10 PWM1 D5 |
 | Bucket channel 1 DIR | 26 | Bucket SHIELD-MDD10 DIR1 D4 |
 | Bucket channel 2 PWM | 27 | Bucket SHIELD-MDD10 PWM2 D10 |
 | Bucket channel 2 DIR | 32 | Bucket SHIELD-MDD10 DIR2 D12 |
@@ -90,6 +97,30 @@ allows `BUCKET2_SIGN=-1` if electrical polarity must be reversed on that side.
 Same PWM does not guarantee matched position or speed. No actuator position,
 skew or end-limit feedback exists in this firmware. Retain suitable hardware
 end limits, reverse escape and mechanical load holding.
+
+## MPU-6500 IMU — role 2 I2C
+
+GPIO21 and GPIO22 are reserved on role 2 for I2C:
+
+| MPU-6500 module pin | Role 2 connection |
+| --- | --- |
+| VCC | 3V3 |
+| GND | GND |
+| SDA | GPIO21 (IMU_SDA) |
+| SCL | GPIO22 (IMU_SCL) |
+| AD0 | GND for default address 0x68 |
+| CS / nCS, if exposed | 3V3 for I²C mode |
+| INT | Leave unconnected; polling does not require it |
+| XDA, XCL | Leave unconnected |
+
+Use 3.3 V for this ESP32 connection unless the breakout board explicitly
+documents a regulator and level shifting for another input voltage. Tie AD0/SDO
+low for the firmware's I²C address 0x68. Firmware checks WHO_AM_I
+at register 0x75 for the MPU-6500 value 0x70 before enabling gyro
+telemetry. Role 2 reports yaw rate and sample age. Its gyro is configured for
+the ±250°/s range, matching the firmware conversion of 131 LSB/(°/s).
+The dashboard's camera-navigation mode fuses this yaw rate with encoder motion
+and AprilTag pose corrections.
 
 ## Radio and Pi
 
