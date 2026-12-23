@@ -9,11 +9,12 @@ constexpr uint8_t CONTROLLER_ROLE=ROVER_ROLE;
 static_assert(ROVER_ROLE==1 || ROVER_ROLE==2,"Invalid controller role");
 constexpr bool HARDWARE_CONFIRMED=true;
 constexpr bool CALIBRATION_CONFIRMED=false;
-// Enable only after boom/bucket power-cut, end limits and reset tests.
+// Boom/bucket outputs exist only on role 2 and still need a separate explicit arm.
+// Test the motor power cutoff, end limits and reset behaviour before relying on them.
 constexpr bool EXCAVATION_ENABLED=ROVER_ROLE==2;
-// Manual profile: radio and USB keyboard; AUTO requires calibrated encoders.
-// Enable the AUTO code path; CALIBRATION_CONFIRMED remains the commissioning gate.
-constexpr bool MANUAL_ONLY=false;
+// Keep AUTO disabled while encoder calibration is incomplete. Radio MANUAL and
+// USB keyboard teleop remain available for wheel-only bench testing.
+constexpr bool MANUAL_ONLY=true;
 constexpr bool KEYBOARD_ENABLED=true;
 constexpr bool ENCODERS_ENABLED=true;
 constexpr uint8_t ENCODER_ROLE=2;

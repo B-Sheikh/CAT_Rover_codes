@@ -82,6 +82,7 @@
   "navigation_min_pivot_pwm": 0,
   "post_pickup_reverse_m": 0.12,
   "competition_mode": false,
+  "camera_test_mode": false,
   "calibration_confirmed": false,
   "measurement_status": "MEASURE",
   "lidar_mode": "level",
@@ -142,5 +143,12 @@
     "empty_max_kg": 0.0,
     "require_hx711": true,
     "hx711_scale_kg_per_count": 0.0
-  }
+  },
+  "open_space_mode": false,
+  "camera_drive": "firmware_auto",
+  "camera_drive_min_pwm": 60,
+  "camera_drive_max_pwm": 170,
+  "encoder_sign": [1, 1, 1, 1],
+  "camera_position_std_limit_m": 0.25,
+  "zone_tour_position_std_limit_m": 0.15
 }

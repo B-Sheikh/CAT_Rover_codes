@@ -6,6 +6,11 @@ from protocol import delta32
 from serial_link import SerialLink
 
 MAX_AGE = .25
+# Both boards normally acknowledge within one 100 ms telemetry period. Must stay
+# well below the 0.8 s arming limit so a wheel-only arm can still finish.
+EXCAVATOR_ACK_S = .35
+# Shorter wait once this board has already failed to answer on this connection.
+EXCAVATOR_DEAF_ACK_S = .2
 
 
 class DualSerialLink:
@@ -26,6 +31,10 @@ class DualSerialLink:
         self.generation = 0
         self.signature = None
         self.requested_mode = None
+        self.wheels_ready_at = None
+        self.wheels_only = False
+        self.excavator_answered = False
+        self.excavator_deaf = False
 
     def stop_all(self):
         self.requested_mode = 0
@@ -84,13 +93,31 @@ class DualSerialLink:
             self.generation = (self.generation + 1) & 0xffffffff
             self.signature = signature
         self.previous = pair
+        self.excavator_answered |= a.mode == 3
+        self.excavator_deaf &= a.mode != 3
+        # A role-2 board that still reports STOP long after role 1 entered KEYBOARD
+        # is not receiving USB commands. Its outputs are off and its encoder/IMU
+        # telemetry is still good, so continue with wheels only.
+        if self.requested_mode == 3 and w.mode == 3 and a.mode == 0 and a.fault in (0, 2):
+            if self.wheels_ready_at is None:
+                self.wheels_ready_at = now
+            elif now - self.wheels_ready_at >= (EXCAVATOR_DEAF_ACK_S if self.excavator_deaf else EXCAVATOR_ACK_S):
+                self.wheels_only = self.excavator_deaf = True
+        elif w.mode != 3 or a.mode == 3:
+            self.wheels_ready_at = None
+            if w.mode == 3 or self.requested_mode == 3:
+                self.wheels_only = False
+        if self.wheels_only and w.mode == 3 and a.implements_armed:
+            self._fail('Excavator reports armed while it is not accepting commands; both controllers stopped')
+        degraded = self.wheels_only and w.mode == 3
         # During staggered mode acknowledgements expose STOP until both are ready.
-        mode = w.mode if w.mode == a.mode else (2 if w.mode == 2 and a.mode == 0 else
+        mode = w.mode if w.mode == a.mode or degraded else (2 if w.mode == 2 and a.mode == 0 else
                                                  2 if w.mode == 2 and a.mode == 3 else 0)
         # Wheel encoders are wired to role 2; wheel motor outputs remain on role 1.
-        self.latest = replace(w, ms=a.ms, counts=a.counts, epoch=self.generation, mode=mode, fault=w.fault | a.fault,
+        self.latest = replace(w, ms=a.ms, counts=a.counts, epoch=self.generation, mode=mode,
+                              fault=w.fault if degraded else w.fault | a.fault,
                               received=a.received,
-                              implements_enabled=a.implements_enabled,
+                              implements_enabled=a.implements_enabled and not self.wheels_only,
                               implements_armed=a.implements_armed,
                               implement_limits=a.implement_limits,
                               boom_output_pwm=a.boom_output_pwm, bucket_output_pwm=a.bucket_output_pwm,
@@ -124,7 +151,11 @@ class DualSerialLink:
         w, a = self._packets(packet, mode_request=mode)
         try:
             self.requested_mode = mode
-            self.wheels.request_mode(w, mode)
+            if mode == 3 and w.mode == 3:
+                # Feed the 300 ms wheel watchdog while role 2 acknowledges.
+                self.wheels.send_keyboard(w)
+            else:
+                self.wheels.request_mode(w, mode)
             self.excavator.request_mode(a, 0 if mode == 2 else mode)
         except Exception as exc:
             self._fail(exc)
@@ -159,11 +190,16 @@ class DualSerialLink:
 
     def send_keyboard(self, packet, left=0, right=0, boom=0, bucket=0, implements=False):
         w, a = self._packets(packet)
-        if w.mode != 3 or a.mode != 3:
+        degraded = self.wheels_only and w.mode == 3 and a.mode == 0
+        if w.mode != 3 or (a.mode != 3 and not degraded):
             self._fail('Both controllers must acknowledge keyboard mode')
+        if degraded and (boom or bucket or implements):
+            self._fail('Excavator board is not accepting USB commands')
         try:
             # Each board receives only the fields it owns, with its own clock/epoch.
             self.wheels.send_keyboard(w, left, right)
+            if degraded:
+                return
             self.excavator.send_keyboard(a, 0, 0, boom, bucket, implements)
         except Exception as exc:
             self._fail(exc)

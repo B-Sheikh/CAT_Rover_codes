@@ -82,6 +82,7 @@
   "navigation_min_pivot_pwm": 0,
   "post_pickup_reverse_m": 0.12,
   "competition_mode": false,
+  "camera_test_mode": false,
   "calibration_confirmed": false,
   "measurement_status": "MEASURE",
   "lidar_mode": "level",

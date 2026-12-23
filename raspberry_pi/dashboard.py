@@ -16,7 +16,9 @@ class Dashboard:
         self.lock=threading.Lock()
         self.image_provider=image_provider
         token=secrets.token_urlsafe(32)
-        page=Path(__file__).with_name(page_name).read_text(encoding='utf-8').replace('__TOKEN__',token)
+        server_id=secrets.token_hex(8)
+        page=(Path(__file__).with_name(page_name).read_text(encoding='utf-8')
+              .replace('__TOKEN__',token).replace('__SERVER_ID__',server_id))
         owner=self
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
@@ -34,7 +36,7 @@ class Dashboard:
                 if self.path=='/':self.reply(200,page.encode(),'text/html; charset=utf-8')
                 elif urlsplit(self.path).path=='/status':
                     with owner.lock:
-                        snapshot=dict(owner.status, server_time=time.monotonic())
+                        snapshot=dict(owner.status, server_time=time.monotonic(), server_id=server_id)
                     requested=parse_qs(urlsplit(self.path).query).get('map_version',[''])[0]
                     autonomy=snapshot.get('autonomy')
                     if requested and autonomy and requested==autonomy.get('map_version'):

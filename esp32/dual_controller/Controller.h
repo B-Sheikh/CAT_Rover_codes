@@ -44,18 +44,28 @@ bool writeMpuRegister(uint8_t reg,uint8_t value){
   Wire.beginTransmission(0x68);Wire.write(reg);Wire.write(value);
   return Wire.endTransmission()==0;
 }
-void initializeSensors(){
-  // The MPU-6500 is wired to role 2 on GPIO21/22 alongside its encoder inputs.
-  if(CONTROLLER_ROLE!=2)return;
-  Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(400000);Wire.setTimeOut(5);
+// Reading an absent MPU can crash the ESP32 I2C driver interrupt and reboot this
+// board. Check for its address first (no receive phase), and never retry a failed
+// sensor outside STOP.
+void connectImu(){
+  imuLastRead=millis();
+  Wire.beginTransmission(0x68);
+  if(Wire.endTransmission()!=0){imuValid=false;return;}
   uint8_t identity=0;
   imuValid=readMpuRegister(0x75,identity) && identity==0x70
     && writeMpuRegister(0x6B,0x00) && writeMpuRegister(0x1A,0x03)
     && writeMpuRegister(0x1B,0x00) && writeMpuRegister(0x19,0x04);
-  imuLastRead=millis();
+}
+void initializeSensors(){
+  // The MPU-6500 is wired to role 2 on GPIO21/22 alongside its encoder inputs.
+  if(CONTROLLER_ROLE!=2)return;
+  Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(400000);Wire.setTimeOut(5);
+  connectImu();
 }
 void readWheelImu(uint32_t now){
-  if(CONTROLLER_ROLE!=2 || now-imuLastRead<5)return;
+  if(CONTROLLER_ROLE!=2)return;
+  if(!imuValid){if(mode==0 && now-imuLastRead>=1000)connectImu();return;}
+  if(now-imuLastRead<5)return;
   imuLastRead=now;Wire.beginTransmission(0x68);Wire.write(0x47);
   if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)2)!=2){imuValid=false;return;}
   int16_t raw=(int16_t)(((uint16_t)Wire.read()<<8)|Wire.read());

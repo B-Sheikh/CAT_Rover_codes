@@ -5,6 +5,8 @@ import secrets
 import threading
 import time
 
+from keyboard_drive import INPUT_TIMEOUT
+
 
 def scan_diagnostics(scan, cfg, now):
     result = {'lidar_port': cfg['lidar_port'], 'lidar_baud': cfg['lidar_baud'],
@@ -141,7 +143,10 @@ class MappingWorker:
                     if not scan_usable(scan, cfg, began):
                         mission.motion.reset()
                         feature_wait=scan is not None and 0<=began-scan.received<=cfg['lidar_max_age_s']
-                        message=('LiDAR positioning needs external landmarks; destination can be saved while waiting'
+                        message=(f'LiDAR positioning needs external landmarks: {len(scan.points)} usable points, '
+                                 f'{cfg["lidar_min_points"]} needed. {len(scan.frame_points)} more are ignored because they are '
+                                 'inside the rover outline. Move nearby objects away from the LiDAR; '
+                                 'destination can be saved while waiting'
                                  if feature_wait else 'Waiting for fresh LiDAR scans; destination can be saved while waiting')
                         view.update(state='WAIT_FEATURES' if feature_wait else 'WAIT_SCAN', error=message,
                                     pwm=(0, 0), reachable=False,
@@ -264,6 +269,11 @@ class RoverControl:
     def __init__(self, keyboard, config_path, worker_factory=MappingWorker):
         self.keyboard = keyboard
         self.config_path = Path(config_path)
+        self.ports = {}
+        self.found = None
+        self.rescan = False
+        self.known_ports = None
+        self.ports_changed_at = None
         self.worker_factory = worker_factory
         self.worker = None
         self.cfg = None
@@ -297,6 +307,7 @@ class RoverControl:
         self.post_pickup_spin=False
         self.camera_nav=None
         self.preview_camera=None
+        self.closing=None
         self.preview_error=''
         self.preview_tags = (0., [])
         self.camera_active=False
@@ -306,25 +317,77 @@ class RoverControl:
         self.camera_mission=None
         self.camera_arm_started=None
         self.camera_drive_ready=False
+        self.camera_speed=None
         self.camera_notice=''
         self.camera_setup=self._camera_setup()
+
+    def set_ports(self, ports, found):
+        with self.lock:
+            self.ports, self.found = dict(ports), dict(found)
+            self.known_ports = self.ports_changed_at = None
+
+    def watch_ports(self, ports, now):
+        """Rescan by itself, while disarmed, after a missing device's cable is plugged in."""
+        with self.lock:
+            ports = set(ports)
+            if self.known_ports is None or ports < self.known_ports:
+                self.known_ports, self.ports_changed_at = ports, None
+            if self.found is None or len(self.found) == 3 or ports == self.known_ports:
+                return
+            if self.ports_changed_at is None:
+                self.ports_changed_at = now
+            busy = (self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested)
+            if now-self.ports_changed_at >= 2. and not busy:  # let the board finish booting
+                self.known_ports, self.ports_changed_at = ports, None
+                self.rescan = True
+
+    def take_rescan(self):
+        with self.lock:
+            requested, self.rescan = self.rescan, False
+            return requested
+
+    def devices(self, link, pkt):
+        """Short connection summary for the dashboard: ok, warn or bad."""
+        if self.found is None:
+            return []
+        def port(role):
+            path = self.found.get(role)
+            return Path(path).resolve().name if path else 'not found'
+        deaf = getattr(link, 'wheels_only', False)
+        live = link is not None and pkt is not None
+        rows = [('Wheels ESP32', port('wheels'), *(('ok', 'Connected') if live else ('bad', 'No data'))),
+                ('Excavator ESP32', port('excavator'), *(('bad', 'Not found · wheels only') if 'excavator' not in self.found else
+                                                         ('warn', 'Found · waiting for the wheels board') if link is None and 'wheels' not in self.found else
+                                                         ('warn', 'Sends data, ignores commands') if live and deaf else
+                                                         ('warn', 'Sends data, commands checked on arming') if live and not getattr(link, 'excavator_answered', True) else
+                                                         ('ok', 'Connected') if live else ('bad', 'No data'))),
+                ('LiDAR', port('lidar'), *(('ok', 'Connected') if 'lidar' in self.found else ('bad', 'Not found')))]
+        camera = Path('/dev/video0')
+        rows.append(('Webcam', camera.name, *(('ok', 'Connected') if camera.exists() else ('bad', 'Not found'))))
+        return [dict(zip(('name', 'port', 'level', 'text'), row)) for row in rows]
 
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
                 and 0 <= now-snapshot.get('scan_received', 0) <= self.cfg['lidar_max_age_s'])
 
     def _camera_setup(self):
-        from config import load_config
+        from config import load_config,camera_navigation_blockers
         from competition_arena import reference_setup, validate_zones
         try:
-            cfg = load_config(self.config_path)
+            cfg = dict(load_config(self.config_path), **self.ports)
             validate_zones(cfg)
+            blockers=camera_navigation_blockers(cfg, route_only=True)
             survey = reference_setup(cfg)
+            from zone_tour_mission import zone_tour_points_rulebook
             return {'max_duration_s': cfg['competition_run_limit_s'],
                     'arena_m': [cfg['arena_width_m'], cfg['arena_height_m']],
                     'zones': cfg['arena_zones_rulebook'],
+                    'open_space': cfg['open_space_mode'],
+                    'test_mode': cfg.get('camera_test_mode', False),
+                    'route_only': True,
+                    'blockers': blockers,
+                    'work_points_rulebook': zone_tour_points_rulebook(cfg),
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
-                    'offsets': cfg['competition_tag_offsets'],
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
             return {'error': f'Cannot load the arena setup: {exc}'}
@@ -360,7 +423,7 @@ class RoverControl:
                 raise ValueError('Expected an input object')
             now = time.monotonic()
             op, session, seq, stamp = (data.get(k) for k in ('op', 'session', 'seq', 'stamp'))
-            timely = type(stamp) in (int, float) and now-.25 <= stamp <= now
+            timely = type(stamp) in (int, float) and now-INPUT_TIMEOUT <= stamp <= now
             if (not isinstance(session, str) or not 1 <= len(session) <= 64
                     or type(seq) is not int or not 0 <= seq <= 0xffffffff
                     or not (timely or op == 'camera_stop')):
@@ -370,6 +433,16 @@ class RoverControl:
             if session not in self.sequences and len(self.sequences) >= 128:
                 raise ValueError('Too many browser sessions; restart application')
             self.sequences[session] = seq
+            if op in ('camera_start', 'auto_map') and self.closing and self.closing.is_alive():
+                raise ValueError('The LiDAR is still shutting down after the last mission. Try again in a few seconds.')
+            if op == 'rescan':
+                if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
+                    raise ValueError('Stop and disarm before rescanning USB')
+                if not self.worker and not (self.closing and self.closing.is_alive()):
+                    from usb_roles import forget_lidar
+                    forget_lidar()
+                self.rescan = True
+                return
             if op == 'stop':
                 self.halt('Stopped by operator')
                 self.keyboard.accept(data)
@@ -391,17 +464,19 @@ class RoverControl:
                 if self.packet is None or not 0 <= now-self.packet.received <= .25 or self.packet.mode != 0:
                     raise ValueError('Wait for fresh STOP telemetry from both ESP32 controllers')
                 try:
-                    from config import load_config, camera_navigation_ready
-                    from camera_mission import CameraMission
-                    from competition_arena import apply_survey, reference_setup
-                    cfg = load_config(self.config_path)
+                    from config import load_config, camera_navigation_ready, camera_navigation_blockers
+                    from competition_arena import apply_tag_survey, reference_setup
+                    from zone_tour_mission import ZoneTourMission
+                    cfg = dict(load_config(self.config_path), **self.ports)
                     if 'arena_survey' in data:
-                        cfg = apply_survey(cfg, data['arena_survey'])
-                    if not camera_navigation_ready(cfg):
-                        raise ValueError('Confirm controller, wheel, camera, IMU and LiDAR calibration in the Pi config and enter the measured arena survey')
-                    offsets = data.get('tag_offsets', cfg['competition_tag_offsets'])
-                    mission = CameraMission(cfg, offsets, now, round_limit=data.get('round_limit', 1),
-                                            duration_s=data.get('duration_s'))
+                        cfg = apply_tag_survey(cfg, data['arena_survey'])
+                    if not camera_navigation_ready(cfg, route_only=True):
+                        reasons=camera_navigation_blockers(cfg, route_only=True)
+                        detail='; '.join(reasons) if reasons else 'the measured hardware setup is incomplete'
+                        raise ValueError(f'AprilTag zone tour blocked: {detail}')
+                    mission = ZoneTourMission(cfg, now, duration_s=data.get('duration_s'))
+                    from wheel_speed import WheelSpeedPwm
+                    self.camera_speed = WheelSpeedPwm(cfg) if cfg['camera_drive'] == 'usb_pwm' else None
                     if self.worker:
                         self.worker.close()
                         self.worker = None
@@ -411,13 +486,12 @@ class RoverControl:
                     from camera_navigation import CameraNavigation
                     self.camera_nav = CameraNavigation(cfg)
                 except (OSError, ValueError, ImportError, RuntimeError) as exc:
-                    raise ValueError(f'Cannot start the full mission: {exc}') from exc
+                    raise ValueError(f'Cannot start the AprilTag zone tour: {exc}') from exc
                 self.keyboard.disarm('Keyboard standby yielded to the full mission')
                 self.keyboard.startup_pending = False
                 self.cfg = cfg
                 self.camera_mission = mission
                 self.camera_setup = self._camera_setup()
-                self.camera_setup['offsets'] = offsets
                 self.camera_setup['survey'] = reference_setup(cfg)
                 self.camera_active = True
                 self.camera_notice = ''
@@ -462,7 +536,7 @@ class RoverControl:
                 if self.worker is None:
                     try:
                         from config import load_config
-                        self.cfg = load_config(self.config_path)
+                        self.cfg = dict(load_config(self.config_path), **self.ports)
                         self.worker = self.worker_factory(self.cfg)
                         self.revision = 0
                         self.origin_reference_valid=bool(self.packet and self.packet.mode==0
@@ -626,11 +700,12 @@ class RoverControl:
                     wheels, implements = link.previous
                     if wheels.mode == 1 or implements.mode == 1:
                         raise RuntimeError('Radio MANUAL took control')
+                    usb_drive = self.camera_speed is not None
                     if (wheels.fault | implements.fault) & 24:
                         raise RuntimeError('ESP32 command timeout or encoder fault')
-                    if wheels.wheel_output_pwm is None or not implements.implements_enabled:
+                    if wheels.wheel_output_pwm is None or not (usb_drive or implements.implements_enabled):
                         raise RuntimeError('Wheel PWM readback and role-2 implement control are required')
-                    drive_ready = wheels.mode == 2 and implements.mode == 3
+                    drive_ready = pkt.mode == 3 if usb_drive else wheels.mode == 2 and implements.mode == 3
                     if self.camera_drive_ready and (not drive_ready or pkt.fault):
                         raise RuntimeError('A controller left its authorized mode. Start again explicitly.')
                     mission = self.camera_mission
@@ -643,24 +718,42 @@ class RoverControl:
                     elif mission.state == 'ARMING':
                         if drive_ready:
                             # Establish both firmware zero handshakes before any nonzero command.
-                            link.send_competition(pkt, 0., 0.)
+                            if usb_drive:
+                                link.send_keyboard(pkt)
+                            else:
+                                link.send_competition(pkt, 0., 0.)
                             self.camera_drive_ready = True
                         else:
                             if self.camera_arm_started is None:
                                 self.camera_arm_started = now
                             if now-self.camera_arm_started > 1.5:
-                                raise RuntimeError('AUTO mode acknowledgement timed out. Check radio permission and firmware.')
-                            link.request_competition_mode(pkt)
+                                raise RuntimeError(f'{"USB" if usb_drive else "AUTO"} mode acknowledgement timed out. '
+                                                   'Check radio permission and firmware.')
+                            if usb_drive:
+                                link.request_mode(pkt, 3)
+                            else:
+                                link.request_competition_mode(pkt)
                     elif self.camera_drive_ready:
                         if time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']:
                             raise RuntimeError('LiDAR scan expired while computing the mission command')
-                        link.send_competition(pkt, *command.wheels, boom=command.boom,
-                                              bucket=command.bucket, implements=command.implements)
+                        if self.cfg['open_space_mode']:
+                            from virtual_boundary import check_boundary
+                            check_boundary(tuple(self.camera_nav.ekf.state[:3]), *command.wheels,
+                                           self.camera_nav.measured_motion, self.cfg,
+                                           self.camera_nav.ekf.position_std)
+                        if usb_drive:
+                            # K frames use the operator-verified forward/steering polarity
+                            # and need neither a radio nor calibrated firmware AUTO.
+                            link.send_keyboard(pkt, *self.camera_speed.step(
+                                command.wheels, self.camera_nav.measured_motion, now))
+                        else:
+                            link.send_competition(pkt, *command.wheels, boom=command.boom,
+                                                  bucket=command.bucket, implements=command.implements)
                     else:
                         link.request_mode(pkt, 0)
                     if self.camera_active:
                         return {'state': mission.state, 'armed': False, 'ready': True, 'error': '',
-                                'mode_name': 'AUTO' if drive_ready else 'STOP', 'telemetry_fresh': True,
+                                'mode_name': ('KEYBOARD' if usb_drive else 'AUTO') if drive_ready else 'STOP', 'telemetry_fresh': True,
                                 'autonomy': dict(snapshot, active=False, notice=''),
                                 'camera_navigation': self._camera_status(now)}
                 except Exception as exc:
@@ -689,9 +782,7 @@ class RoverControl:
                                 link.request_mode(pkt, 0)
                         except (OSError, RuntimeError):
                             pass  # Firmware watchdogs remain the fallback.
-                    if self.camera_nav:
-                        self.camera_nav.close()
-                        self.camera_nav = None
+                    self._release_mission()
                     return {'state': 'STOPPING', 'armed': False, 'ready': False,
                             'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode] if pkt else 'UNKNOWN',
                             'telemetry_fresh': pkt is not None and 0 <= now-pkt.received <= .25,
@@ -844,6 +935,25 @@ class RoverControl:
             status['camera_navigation'] = self._camera_status(now)
             return status
 
+    def _release_mission(self):
+        """Shut mission devices down off the control loop; keep the video running.
+
+        Stopping the LiDAR takes over a second, longer than the ESP32 watchdog.
+        """
+        nav, self.camera_nav = self.camera_nav, None
+        if nav is None:
+            return
+        if self.preview_camera is None and hasattr(nav, 'detach_camera'):
+            self.preview_camera = nav.detach_camera()
+            self.preview_tags = (0., [])
+        def close():
+            nav.close()
+            thread = getattr(getattr(nav, 'lidar', None), 'thread', None)
+            if thread:
+                thread.join(timeout=5.)
+        self.closing = threading.Thread(target=close, daemon=True)
+        self.closing.start()
+
     def _camera_status(self, now):
         nav, mission = self.camera_nav, self.camera_mission
         camera = nav.camera if nav else self.preview_camera
@@ -854,6 +964,7 @@ class RoverControl:
                 'state': mission.state if self.camera_active else self.camera_notice or 'STOPPED',
                 'rounds': mission.rounds if mission else 0,
                 'round_limit': mission.round_limit if mission else None,
+                'route_progress': mission.route_progress if mission and hasattr(mission, 'route_progress') else None,
                 'stop_pending': self.camera_stop_requested,
                 'stop_confirmed_at': self.stop_confirmed_at,
                 'remaining_s': max(0., mission.deadline-now) if self.camera_active else None,
@@ -877,7 +988,7 @@ class RoverControl:
             if self.preview_camera is None:
                 try:
                     from config import load_config
-                    cfg=load_config(self.config_path)
+                    cfg=dict(load_config(self.config_path), **self.ports)
                     if cfg.get('camera')!='usb':return None
                     from camera_capture import NewestCamera
                     self.preview_camera=NewestCamera(device=cfg['camera_device'],width=640,height=480,
@@ -892,21 +1003,41 @@ class RoverControl:
             frame = preview.get()
             tag_ids = self.camera_setup.get('tag_ids', ())
             prior_stamp = self.preview_tags[0]
-        if frame is not None and frame[0] > prior_stamp and tag_ids:
+        if frame is not None and 0 <= time.monotonic()-frame[0] <= 1.0 and tag_ids:
             # Preview identification has no access to steering or pose state.
             # Run OpenCV outside the control loop lock.
             from apriltag_localizer import AprilTagDecoder
             import cv2
             try:
-                ids = sorted(AprilTagDecoder(tag_ids).detect(frame[1]))
+                detections = AprilTagDecoder(tag_ids).detect(frame[1])
+                ids = sorted(detections)
+                annotated=frame[1].copy()
+                if detections:
+                    for tag_id,corner in detections.items():
+                        points=corner.reshape(4,2).astype('int32')
+                        centre=tuple(int(v) for v in points.mean(axis=0))
+                        cv2.polylines(annotated,[points],True,(60,255,80),3,cv2.LINE_AA)
+                        cv2.putText(annotated,f'AprilTag {tag_id}',(centre[0]+6,centre[1]-8),
+                                    cv2.FONT_HERSHEY_SIMPLEX,.65,(15,20,15),4,cv2.LINE_AA)
+                        cv2.putText(annotated,f'AprilTag {tag_id}',(centre[0]+6,centre[1]-8),
+                                    cv2.FONT_HERSHEY_SIMPLEX,.65,(60,255,80),2,cv2.LINE_AA)
+                # Encode the same frame that was decoded. get_jpeg() may point
+                # at the preceding capture, which made detections appear in the
+                # status text while their boxes were missing from the video.
+                ok,encoded=cv2.imencode('.jpg',annotated,[int(cv2.IMWRITE_JPEG_QUALITY),82])
+                if ok:image=encoded.tobytes()
             except cv2.error:
                 ids = []
             with self.lock:
-                if self.preview_camera is preview and frame[0] > self.preview_tags[0]:
+                # Keep a recent positive detection through an occasional soft
+                # frame miss. _camera_status expires it after 0.75 seconds.
+                if self.preview_camera is preview and frame[0] > self.preview_tags[0] and ids:
                     self.preview_tags = frame[0], ids
         return image
 
     def close(self):
+        if self.closing:
+            self.closing.join(timeout=3.)
         if self.camera_nav:
             self.camera_nav.close()
             self.camera_nav=None

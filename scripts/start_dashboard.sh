@@ -6,8 +6,12 @@ CONFIG="${ROVER_CONFIG:-$ROOT_DIR/raspberry_pi/config.wheel-test.json}"
 EXPECTED_USB_ID="${ROVER_WHEEL_USB_ID:-usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0}"
 EXPECTED_USB="${ROVER_WHEEL_PORT:-/dev/serial/by-id/$EXPECTED_USB_ID}"
 EXPLICIT_WHEEL_PORT="${ROVER_WHEEL_PORT:-}"
-EFFORT="${ROVER_EFFORT:-255}"
+EFFORT="${ROVER_EFFORT:-200}"
 TURN_EFFORT="${ROVER_TURN_EFFORT:-$EFFORT}"
+auto_arm_args=()
+if [[ "${ROVER_AUTO_ARM:-0}" == 1 ]]; then
+  auto_arm_args+=(--auto-arm)
+fi
 
 log() { printf '[cat-rover-start] %s\n' "$*"; }
 
@@ -94,4 +98,5 @@ log "Starting disarmed dashboard at http://127.0.0.1:8080 (config: $CONFIG)"
 cd "$ROOT_DIR"
 exec "$PYTHON" -u "$ROOT_DIR/raspberry_pi/keyboard_drive.py" \
   --config "$CONFIG" --device "$wheel_port" \
-  --effort "$EFFORT" --turn-effort "$TURN_EFFORT" --arc-steering
+  --effort "$EFFORT" --turn-effort "$TURN_EFFORT" --arc-steering \
+  "${auto_arm_args[@]}"

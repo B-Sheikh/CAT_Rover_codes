@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 import math
 import tempfile
+import threading
 import time
 from pathlib import Path
 import sys
@@ -15,7 +16,7 @@ from autonomy_web import RoverControl
 from camera_mission import CameraMission, work_points
 from camera_navigation import CameraNavigation
 from keyboard_drive import KeyboardControl
-from config import load_config
+from config import load_config, camera_navigation_blockers
 from competition_navigation import CompetitionNavigator
 from competition_arena import TAG_LAYOUT, apply_survey, berm_bounds, validate_zones
 from ekf_localization import EncoderGyroEKF
@@ -74,6 +75,7 @@ class FakeNavigation:
         pass
 
     def align(self, pose, scan, heading, v, w):
+        self.ekf.state = (*self.ekf.state[:2], math.atan2(math.sin(heading), math.cos(heading)))
         return (0., 0.), 'ALIGNED'
 
     def station_clear(self, pose, goal):
@@ -81,19 +83,24 @@ class FakeNavigation:
 
 
 class CameraMissionTests(unittest.TestCase):
+    def test_full_mission_gate_reports_single_role_and_missing_camera_data(self):
+        cfg, _ = config()
+        cfg['controller_layout'] = 'single'
+        reasons = camera_navigation_blockers(cfg)
+        self.assertTrue(any('controller_layout is \'single\'' in reason for reason in reasons))
+        self.assertTrue(any('measurement_status' in reason for reason in reasons))
+        self.assertTrue(any('camera_calibration_path' in reason for reason in reasons))
+
     def packet(self, now, armed=False):
         return Telemetry(int(now*1000), 1, 2, 0, (0,)*4, (0,)*4, now,
                          implements_enabled=True, implements_armed=armed)
 
-    def test_four_surveys_resolve_two_points_and_must_agree(self):
-        cfg, offsets = config()
-        self.assertEqual(work_points(cfg, offsets), {'excavation': (8., 3.), 'drop': (1., .75)})
-        offsets['1']['drop'][0] += .2
-        with self.assertRaisesRegex(ValueError, 'must agree'):
-            work_points(cfg, offsets)
-        del offsets['0']
-        with self.assertRaisesRegex(ValueError, 'all four'):
-            work_points(cfg, offsets)
+    def test_two_tags_select_fixed_work_points(self):
+        cfg, _ = config()
+        self.assertEqual(work_points(cfg), {'excavation': (8., 2.5), 'drop': (1., 1.)})
+        cfg['assumed_samples']['tag_map'] = cfg['assumed_samples']['tag_map'][:1]
+        with self.assertRaisesRegex(ValueError, 'exactly AprilTags 0 and 1'):
+            work_points(cfg)
 
     def test_competition_zones_and_discharge_target(self):
         cfg, offsets = config()
@@ -102,11 +109,8 @@ class CameraMissionTests(unittest.TestCase):
         self.assertEqual(berm_bounds(cfg), {'x_min': .375, 'x_max': 1.625, 'y_min': .30, 'y_max': 1.20})
         cfg['competition_dump_offset_m'] = [1.1, 0.]
         with self.assertRaisesRegex(ValueError, 'outside the berm'):
-            CameraMission(cfg, offsets, 0.)
-        for measurement in offsets.values():
-            measurement['drop'][1] -= 1.
-        with self.assertRaisesRegex(ValueError, 'outside its assigned zone'):
-            work_points(cfg, offsets)
+            CameraMission(cfg, 0.)
+        self.assertEqual(work_points(cfg)['excavation'], (8., 2.5))
 
     def test_survey_rejects_markers_outside_the_two_start_walls(self):
         cfg, _ = config()
@@ -122,7 +126,7 @@ class CameraMissionTests(unittest.TestCase):
 
     def test_two_rounds_finish_exactly_at_round_limit(self):
         cfg, offsets = config()
-        mission = CameraMission(cfg, offsets, 0., round_limit=2)
+        mission = CameraMission(cfg, 0., round_limit=2)
         nav = FakeNavigation()
         self.assertEqual(mission.tick(nav, self.packet(0), 0, drive_ready=False).wheels, (0., 0.))
         nav.observation = 'LOCALIZED_STOPPED'
@@ -162,12 +166,12 @@ class CameraMissionTests(unittest.TestCase):
         for kwargs in ({'round_limit': 0}, {'round_limit': 1.5}, {'duration_s': float('nan')},
                        {'duration_s': cfg['competition_run_limit_s'] + 1}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                CameraMission(cfg, offsets, 10., **kwargs)
-        mission = CameraMission(cfg, offsets, 10., round_limit=3, duration_s=5)
+                CameraMission(cfg, 10., **kwargs)
+        mission = CameraMission(cfg, 10., round_limit=3, duration_s=5)
         nav = FakeNavigation()
         nav.observation = 'LOCALIZED_STOPPED'
         mission.tick(nav, self.packet(14.), 14., drive_ready=False)
-        self.assertEqual(mission.tick(nav, self.packet(14.9), 14.9, drive_ready=True).wheels, (.12, .12))
+        self.assertEqual(mission.tick(nav, self.packet(14.9), 14.9, drive_ready=True).wheels, (0., 0.))
         command = mission.tick(nav, self.packet(15.), 15., drive_ready=True)
         self.assertTrue(mission.finished)
         self.assertEqual(mission.state, 'TIME_LIMIT_REACHED')
@@ -177,10 +181,14 @@ class CameraMissionTests(unittest.TestCase):
 
     def test_cannot_work_while_moving_or_on_lost_clearance(self):
         cfg, offsets = config()
-        mission = CameraMission(cfg, offsets, 0.)
+        mission = CameraMission(cfg, 0.)
         nav = FakeNavigation()
         nav.observation = 'LOCALIZED_STOPPED'
         mission.tick(nav, self.packet(0.), 0., drive_ready=False)
+        for i in range(13):
+            t = .1 + i*.05
+            mission.tick(nav, self.packet(t), t, drive_ready=True)
+        self.assertFalse(mission.startup_spin)
         nav.ekf.state = (*mission.goal, 0.)
         nav.stationary = False
         for now in (.2, .8):
@@ -259,14 +267,37 @@ class CameraMissionTests(unittest.TestCase):
             now = time.monotonic()
             packet = self.packet(now)
             self.assertEqual(control.tick(link, packet, now)['state'], 'ARMING')
-            self.assertEqual(control.tick(link, packet, now)['state'], 'EXCAVATION_FOLLOW')
+            self.assertEqual(control.tick(link, packet, now)['state'], 'TRAVEL_EXCAVATION_FOLLOW')
             self.assertEqual(link.commands, [(0., 0.), (.12, .12)])
             control.accept({'op': 'camera_stop', 'session': 'browser', 'seq': 2, 'stamp': None})
             camera = control.tick(link, packet, time.monotonic())['camera_navigation']
             self.assertFalse(camera['active'])
             self.assertTrue(camera['stop_pending'])
             self.assertEqual(link.commands[-1], 0)
+            control.closing.join(2.)
             self.assertTrue(nav.closed)
+
+    def test_slow_mission_shutdown_does_not_block_stop_or_drop_the_video(self):
+        cfg, _ = config()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'config.json'
+            path.write_text(json.dumps(cfg))
+            control = RoverControl(KeyboardControl(), path)
+            release = threading.Event()
+            self.addCleanup(control.close)
+            self.addCleanup(release.set)
+            camera = SimpleNamespace(error=None, close=lambda: None)
+            control.camera_nav = SimpleNamespace(close=lambda: release.wait(5.), detach_camera=lambda: camera)
+            control.camera_active = True
+            now = time.monotonic()
+            packet = self.packet(now, armed=False)
+            link = SimpleNamespace(stop_all=lambda: None, request_mode=lambda *_: None)
+            control.accept({'op': 'camera_teleop', 'session': 'browser', 'seq': 1, 'stamp': now})
+            control.tick(link, packet, now)
+            self.assertLess(time.monotonic() - now, .2)
+            self.assertIs(control.preview_camera, camera)
+            with self.assertRaisesRegex(ValueError, 'shutting down'):
+                control.accept({'op': 'camera_start', 'session': 'browser', 'seq': 2, 'stamp': time.monotonic()})
 
     def test_teleop_requires_both_fresh_stop_acknowledgements_and_explicit_arm(self):
         cfg, _ = config()

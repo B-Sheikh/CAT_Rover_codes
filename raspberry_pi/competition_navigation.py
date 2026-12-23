@@ -17,6 +17,7 @@ class ArenaObstacleMapper:
             self.grid.origin=0.
         self.kinds={};self.clear_evidence=defaultdict(int);self.swath_evidence=defaultdict(int);self.wall_exclusion_m=max(.10,cfg['margin_m']);self.latest_scan=None
         self.last_scan_received=None
+        self.open_space=bool(cfg.get('open_space_mode'));self.last_hit={}
         self.arena_cells = None
         if cfg.get('competition_mode'):
             # Rulebook start zone is known empty at run start; all other cells stay unknown.
@@ -35,12 +36,15 @@ class ArenaObstacleMapper:
             self.grid.free[:] = (self.arena_cells
                                  & ((lower >= y0) & (upper <= y1))[:, None]
                                  & ((lower >= x0) & (upper <= x1))[None, :])
+            if self.open_space:
+                # Operator-cleared open ground: free until the LiDAR sees something.
+                self.grid.free[:] = self.arena_cells
             self.grid.inflate()
 
     def update(self,ekf,scan):
         if scan.received==self.last_scan_received:return []
         self.last_scan_received=scan.received
-        world_returns=[]
+        world_returns=[];outside=[]
         pitched = self.cfg['lidar_mode'] == 'pitched'
         pitch = math.radians(self.cfg['assumed_samples']['lidar_pitch_deg']) if pitched else 0.
         mount_x = self.cfg['lidar_x_m']
@@ -65,6 +69,12 @@ class ArenaObstacleMapper:
             px, py = mount_x + forward, point[1]
             wx = x + co * px - si * py
             wy = y + si * px + co * py
+            if self.open_space:
+                # There are no walls. Keep every return for the live collision check,
+                # including people and tag stands beside the virtual boundary.
+                (world_returns if self.grid.inside(self.grid.cell(wx, wy))
+                 and self.arena_cells[self.grid.cell(wx, wy)[::-1]] else outside).append((wx, wy, (forward, py)))
+                continue
             # Arena perimeter returns are never obstacles, landmarks, or free-space evidence.
             if not (0.<=wx<=self.cfg['arena_width_m'] and 0.<=wy<=self.cfg['arena_height_m']):continue
             if min(wx,wy,self.cfg['arena_width_m']-wx,self.cfg['arena_height_m']-wy)<self.wall_exclusion_m:continue
@@ -141,6 +151,20 @@ class ArenaObstacleMapper:
             return classified
         else:
             self.grid.update(latest,scan)
+            if self.open_space:
+                # With no background, rays never see through a place that was vacated.
+                # Forget hits unseen for 10 s; the live check above still applies.
+                for wx,wy,_ in world_returns:self.last_hit[self.grid.cell(wx,wy)]=scan.received
+                for cell in [c for c,t in self.last_hit.items() if scan.received-t>10.]:
+                    del self.last_hit[cell]
+                    self.grid.occupied[cell[1],cell[0]]=False
+                    self.grid.hit_bounds[cell[1],cell[0]]=math.nan
+                self.grid.occupied[~self.arena_cells]=True
+                self.grid.free[~self.arena_cells]=False
+                self.grid.free[self.arena_cells]=True
+                self.grid.inflate()
+                scan=replace(scan,points=scan.points+tuple(
+                    (co*(wx-latest[0])+si*(wy-latest[1]),-si*(wx-latest[0])+co*(wy-latest[1])) for wx,wy,_ in outside))
             self.latest_scan=scan
             return []
 
@@ -206,7 +230,7 @@ class CompetitionNavigator:
             self.last_plan = -math.inf
         self.goal=new_goal
         current=tuple(pose.state[:3]);x0,x1=current[0],self.goal[0]
-        if self.cfg['lidar_mode']=='level' and min(x0,x1)<7.5 and max(x0,x1)>2.0:
+        if not self.mapper.open_space and self.cfg['lidar_mode']=='level' and min(x0,x1)<7.5 and max(x0,x1)>2.0:
             return (0.,0.),'CRATER_TRAVERSAL_BLOCKED'
         if now-self.last_plan>=.5:
             self.path=self.mapper.grid.plan(current,self.goal[:2]);self.last_plan=now
