@@ -1,16 +1,20 @@
 """LiDAR-only localization, waypoint planning and bounded USB PWM control.
 
 Uses the commissioned keyboard wheel directions; encoder counts are ignored.
-Local scan registration has no loop closure or recovery after lost tracking.
+Scan registration tracks motion; a map of static landmarks, each kept where it was
+first seen, removes the error that registration alone would accumulate.
 """
 import math
 from collections import deque
+from dataclasses import replace
 
 from checkpoint_mapping import match_scan
 from lidar import scan_usable
 from navigation import Grid, collision_free, wrap
+from wheel_speed import WheelSpeedPwm
 from motion_control import SmoothFollower, remaining_path, observed_path_clear, soften_path
 from protocol import delta32
+from static_map import StaticMap
 
 
 class ScanTrackingError(RuntimeError):
@@ -39,6 +43,45 @@ class LidarOdometry:
         self.match = None
         self.recovery_samples=[]
         self.recovery_stamp=None
+        self.landmarks = StaticMap()
+
+    def deskew(self, scan):
+        """Refer every return to the revolution start, using the last measured motion."""
+        if len(scan.return_times) != len(scan.points) or not (abs(self.v) > .02 or abs(self.w) > .02):
+            return scan
+        import numpy as np
+        points = np.asarray(scan.points, float)
+        dt = np.asarray(scan.return_times, float) - scan.received
+        turn, travel = self.w * dt, self.v * dt
+        co, si = np.cos(turn), np.sin(turn)
+        x = travel * np.cos(turn / 2) + co * points[:, 0] - si * points[:, 1]
+        y = travel * np.sin(turn / 2) + si * points[:, 0] + co * points[:, 1]
+        return replace(scan, points=tuple(zip(x.tolist(), y.tolist())), return_times=())
+
+    def track_landmarks(self, scan, prediction):
+        """Pose against where each static landmark was first seen, or None if unsure."""
+        import numpy as np
+        spread = np.diag((.05**2, .05**2, .05**2))
+        match = self.landmarks.match(scan.points, prediction, spread)
+        if match is None:
+            return None
+        noise = match['noise']
+        # A corridor or a lone object leaves a direction open: use scan registration.
+        if np.linalg.eigvalsh(noise[:2, :2])[-1] > .02**2 or noise[2, 2] > .015**2:
+            return None
+        offset = np.subtract(match['pose'], prediction)
+        offset[2] = wrap(offset[2])
+        step = spread @ np.linalg.inv(spread + noise) @ offset
+        if math.hypot(*step[:2]) > .12 or abs(step[2]) > math.radians(8):
+            return None
+        return (tuple(float(a+b) for a, b in zip(prediction[:2], step)) + (wrap(float(prediction[2]+step[2])),),
+                {'rmse_m': match['rms_m'], 'overlap': match['inliers'] / len(self.landmarks._thin(scan.points)),
+                 'translation_correction_m': float(math.hypot(*step[:2])), 'yaw_correction_rad': float(abs(step[2]))})
+
+    def remember(self, scan, pose, tracked):
+        # Never let a pose that disagrees with known landmarks redraw them.
+        if tracked or not self.landmarks.overlaps(scan.points, pose):
+            self.landmarks.add(scan.points, pose, stamp=scan.received)
 
     def recover_stopped(self,scan,now):
         """Require three fresh, stable matches to the retained trusted reference.
@@ -91,15 +134,19 @@ class LidarOdometry:
                           wrap(old[2] + self.w * dt))
             # Keep a fixed scan reference while near the same location. Chaining
             # every noisy revolution into the next makes stationary error drift.
-            try:
-                pose, match = register_scan(self.reference_scan, scan, self.reference_pose, prediction)
-            except ScanTrackingError:
-                if self.reference_scan is self.previous:raise
-                # A moved implement or changing view can invalidate an older
-                # keyframe while successive trusted scans still overlap. The
-                # same ICP acceptance and motion bounds apply to this fallback.
-                pose,match=register_scan(self.previous,scan,old,prediction)
-                refreshed_reference=True
+            tracked = self.track_landmarks(scan, prediction)
+            if tracked is not None:
+                pose, match = tracked
+            else:
+                try:
+                    pose, match = register_scan(self.reference_scan, scan, self.reference_pose, prediction)
+                except ScanTrackingError:
+                    if self.reference_scan is self.previous:raise
+                    # A moved implement or changing view can invalidate an older
+                    # keyframe while successive trusted scans still overlap. The
+                    # same ICP acceptance and motion bounds apply to this fallback.
+                    pose,match=register_scan(self.previous,scan,old,prediction)
+                    refreshed_reference=True
             distance = math.dist(pose[:2], old[:2])
             yaw = wrap(pose[2] - old[2])
             if (distance > self.cfg['max_wheel_mps'] * dt + .015
@@ -111,10 +158,12 @@ class LidarOdometry:
             self.speed = distance / dt
             self.w = yaw / dt
             self.pose, self.match = pose, match
+            self.remember(scan, pose, tracked is not None)
         else:
             # Test observability before allowing the first nonzero command.
             _, self.match = register_scan(scan, scan, self.pose, self.pose)
             self.speed = 0.
+            self.remember(scan, self.pose, False)
         self.previous = scan
         if (self.reference_scan is None or refreshed_reference
                 or math.dist(self.pose[:2], self.reference_pose[:2]) >= .10
@@ -163,6 +212,13 @@ class LidarMission:
         self.avoid_turn = 0
         self.reverse_recovery_origin = None
         self.travelled_poses = deque(maxlen=6000)
+        self.speed_control = WheelSpeedPwm(cfg, 'LiDAR scans') if cfg.get('lidar_speed_control') else None
+
+    def motor_pwm(self, left, right, now):
+        """Wheel power for a checked speed, raised until the LiDAR measures that speed."""
+        if self.speed_control is None:
+            return wheel_pwm(left, right, self.cfg)
+        return self.speed_control.step((left, right), (self.odom.v, self.odom.w), now)
 
     def plan_to_goal(self, goal):
         goal=tuple(goal)
@@ -179,22 +235,37 @@ class LidarMission:
             self.route_history.appendleft(list(self.path))
         # Try the measured return corridor before the time-bounded lattice
         # search, so a known return does not repeatedly consume the scan budget.
+        known=None
         if self.cfg.get('navigation_allow_reverse',False) and len(self.travelled_poses)>2:
             trail=list(self.travelled_poses)
             index=min(range(len(trail)),key=lambda i:math.dist(trail[i][:2],goal))
             if math.dist(trail[index][:2],goal)<=self.cfg['goal_tolerance_m'] and index<len(trail)-2:
                 retrace=[tuple(self.odom.pose[:2])]
-                for pose in reversed(trail[index:]):
-                    if math.dist(retrace[-1],pose[:2])>=.10:retrace.append(tuple(pose[:2]))
+                # Jump to the earliest visit of each place. Following the trail
+                # literally would repeat every back-and-forth move, and retracing
+                # adds more of them, so the rover could shuttle in place forever.
+                last=len(trail)-1
+                while last>index:
+                    last=next(i for i in range(index,last+1)
+                              if i==last or math.dist(trail[i][:2],trail[last][:2])<.12)
+                    if math.dist(retrace[-1],trail[last][:2])>=.10:retrace.append(tuple(trail[last][:2]))
+                    last-=1
                 if math.dist(retrace[-1],goal)>1e-6:retrace.append(goal)
                 if observed_path_clear(self.odom.pose,retrace,self.grid):
-                    self.path=retrace
-                    self.path_goal=goal
-                    self.route_reason='VALIDATED_TRAVELLED_ROUTE'
-                    return retrace
-        candidate=self.grid.plan(self.odom.pose,goal)
-        self.route_reason=getattr(self.grid,'plan_reason','ROUTE_READY' if candidate else 'NO_OBSERVED_ROUTE')
+                    known=retrace
         def length(path):return sum(math.dist(a,b) for a,b in zip(path,path[1:]))
+        def use_known():
+            self.path=known
+            self.path_goal=goal
+            self.route_reason='VALIDATED_TRAVELLED_ROUTE'
+            return known
+        # A known return that is nearly direct needs no search. A roundabout one
+        # is only a fallback for when no shorter route is found.
+        if known and length(known)<=1.3*math.dist(self.odom.pose[:2],goal)+.10:return use_known()
+        candidate=self.grid.plan(self.odom.pose,goal)
+        if known and (not candidate or math.dist(candidate[-1],goal)>self.cfg['goal_tolerance_m']
+                      or length(candidate)>length(known)):return use_known()
+        self.route_reason=getattr(self.grid,'plan_reason','ROUTE_READY' if candidate else 'NO_OBSERVED_ROUTE')
         for previous in self.route_history:
             trimmed=remaining_path(self.odom.pose,previous,self.grid.res)
             # Keep a stable route through small replanning changes. Prefer a new
@@ -223,6 +294,10 @@ class LidarMission:
             self.state = 'COMPLETE' if self.complete else 'WAYPOINT_REACHED'
 
     def step(self, scan, now, drive=False):
+        if self.odom.previous is not None and scan.received == self.odom.previous.received:
+            scan = self.odom.previous
+        else:
+            scan = self.odom.deskew(scan)
         changed = self.odom.update(scan, now)
         if changed:
             self.grid.update(self.odom.pose, scan)
@@ -350,7 +425,7 @@ class LidarMission:
         self.motion.commit(left, right, self.cfg)
         self.state = ('TURN_IN_PLACE' if abs(left+right)<1e-9 and abs(right-left)>1e-6 else
                       'REVERSE_CLEARANCE' if recovering else 'AVOID_OBSTACLE' if avoiding else 'FOLLOW' if self.path else 'NO_PATH')
-        return wheel_pwm(left, right, self.cfg)
+        return self.motor_pwm(left, right, now)
 
 
 class UsbDrive:

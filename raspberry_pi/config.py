@@ -223,8 +223,12 @@ def validate(c):
         if not (x0<x1 and y0<y1 and max(abs(x0),abs(x1))<=c['body_length_m']/2+.02
                 and max(abs(y0),abs(y1))<=c['body_width_m']/2+.02):
             raise ValueError('Frame masks must stay within 2 cm of the configured chassis')
-    if not 0 < c['cruise_mps'] <= c['max_wheel_mps'] <= 0.30:
-        raise ValueError('Require cruise <= max wheel <= firmware limit 0.30 m/s')
+    # Firmware AUTO is limited to 0.30 m/s. USB PWM drive is measured and limited on the Pi.
+    fastest = 0.30 if c['camera_drive'] == 'firmware_auto' else 0.45
+    if not 0 < c['cruise_mps'] <= c['max_wheel_mps'] <= fastest:
+        raise ValueError(f'Require cruise <= max wheel <= {fastest:.2f} m/s for {c["camera_drive"]}')
+    if not isinstance(c['lidar_speed_control'], bool):
+        raise ValueError('lidar_speed_control must be boolean')
     if not 0 <= c['navigation_min_inner_ratio'] <= .8:
         raise ValueError('Inside wheel ratio must be 0..0.8')
     if not 1. <= c['navigation_speed_reserve'] <= 2.:

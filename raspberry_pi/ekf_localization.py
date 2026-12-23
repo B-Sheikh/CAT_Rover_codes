@@ -112,6 +112,19 @@ class EncoderGyroEKF:
             raise ValueError('Landmark observation must be finite with positive uncertainty')
         return self._correct(stamp, (tuple(landmark), tuple(seen)), tuple(std))
 
+    def correct_scan(self, stamp, pose, noise, anchor):
+        """Fuse a pose measured against the static LiDAR map.
+
+        noise is the 3x3 scan-matching covariance. anchor is the (position, yaw)
+        variance of the map itself: matching the same landmarks again can never
+        make the pose more certain than they were when placed."""
+        rows = tuple(tuple(float(v) + (anchor[0] if r == c < 2 else anchor[1] if r == c else 0.)
+                           for c, v in enumerate(row)) for r, row in enumerate(noise))
+        values = (*pose, *anchor, *(v for row in rows for v in row))
+        if len(pose) != 3 or len(rows) != 3 or any(not math.isfinite(v) for v in values):
+            raise ValueError('Scan fix must be finite')
+        return self._correct(stamp, tuple(pose), (*rows, tuple(anchor)))
+
     def _correct(self, stamp, pose, std):
         if not self.events or stamp<self.events[0][0] or stamp>self.stamp:
             self.rejected_tags+=1;return False
@@ -175,7 +188,8 @@ class EncoderGyroEKF:
     def _measurement_update(self,x,p,pose,std):
         if len(std)==2:return self._landmark_update(x,p,pose,std)
         residual=[pose[0]-x[0],pose[1]-x[1],wrap(pose[2]-x[2])]
-        innovation=[[p[r][c]+(std[r]**2 if r==c else 0) for c in range(3)] for r in range(3)]
+        scan=len(std)==4
+        innovation=[[p[r][c]+(std[r][c] if scan else std[r]**2 if r==c else 0) for c in range(3)] for r in range(3)]
         inv=_inverse3(innovation)
         mahal=sum(residual[r]*inv[r][c]*residual[c] for r in range(3) for c in range(3))
         if mahal>self.tag_gate:return None
@@ -184,6 +198,9 @@ class EncoderGyroEKF:
         for r in range(4):updated[r]+=sum(k[r][c]*residual[c] for c in range(3))
         updated[2]=wrap(updated[2]);old_p=p
         new_p=[[old_p[r][c]-sum(k[r][j]*old_p[j][c] for j in range(3)) for c in range(4)] for r in range(4)]
+        if scan:
+            for i,floor in enumerate((std[3][0],std[3][0],std[3][1])):
+                new_p[i][i]+=max(0.,min(old_p[i][i],floor)-new_p[i][i])
         return updated,new_p
 
     def _state_at(self, idx):
@@ -223,3 +240,22 @@ class EncoderGyroEKF:
             raise ValueError('Pose timestamp is outside retained EKF history')
         events=list(self.events);idx=max(i for i,e in enumerate(events) if e[0]<=stamp)
         return tuple(self._state_at(idx)[0][:3])
+
+    def trajectory(self):
+        """Every retained time and pose, replayed once, for undoing scan motion."""
+        times, poses = [], []
+        x = p = None
+        for stamp, kind, data in self.events:
+            if kind == 'predict':
+                self._apply_prediction(x, p, data)
+            else:
+                x, p = list(data[0]), [row[:] for row in data[1]]
+            times.append(stamp)
+            poses.append(tuple(x[:3]))
+        return times, poses
+
+    def snapshot_at(self, stamp):
+        """Exact retained time at or before stamp, with its pose and 3x3 covariance."""
+        index = max((i for i, event in enumerate(self.events) if event[0] <= stamp), default=0)
+        x, p = self._state_at(index)
+        return self.events[index][0], tuple(x[:3]), [row[:3] for row in p[:3]]

@@ -52,6 +52,8 @@ class LidarNavigationTests(unittest.TestCase):
         self.assertIs(odom.reference_scan,current)
         previous=odom.previous;pose=odom.pose
         failed=scene_scan((0,0,0),odom.cfg,.3,[])
+        # Without established landmarks, failed scan registration must stop tracking.
+        odom.landmarks=type(odom.landmarks)()
         with patch('lidar_navigation.register_scan',side_effect=ScanTrackingError('no trusted match')):
             with self.assertRaises(ScanTrackingError):odom.update(failed,.3)
         self.assertIs(odom.previous,previous)

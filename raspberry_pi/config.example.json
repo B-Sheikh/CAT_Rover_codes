@@ -64,6 +64,7 @@
   "camera_fx_px": 550.0,
   "require_red_at_goal": false,
   "lidar_drive_max_pwm": 64,
+  "lidar_speed_control": false,
   "lidar_self_mask_enabled": false,
   "lidar_rectangular_footprint": true,
   "lidar_tracking_max_gap_s": 0.6,

@@ -10,10 +10,11 @@ from competition_navigation import CompetitionNavigator
 from ekf_localization import EncoderGyroEKF
 from localization_manager import LocalizationManager
 from protocol import delta32
+from static_map import LidarDriftCorrector
 
 
 class CameraNavigation:
-    """Camera tags anchor arena pose; encoders/gyro propagate between tags."""
+    """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
     def __init__(self, cfg):
         from camera_capture import NewestCamera, load_calibration
         from lidar import Lidar
@@ -30,6 +31,8 @@ class CameraNavigation:
             samples['tag_size_m'], samples['tag_map'], samples['camera_mount'],
             samples['camera_extrinsics'], max_range_m=samples['tag_max_range_m'])
         self.navigator = CompetitionNavigator(cfg)
+        # A nose-down LiDAR sweeps bare ground, which has no fixed landmarks.
+        self.drift = LidarDriftCorrector(cfg) if cfg['lidar_mode'] == 'level' else None
         self.lidar = Lidar(cfg)
         try:
             self.camera = NewestCamera(device=cfg['camera_device'],
@@ -201,6 +204,8 @@ class CameraNavigation:
             if now - self.started_at > self.localization.lock_timeout:
                 raise RuntimeError('No stable AprilTag lock in the surveyed start area')
             return 'WAIT_TAG_LOCK'
+        if self.drift is not None:
+            self.drift.update(self.ekf, scan)
         limit = self.cfg['camera_position_std_limit_m']
         if self.ekf.position_std > limit:
             raise RuntimeError(f'Fused pose uncertainty exceeded {limit:g} m')

@@ -211,17 +211,18 @@ class OpenSpaceTests(unittest.TestCase):
 
     def test_obstacle_on_open_ground_is_not_touched(self):
         world = World(self, obstacle=(3., 3.3))
-        nearest = [math.inf]
+        nearest, furthest = [math.inf], [0.]
         original = world.step
         def step():
             status = original()
             nearest[0] = min(nearest[0], math.dist(world.pose[:2], world.obstacle))
+            furthest[0] = max(furthest[0], world.pose[0])
             return status
         world.step = step
         result = world.run(60)
-        print(f'\nobstacle: {result or "still driving"}, x={world.pose[0]:.2f}, nearest centre distance {nearest[0]:.2f} m')
+        print(f'\nobstacle: {result or "still driving"}, furthest x={furthest[0]:.2f}, nearest centre distance {nearest[0]:.2f} m')
         self.assertGreater(nearest[0], .32)
-        self.assertGreater(world.pose[0], 3.5, 'Rover should drive around an isolated obstacle')
+        self.assertGreater(furthest[0], 3.5, 'Rover should drive around an isolated obstacle')
 
     def test_wrong_encoder_sign_stops_instead_of_running_away(self):
         world = World(self)

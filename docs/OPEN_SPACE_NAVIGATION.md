@@ -2,7 +2,8 @@
 
 `open_space_mode: true` in `config.dual.json` fences the rover inside
 `arena_width_m` x `arena_height_m` in software. No walls are needed. AprilTags,
-wheel encoders and the gyro give the position; the LiDAR only looks for obstacles.
+wheel encoders and the gyro give the position, and static objects seen by the LiDAR
+remove the drift between tags.
 The rover stops if its body, plus the current position uncertainty, would leave
 the area. **The fence works only during the Full autonomy mission, not in keyboard
 driving.** Keep the motor power cutoff in someone's hand.
@@ -33,10 +34,29 @@ level LiDAR cannot see holes or objects below its beam.
 These never move a motor. Then open Full autonomy, check the survey values and start.
 `camera_latency_s` 0.08 and the PWM limits 60..170 are starting estimates.
 
+## Drift correction
+
+Obstacles must not move during a run. `static_map.py` records where each object was
+first seen, while the tags are in view, and matches every later scan to it. A known
+object keeps its first position, so error cannot build up while objects stay in range.
+Obstacles seen in three scans stay on the map for the whole mission. The LiDAR tab uses
+the same map relative to its start position; it does not use the tags.
+
+It needs something to see: about two or more objects within 6 m, taller than the LiDAR
+beam. On completely empty ground it cannot help and only tags, encoders and gyro remain.
+
+## Speed
+
+`cruise_mps` 0.30 and `max_wheel_mps` 0.40 need `camera_drive: usb_pwm`. Power is raised
+up to `camera_drive_max_pwm` until the measured speed matches. In the LiDAR tab
+`lidar_speed_control: true` does the same from scan motion. For a first run on new ground
+use `cruise_mps` 0.15. Stopping distance at 0.30 m/s is about 0.35 m by the configured
+braking values; measure it on the rover.
+
 ## Limits
 
-Tags are usable to about 3-4 m. Beyond that the rover relies on encoders and gyro, so
-error grows until it returns. In simulation with wheel slip the worst error was below 0.3 m;
+Tags are usable to about 3-4 m. Beyond that, with no objects in LiDAR range, error grows
+until the rover returns. In simulation with wheel slip the worst error was below 0.3 m;
 real ground may be worse. The mission stops when estimated uncertainty exceeds 0.45 m.
 
 ## Excavator board does not accept commands

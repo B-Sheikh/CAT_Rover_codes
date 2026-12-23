@@ -1,4 +1,4 @@
-"""Wheel speed to USB PWM, using the role-2 encoders to overcome static friction."""
+"""Wheel speed to USB PWM, using measured speed to overcome static friction."""
 import math
 
 
@@ -6,13 +6,15 @@ class WheelSpeedPwm:
     """Open-loop estimate plus an encoder integral for each side of the rover.
 
     A fixed speed-to-PWM scale gives about 30/255 at cruise, too little to start
-    a loaded rover. The integral raises PWM until the encoders show the speed.
+    a loaded rover. The integral raises PWM until the encoders (AprilTag mission)
+    or LiDAR scan matching (LiDAR mode) show the speed.
     """
     INTEGRAL_GAIN = 400.  # PWM per (m/s error) per second
     STALL_S = 2.
     REVERSED_S = .6
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, sensor='encoders'):
+        self.sensor = sensor
         self.track = cfg['track_width_m']
         self.max_speed = cfg['max_wheel_mps']
         self.floor = cfg['camera_drive_min_pwm']
@@ -45,10 +47,12 @@ class WheelSpeedPwm:
             base = self.floor + (self.ceiling - self.floor) * .35 * abs(target) / self.max_speed
             self.integral[side] += self.INTEGRAL_GAIN * (abs(target) - along) * dt
             self.integral[side] = max(-base, min(self.ceiling - base, self.integral[side]))
-            self._watch(self.stalled, side, abs(along) < .01, self.STALL_S, now,
-                        'encoders show no movement. Check motor power, encoder wiring and wheel power limits')
+            # The inside wheel of an arc may be asked to creep too slowly to break friction.
+            self._watch(self.stalled, side, abs(target) > .03 and abs(along) < .01, self.STALL_S, now,
+                        f'{self.sensor} show no movement. Check motor power, {"encoder wiring" if self.sensor == "encoders" else "traction"} and wheel power limits')
             self._watch(self.reversed, side, along < -.03, self.REVERSED_S, now,
-                        'encoders count backwards. Run scripts/commission.py encoders')
+                        ('encoders count backwards. Run scripts/commission.py encoders' if self.sensor == 'encoders'
+                         else f'{self.sensor} show backwards movement. Check motor direction'))
             output.append(int(direction * round(base + self.integral[side])))
         return tuple(output)
 

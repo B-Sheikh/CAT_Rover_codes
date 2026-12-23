@@ -237,6 +237,8 @@ class CameraMissionTests(unittest.TestCase):
     def test_dashboard_stop_sends_stop_before_camera_cleanup(self):
         cfg, offsets = config()
         cfg['competition_tag_offsets'] = offsets
+        # This covers firmware AUTO, which has a lower speed limit than USB PWM drive.
+        cfg.update(camera_drive='firmware_auto', max_wheel_mps=.25, cruise_mps=.12)
         nav = FakeNavigation()
         nav.observation = 'LOCALIZED_STOPPED'
         with tempfile.TemporaryDirectory() as temporary:
