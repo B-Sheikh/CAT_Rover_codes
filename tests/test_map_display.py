@@ -100,7 +100,8 @@ class DisplayTests(unittest.TestCase):
                 reject.clear()
                 raise RuntimeError('Noisy registration rejected')
             return original(*args)
-        with patch('lidar.Lidar',return_value=sensor), patch('lidar_navigation.match_scan',side_effect=match):
+        with patch('lidar.Lidar',return_value=sensor), patch('lidar_navigation.match_scan',side_effect=match), \
+                patch('static_map.StaticMap.match',return_value=None):  # neither tracker accepts the scan
             worker=MappingWorker(config)
             try:
                 first=wait_snapshot(worker,lambda s:s.get('ready'))
