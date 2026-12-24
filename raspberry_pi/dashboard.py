@@ -61,7 +61,7 @@ class Dashboard:
                         if not 0 < length <= 4096:
                             raise ValueError('Invalid input size')
                         data = json.loads(self.rfile.read(length))
-                        if length > 512 and (not isinstance(data, dict) or data.get('op') != 'camera_start'):
+                        if length > 512 and (not isinstance(data, dict) or data.get('op') not in ('camera_start', 'camera_calibrate')):
                             raise ValueError('Invalid input size')
                         input_handler(data)
                     except (ValueError,TypeError,KeyError) as exc:

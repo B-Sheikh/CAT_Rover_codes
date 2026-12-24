@@ -126,6 +126,18 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
   <button id="camera-start" type="submit" disabled>Start zone tour</button>
 </div>
 </form>
+<details id="camera-calibration">
+  <summary>Camera calibration</summary>
+  <ol>
+    <li>Place the rover 1.5–2.5 m from the tags, with at least one tag in the camera picture. Leave clear floor around it.</li>
+    <li>Check the tag values above, tick "I measured the arena boundaries and AprilTag positions", then press <b>Calibrate camera</b>. This also arms the keyboard; it never moves the rover by itself.</li>
+    <li>Tap the keys to make short moves, then wait about a second for "Recorded". Drive forward and back, and turn both ways, keeping a tag in view at most stops. Ten or more stops are needed.</li>
+  </ol>
+  <label><input id="calibration-verified" type="checkbox" style="width:auto"> The arena is flat and empty, the rover size in the configuration is measured, W drives forward, and someone holds the motor power cutoff</label>
+  <div class="auto-actions"><button id="calibration-start" type="button">Calibrate camera</button>
+  <button id="calibration-stop" type="button" hidden>Cancel calibration</button></div>
+  <p id="calibration-state" role="status" aria-live="polite"></p>
+</details>
 <p id="camera-error" role="alert"></p>
 <div class="auto-actions">
   <button id="camera-stop" type="button">Force stop</button>
@@ -147,7 +159,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 const token='__TOKEN__', serverId='__SERVER_ID__', session=crypto.randomUUID(), held=new Set();
 let seq=0, stamp=null, localArmed=false, inFlight=false, pollBusy=false, status=null, startupClaimed=false;
 let activeTab='keyboard', autoBusy=false, autoBeatBusy=false, autoClientError='';
-let cameraSetupKey='', cameraStarting=false, cameraOffsetsReady=false, cameraHandoff=null, cameraTeleop=false;
+let cameraSetupKey='', cameraStarting=false, cameraOffsetsReady=false, cameraHandoff=null, cameraTeleop=false, calibrationDriving=false;
 let cachedMap=null,cachedMapId=null,cachedMapVersion='',paintedMapVersion=null;
 const gridCanvas=document.createElement('canvas'),gridContext=gridCanvas.getContext('2d');
 let lastSend=0;
@@ -156,7 +168,7 @@ const notice=document.querySelector('#error');
 function paint(){for(const k of ['w','a','s','d','q','e','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
 async function post(op,extra={}){
   if(stamp===null&&op!=='camera_stop')throw Error('Waiting for connection');
-  const timeout=op==='camera_start'?7500:op==='camera_stop'||op==='camera_teleop'?750:450;
+  const timeout=op==='camera_start'||op==='camera_calibrate'?7500:op==='camera_stop'||op==='camera_teleop'?750:450;
   const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),timeout);
   try{
     const r=await fetch('/input',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({op,session,seq:++seq,stamp,keys:op==='stop'?[]:[...held],...extra}),signal:controller.signal});
@@ -347,8 +359,10 @@ function renderCameraMission(mission){
       }
     }
   }
+  renderCalibration(mission.calibration);
   const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff);
-  document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy;
+  document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy||Boolean(mission.calibration?.active);
+  document.getElementById('calibration-start').disabled=!cameraOffsetsReady||busy;
   document.getElementById('camera-teleop').disabled=Boolean(cameraHandoff)||cameraTeleop;
   document.getElementById('camera-teleop').textContent=cameraTeleop?'Telerobotic controls active':'Switch to telerobotic control';
   document.getElementById('camera-panel').classList.toggle('teleop',cameraTeleop);
@@ -375,18 +389,51 @@ function renderCameraMission(mission){
     document.querySelector('#arm').click();
   }
 }
-document.getElementById('camera-setup').onsubmit=async event=>{
-  event.preventDefault();
-  if(cameraStarting||status?.camera_navigation?.active)return;
-  const form=event.currentTarget;
+function tagSurvey(){
+  const form=document.getElementById('camera-setup');
   const tags={};
   const number=name=>form.elements.namedItem(name).valueAsNumber;
   for(const id of status.camera_navigation.setup.tag_ids){
     tags[id]=[0,1,2].map(index=>number(`tag-${id}-${index}`));
   }
+  return {tags,tag_size_m:number('tag-size'),verified:form.elements.namedItem('survey-verified').checked};
+}
+function renderCalibration(calibration){
+  const active=Boolean(calibration?.active);
+  document.getElementById('calibration-start').hidden=active;
+  document.getElementById('calibration-stop').hidden=!active;
+  if(active){document.getElementById('camera-calibration').open=true;calibrationDriving=true}
+  // Bring the mission form back once calibration is over and the keyboard is disarmed.
+  else if(calibrationDriving&&!localArmed&&!armPending&&!cameraHandoff){calibrationDriving=false;cameraTeleop=false}
+  const line=document.getElementById('calibration-state');
+  if(!calibration){line.textContent='';return}
+  const r=calibration.result;
+  line.textContent=r
+    ? `Calibration saved. Camera ${Math.round(r.camera_extrinsics.x_m*100)} cm forward, ${Math.round(r.camera_extrinsics.y_m*100)} cm left and ${Math.round(r.camera_extrinsics.z_m*100)} cm above the ground, measured from the rover's turning point, facing ${Math.round(r.camera_facing_deg)}° from forward. Tags usable to ${r.tag_max_range_m} m. Check these against the rover.`
+    : `${calibration.message}. Stops: ${calibration.stops} of at least ${calibration.needed}.${calibration.hint?` Next: ${calibration.hint}.`:''}${calibration.error?` Problem: ${calibration.error}.`:''}`;
+}
+document.getElementById('calibration-start').onclick=async()=>{
+  const error=document.getElementById('camera-error');
+  error.textContent='';
+  if(!document.getElementById('calibration-verified').checked){
+    error.textContent='Confirm the calibration checklist first.';return;
+  }
+  try{
+    await post('camera_calibrate',{arena_survey:tagSurvey()});
+    if(!cameraTeleop)document.getElementById('camera-teleop').onclick();
+    await refresh();
+  }catch(e){error.textContent=e.message}
+};
+document.getElementById('calibration-stop').onclick=async()=>{
+  try{await post('camera_calibrate_stop');await refresh()}
+  catch(e){document.getElementById('camera-error').textContent=e.message}
+};
+document.getElementById('camera-setup').onsubmit=async event=>{
+  event.preventDefault();
+  if(cameraStarting||status?.camera_navigation?.active)return;
+  const form=event.currentTarget;
   const duration_s=form.elements.namedItem('duration').valueAsNumber;
-  const arena_survey={tags,tag_size_m:number('tag-size'),
-    verified:form.elements.namedItem('survey-verified').checked};
+  const arena_survey=tagSurvey();
   const error=document.getElementById('camera-error');
   cameraStarting=true;error.textContent='';renderCameraMission(status.camera_navigation);
   try{await post('camera_start',{arena_survey,duration_s});await refresh()}

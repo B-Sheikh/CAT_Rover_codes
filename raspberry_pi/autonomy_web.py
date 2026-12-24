@@ -326,6 +326,7 @@ class RoverControl:
         self.camera_drive_ready=False
         self.camera_speed=None
         self.camera_notice=''
+        self.calibration=None
         self.camera_setup=self._camera_setup()
 
     def set_ports(self, ports, found):
@@ -465,6 +466,15 @@ class RoverControl:
                 self.stop_sent_at = None
                 self.stop_confirmed_at = None
                 return
+            if op == 'camera_calibrate_stop':
+                if self.calibration:
+                    self.calibration.close()
+                return
+            if op == 'camera_calibrate':
+                self._start_calibration(data)
+                return
+            if op in ('camera_start', 'auto_map') and self.calibration and not self.calibration.done.is_set():
+                raise ValueError('Finish or cancel the camera calibration first')
             if op == 'camera_start':
                 if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
                     raise ValueError('Wait for all other drive modes to stop')
@@ -904,6 +914,8 @@ class RoverControl:
                           'telemetry_fresh': True, 'error': '', 'wheel_pwm': list(pwm) if self.drive.ready_at is not None and now >= self.drive.ready_at else [0, 0]}
             else:
                 status = self.keyboard.tick(link, pkt, now)
+                if self.calibration and pkt is not None and status.get('telemetry_fresh'):
+                    self.calibration.telemetry(pkt, status['wheel_pwm'], now)
             status['autonomy'] = dict(snapshot, active=self.active, selected_goal=self.goal,
                                       notice=self.auto_error, navigation_hold=self.hold_since is not None or self.route_wait_since is not None,
                                       hold_reason=self.hold_reason or self.route_wait_reason,
@@ -942,6 +954,29 @@ class RoverControl:
             status['camera_navigation'] = self._camera_status(now)
             return status
 
+    def _start_calibration(self, data):
+        if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested or self.worker:
+            raise ValueError('Disarm and stop the current mission or map before calibrating the camera')
+        if self.calibration and not self.calibration.done.is_set():
+            raise ValueError('Calibration is already running')
+        from camera_autocal import AutoCalibration
+        from competition_arena import apply_tag_survey
+        from config import load_config
+        cfg = apply_tag_survey(dict(load_config(self.config_path), **self.ports), data.get('arena_survey'))
+        camera = self._open_preview()
+        if camera is None:
+            raise ValueError(f'The webcam did not open: {self.preview_error or "camera is not set to USB"}')
+        self.calibration = AutoCalibration(cfg, self.config_path, camera)
+
+    def _calibration_status(self, now):
+        if self.calibration is None:
+            return None
+        result = self.calibration.status(now)
+        if result['result'] and not self.calibration.applied:
+            self.calibration.applied = True
+            self.camera_setup = self._camera_setup()
+        return result
+
     def _release_mission(self):
         """Shut mission devices down off the control loop; keep the video running.
 
@@ -962,6 +997,7 @@ class RoverControl:
         self.closing.start()
 
     def _camera_status(self, now):
+        calibration = self._calibration_status(now)
         nav, mission = self.camera_nav, self.camera_mission
         camera = nav.camera if nav else self.preview_camera
         preview_stamp, preview_ids = self.preview_tags
@@ -981,6 +1017,7 @@ class RoverControl:
                 'tag_locked': bool(nav and nav.localization.locked),
                 'visible_tag_ids': visible_ids,
                 'preview_error': camera.error if camera else self.preview_error,
+                'calibration': calibration,
                 'setup': self.camera_setup}
 
     def disarm(self, reason):
@@ -988,23 +1025,28 @@ class RoverControl:
             self.halt(reason)
             self.keyboard.disarm(reason)
 
+    def _open_preview(self):
+        if self.preview_camera is None:
+            try:
+                from config import load_config
+                cfg=dict(load_config(self.config_path), **self.ports)
+                if cfg.get('camera')!='usb':return None
+                from camera_capture import NewestCamera
+                self.preview_camera=NewestCamera(device=cfg['camera_device'],width=640,height=480,
+                                                 fps=15,autofocus=True,require_calibration=False)
+                self.preview_error=''
+            except Exception as exc:
+                self.preview_error=str(exc)
+                return None
+            self.preview_tags = (0., [])
+        return self.preview_camera
+
     def camera_image(self):
         with self.lock:
             if self.camera_nav:
                 return self.camera_nav.jpeg()
-            if self.preview_camera is None:
-                try:
-                    from config import load_config
-                    cfg=dict(load_config(self.config_path), **self.ports)
-                    if cfg.get('camera')!='usb':return None
-                    from camera_capture import NewestCamera
-                    self.preview_camera=NewestCamera(device=cfg['camera_device'],width=640,height=480,
-                                                     fps=15,autofocus=True,require_calibration=False)
-                    self.preview_error=''
-                except Exception as exc:
-                    self.preview_error=str(exc)
-                    return None
-                self.preview_tags = (0., [])
+            if self._open_preview() is None:
+                return None
             preview = self.preview_camera
             image = preview.get_jpeg()
             frame = preview.get()
@@ -1043,6 +1085,8 @@ class RoverControl:
         return image
 
     def close(self):
+        if self.calibration:
+            self.calibration.close()
         if self.closing:
             self.closing.join(timeout=3.)
         if self.camera_nav:

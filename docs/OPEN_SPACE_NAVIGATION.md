@@ -22,7 +22,22 @@ Start with the rover pointing along +X at about X 1.4, Y 0.7, so the rear webcam
 tag 1. The area must be empty: ground the LiDAR has not seen is assumed clear, and a
 level LiDAR cannot see holes or objects below its beam.
 
-## Measure once, in this order
+## Calibrate from the dashboard
+
+1. Stand both tags at their measured positions and park the rover 1.5-2.5 m away with a
+   tag in the camera picture and clear floor around it.
+2. In **Full autonomy**, check the tag values, tick the measurement box, open **Camera
+   calibration**, tick its checklist and press **Calibrate camera**. The keyboard arms;
+   nothing moves until you press a key.
+3. Make short moves (W, S, Q, E taps) and pause after each until it says "Recorded". Turn
+   both ways and drive forward and back. It saves by itself, usually after 12-20 stops.
+
+This finds the lens, camera position, encoder signs and scale, and gyro direction together,
+and saves them only when the estimated error is small. If a tag is not where you entered it,
+the page names that tag and nothing is saved. Check the reported camera position against
+the real rover. The previous configuration is kept as `config.dual.json.bak`.
+
+### Manual alternative
 
 ```
 .venv/bin/python scripts/commission.py encoders                      # push 1 m by hand, motor power off

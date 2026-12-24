@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Measure what AprilTag navigation needs, and save it to the Pi configuration.
+"""Manual alternative to the dashboard's automatic camera calibration.
+
+Measure what AprilTag navigation needs, and save it to the Pi configuration.
 
   encoders    push the rover forward by hand; finds encoder signs and scale
   intrinsics  show a checkerboard to the webcam; calibrates the lens
@@ -13,24 +15,18 @@ import argparse
 import json
 import math
 from pathlib import Path
-import shutil
 import sys
 import time
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'raspberry_pi'))
+from camera_autocal import rpy_from_matrix, save_settings
 WIDTH, HEIGHT = 640, 480
 
 
 def save(path, changes, samples=None):
-    data = json.loads(path.read_text())
-    data.update(changes)
-    data.setdefault('assumed_samples', {}).update(samples or {})
-    shutil.copy2(path, path.with_suffix('.json.bak'))
-    temporary = path.with_suffix('.json.tmp')
-    temporary.write_text(json.dumps(data, indent=2) + '\n')
-    temporary.replace(path)
+    save_settings(path, changes, samples)
     print(f'Saved {path} (previous version: {path.with_suffix(".json.bak").name})')
 
 
@@ -45,10 +41,6 @@ def encoder_calibration(before, after, distance_m, diameters):
         raise ValueError(f'Wheels disagree by more than 15%: {[round(c) for c in counts]}. '
                          'Push straight without slipping, and check the noisy encoder')
     return [1 if d > 0 else -1 for d in deltas], [round(c, 1) for c in counts]
-
-
-def rpy_from_matrix(r):
-    return (math.atan2(r[2][1], r[2][2]), math.asin(max(-1., min(1., -r[2][0]))), math.atan2(r[1][0], r[0][0]))
 
 
 def mount_from_views(views, robot_pose, tag, tag_size, calibration, arena_height):
