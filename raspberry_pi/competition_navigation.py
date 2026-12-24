@@ -202,7 +202,7 @@ class CompetitionNavigator:
     def __init__(self,cfg):
         self.cfg=cfg;self.mapper=ArenaObstacleMapper(cfg);self.follower=SmoothFollower();self.path=[];self.goal=None
         self.used_dig_cells=set()
-        self.last_plan=0.
+        self.last_plan=0.;self.tight_until=-math.inf
 
     def target_cell_clear(self,goal):
         cell=self.mapper.grid.cell(*goal)
@@ -259,13 +259,22 @@ class CompetitionNavigator:
         new_goal=tuple(goal)
         if new_goal != self.goal:
             self.path = []
-            self.last_plan = -math.inf
+            self.last_plan = self.tight_until = -math.inf
         self.goal=new_goal
         current=tuple(pose.state[:3]);x0,x1=current[0],self.goal[0]
         if not self.mapper.open_space and self.cfg['lidar_mode']=='level' and min(x0,x1)<7.5 and max(x0,x1)>2.0:
             return (0.,0.),'CRATER_TRAVERSAL_BLOCKED'
         if now-self.last_plan>=.5:
-            self.path=self.mapper.grid.plan(current,self.goal[:2]);self.last_plan=now
+            grid=self.mapper.grid
+            # One search per control cycle keeps the 300 ms motor watchdog fed.
+            if now>=self.tight_until:
+                path=grid.plan_roomy(current,self.goal[:2])
+                if path:self.path=path;self.last_plan=now
+                else:
+                    self.tight_until=now+2.
+                    if not self.path:return (0.,0.),'PLANNING'
+            else:
+                self.path=grid.plan(current,self.goal[:2]);self.last_plan=now
         if len(self.path) < 2:
             # Aim the forward scan at a frontier only when the footprint can turn there.
             bearing = math.atan2(self.goal[1]-current[1], self.goal[0]-current[0])

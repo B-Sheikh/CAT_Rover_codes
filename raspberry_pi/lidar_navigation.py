@@ -267,7 +267,8 @@ class LidarMission:
         # A known return that is nearly direct needs no search. A roundabout one
         # is only a fallback for when no shorter route is found.
         if known and length(known)<=1.3*math.dist(self.odom.pose[:2],goal)+.10:return use_known()
-        candidate=self.grid.plan(self.odom.pose,goal)
+        roomy=getattr(self.grid,'plan_roomy',None)
+        candidate=(roomy(self.odom.pose,goal) if roomy else None) or self.grid.plan(self.odom.pose,goal)
         if known and (not candidate or math.dist(candidate[-1],goal)>self.cfg['goal_tolerance_m']
                       or length(candidate)>length(known)):return use_known()
         self.route_reason=getattr(self.grid,'plan_reason','ROUTE_READY' if candidate else 'NO_OBSERVED_ROUTE')
