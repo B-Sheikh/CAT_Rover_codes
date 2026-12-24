@@ -7,38 +7,33 @@ from competition_arena import berm_bounds, inside_rect, numbers
 from excavation_cycle import ExcavationCycle, validate_drop_recipe, validate_recipe
 
 
-def work_points(cfg, offsets):
-    """Offset vectors use the arena axes, with each tag as their origin."""
+EXCAVATION_POINT_RULEBOOK = (8.0, 2.5)
+DROP_POINT_RULEBOOK = (1.0, 4.0)
+TEST_EXCAVATION_POINT_RULEBOOK = (3.15, 1.0)
+TEST_DROP_POINT_RULEBOOK = (0.6, 2.8)
+
+
+def work_points(cfg):
+    """Use the configured fixed competition stations in arena coordinates."""
     tags = cfg['assumed_samples']['tag_map']
-    if len(tags) != 4 or len({tag['id'] for tag in tags}) != 4:
-        raise ValueError('Survey exactly four distinct AprilTags before starting')
-    if not isinstance(offsets, dict) or set(offsets) != {str(tag['id']) for tag in tags}:
-        raise ValueError('Enter excavation and drop offsets for all four surveyed AprilTag IDs')
+    if len(tags) != 2 or {tag['id'] for tag in tags} != {0, 1}:
+        raise ValueError('Configure exactly AprilTags 0 and 1 at the start corner')
     width, height = cfg['arena_width_m'], cfg['arena_height_m']
     margin = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + cfg['margin_m']
     zones = cfg['arena_zones_rulebook']
     sections = {'excavation': {'x_min': zones['excavation_x_min'], 'x_max': width, 'y_min': 0., 'y_max': height},
                 'drop': zones['construction']}
+    test_mode = cfg.get('camera_test_mode', False)
+    goals_xy = ({'excavation': TEST_EXCAVATION_POINT_RULEBOOK, 'drop': TEST_DROP_POINT_RULEBOOK}
+                if test_mode else
+                {'excavation': EXCAVATION_POINT_RULEBOOK, 'drop': DROP_POINT_RULEBOOK})
     goals = {}
-    for name in ('excavation', 'drop'):
-        surveyed = []
-        for tag in tags:
-            row = offsets[str(tag['id'])]
-            delta = row.get(name) if isinstance(row, dict) else None
-            if (not isinstance(delta, (tuple, list)) or len(delta) != 2
-                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in delta)):
-                raise ValueError(f'Tag {tag["id"]}: enter both {name} offsets in metres')
-            point = (tag['x_rulebook'] + delta[0], tag['y_rulebook'] + delta[1])
-            if not (margin <= point[0] <= width - margin and margin <= point[1] <= height - margin):
-                raise ValueError(f'Tag {tag["id"]}: {name} point is too close to or outside the arena boundary')
-            if not inside_rect(point, sections[name]):
-                raise ValueError(f'Tag {tag["id"]}: {name} point is outside its assigned zone')
-            surveyed.append(point)
-        if any(math.dist(point, other) > .15 for i, point in enumerate(surveyed)
-               for other in surveyed[:i]):
-            raise ValueError(f'The four {name} measurements must agree within 0.15 m')
-        x, y = (sum(axis) / len(surveyed) for axis in zip(*surveyed))
-        goals[name] = rulebook_to_internal(x, y, height)
+    for name, point in goals_xy.items():
+        if not (margin <= point[0] <= width - margin and margin <= point[1] <= height - margin):
+            raise ValueError(f'Configured {name} point is outside the arena boundary')
+        if not inside_rect(point, sections[name]):
+            raise ValueError(f'Configured {name} point is outside its assigned competition zone')
+        goals[name] = rulebook_to_internal(*point, height)
     if math.dist(*goals.values()) <= 2 * max(cfg['goal_tolerance_m'], cfg['grid_resolution_m']):
         raise ValueError('Excavation and drop need distinct arrival areas')
     return goals
@@ -53,9 +48,9 @@ class MissionCommand:
 
 
 class CameraMission:
-    def __init__(self, cfg, offsets, now, *, round_limit=1, duration_s=None):
+    def __init__(self, cfg, now, *, round_limit=1, duration_s=None):
         self.cfg = cfg
-        self.goals = work_points(cfg, offsets)
+        self.goals = work_points(cfg)
         recipe = cfg['competition_recipe']
         self.recipes = {'excavation': validate_recipe(recipe), 'drop': validate_drop_recipe(recipe)}
         if not self.recipes['drop']:
@@ -73,8 +68,8 @@ class CameraMission:
             raise ValueError('Enter the measured discharge offset and drop heading')
         if not self._allowed_station((*self.goals['drop'], self.headings['drop']), 'drop'):
             raise ValueError('The drop goal and heading place the measured discharge outside the berm target')
-        if type(round_limit) is not int or round_limit < 1:
-            raise ValueError('Enter a positive whole number of rounds')
+        if round_limit is not None and (type(round_limit) is not int or round_limit < 1):
+            raise ValueError('Enter a positive whole number of rounds or None for continuous cycling')
         max_duration = cfg['competition_run_limit_s']
         if duration_s is None:
             duration_s = max_duration
@@ -93,6 +88,12 @@ class CameraMission:
         self.last_progress = now
         self.waiting_since = None
         self.next_leg = 'excavation'
+        self.startup_spin = True
+        self.spin_origin = None
+        self.spin_previous_yaw = None
+        self.spin_start_yaw = None
+        self.spin_segment = 0
+        self.spin_progress = 0.0
 
     @property
     def goal(self):
@@ -139,6 +140,38 @@ class CameraMission:
 
         navigator = nav.navigator
         pose = tuple(nav.ekf.state[:3])
+        if self.startup_spin:
+            if self.spin_origin is None:
+                self.spin_origin = pose[:2]
+                self.spin_previous_yaw = pose[2]
+                self.spin_start_yaw = pose[2]
+                self.state = 'STARTUP_SPIN'
+            else:
+                self.spin_progress += math.atan2(
+                    math.sin(pose[2] - self.spin_previous_yaw),
+                    math.cos(pose[2] - self.spin_previous_yaw))
+                self.spin_previous_yaw = pose[2]
+            drift = math.dist(pose[:2], self.spin_origin)
+            if drift > .10 or nav.ekf.position_std > .15:
+                raise RuntimeError('Startup spin stopped: localization drift or uncertainty exceeded limit')
+            if self.spin_progress >= math.tau - math.radians(8):
+                self.startup_spin = False
+                self.state = 'STARTUP_SPIN_COMPLETE'
+                self.best_distance = math.inf
+                self.last_progress = now
+                navigator.follower.reset(now)
+            else:
+                step = math.radians(30)
+                target_yaw = self.spin_start_yaw + min(math.tau, (self.spin_segment + 1) * step)
+                wheels, turn_state = navigator.align(
+                    nav.ekf, nav.scan, target_yaw, *nav.measured_motion)
+                if turn_state == 'ALIGN_BLOCKED':
+                    raise RuntimeError('Startup spin stopped: LiDAR reported an uncleared chassis sweep')
+                if turn_state == 'ALIGNED':
+                    self.spin_segment += 1
+                self.state = 'STARTUP_SPIN' if turn_state == 'ALIGN' else 'STARTUP_SPIN_SETTLING'
+                return MissionCommand(wheels=wheels)
+
         distance = math.dist(pose[:2], self.goal)
         if self.cycle is not None:
             if (distance > self.cfg['goal_tolerance_m'] or not self._allowed_station(pose, self.leg)
@@ -151,7 +184,7 @@ class CameraMission:
                 return MissionCommand(boom=boom, bucket=bucket, implements=True)
             if self.leg == 'drop':
                 self.rounds += 1
-                if self.rounds == self.round_limit:
+                if self.round_limit is not None and self.rounds >= self.round_limit:
                     self.finished = True
                     self.state = 'ROUNDS_COMPLETE'
                     return MissionCommand()

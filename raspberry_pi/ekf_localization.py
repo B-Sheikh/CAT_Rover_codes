@@ -20,10 +20,13 @@ class EncoderGyroEKF:
     """State [x,y,yaw,gyro_bias]; all distances are metres, angles radians."""
     def __init__(self, *, wheel_diameter_m, counts_per_rev, track_width_m,
                  history_s=1.0, initial_pose=(0.,0.,0.), process_noise=(.002,.002,.00005,1e-6),
-                 tag_gate=16.27):
+                 tag_gate=16.27, gyro_weight=.5):
         if wheel_diameter_m<=0 or counts_per_rev<=0 or track_width_m<=0:
             raise ValueError('Wheel calibration must be positive')
         self.wheel_m=math.pi*wheel_diameter_m/counts_per_rev
+        # Skid-steer wheels slip sideways in turns; use a high gyro weight there.
+        if not 0<=gyro_weight<=1: raise ValueError('Gyro weight must be 0..1')
+        self.gyro_weight=gyro_weight
         self.track=track_width_m;self.history_s=history_s;self.q=process_noise;self.tag_gate=tag_gate
         self.state=[initial_pose[0],initial_pose[1],wrap(initial_pose[2]),0.]
         self.P=[[.25,0,0,0],[0,.25,0,0],[0,0,.25,0],[0,0,0,.05]]
@@ -67,7 +70,7 @@ class EncoderGyroEKF:
 
     def _apply_prediction(self, state, covariance, prediction):
         ds, wheel_yaw, gyro_rate, dt = prediction
-        dyaw = .5 * (wheel_yaw + (gyro_rate - state[3]) * dt)
+        dyaw = (1 - self.gyro_weight) * wheel_yaw + self.gyro_weight * (gyro_rate - state[3]) * dt
         midpoint = state[2] + dyaw / 2
         state[0] += ds * math.cos(midpoint)
         state[1] += ds * math.sin(midpoint)
@@ -97,6 +100,32 @@ class EncoderGyroEKF:
         if len(pose)!=3 or len(std)!=3 or any(not math.isfinite(float(v)) for v in (*pose,*std)):
             raise ValueError('Tag pose and standard deviations must be three finite values')
         if any(v<=0 for v in std): raise ValueError('Tag uncertainties must be positive')
+        return self._correct(stamp, tuple(pose), tuple(std))
+
+    def correct_landmark(self, stamp, landmark, seen, std):
+        """Fuse a tag centre: known (x,y) and where it was seen, (forward,left).
+
+        Unlike a small tag's orientation, its distance and direction stay
+        accurate at range. std is (distance_m, bearing_rad)."""
+        values = (*landmark, *seen, *std)
+        if len(values) != 6 or any(not math.isfinite(float(v)) for v in values) or min(std) <= 0:
+            raise ValueError('Landmark observation must be finite with positive uncertainty')
+        return self._correct(stamp, (tuple(landmark), tuple(seen)), tuple(std))
+
+    def correct_scan(self, stamp, pose, noise, anchor):
+        """Fuse a pose measured against the static LiDAR map.
+
+        noise is the 3x3 scan-matching covariance. anchor is the (position, yaw)
+        variance of the map itself: matching the same landmarks again can never
+        make the pose more certain than they were when placed."""
+        rows = tuple(tuple(float(v) + (anchor[0] if r == c < 2 else anchor[1] if r == c else 0.)
+                           for c, v in enumerate(row)) for r, row in enumerate(noise))
+        values = (*pose, *anchor, *(v for row in rows for v in row))
+        if len(pose) != 3 or len(rows) != 3 or any(not math.isfinite(v) for v in values):
+            raise ValueError('Scan fix must be finite')
+        return self._correct(stamp, tuple(pose), (*rows, tuple(anchor)))
+
+    def _correct(self, stamp, pose, std):
         if not self.events or stamp<self.events[0][0] or stamp>self.stamp:
             self.rejected_tags+=1;return False
         states=list(self.events)
@@ -135,9 +164,32 @@ class EncoderGyroEKF:
         self.state, self.P = x, p
         return True
 
+    def _landmark_update(self, x, p, observation, std):
+        (lx, ly), (fx, fy) = observation
+        dx, dy = lx - x[0], ly - x[1]
+        distance = math.hypot(dx, dy)
+        if distance < .2:
+            return None
+        residual = [math.hypot(fx, fy) - distance,
+                    wrap(math.atan2(fy, fx) - (math.atan2(dy, dx) - x[2]))]
+        h = [[-dx/distance, -dy/distance, 0., 0.], [dy/distance**2, -dx/distance**2, -1., 0.]]
+        ph = [[sum(p[r][k]*row[k] for k in range(4)) for row in h] for r in range(4)]
+        s = [[sum(h[a][k]*ph[k][b] for k in range(4)) + (std[a]**2 if a == b else 0.) for b in range(2)]
+             for a in range(2)]
+        det = s[0][0]*s[1][1] - s[0][1]*s[1][0]
+        inv = [[s[1][1]/det, -s[0][1]/det], [-s[1][0]/det, s[0][0]/det]]
+        if sum(residual[a]*inv[a][b]*residual[b] for a in range(2) for b in range(2)) > 13.82:
+            return None
+        gain = [[sum(ph[r][a]*inv[a][b] for a in range(2)) for b in range(2)] for r in range(4)]
+        updated = [x[r] + sum(gain[r][b]*residual[b] for b in range(2)) for r in range(4)]
+        updated[2] = wrap(updated[2])
+        return updated, [[p[r][c] - sum(gain[r][b]*ph[c][b] for b in range(2)) for c in range(4)] for r in range(4)]
+
     def _measurement_update(self,x,p,pose,std):
+        if len(std)==2:return self._landmark_update(x,p,pose,std)
         residual=[pose[0]-x[0],pose[1]-x[1],wrap(pose[2]-x[2])]
-        innovation=[[p[r][c]+(std[r]**2 if r==c else 0) for c in range(3)] for r in range(3)]
+        scan=len(std)==4
+        innovation=[[p[r][c]+(std[r][c] if scan else std[r]**2 if r==c else 0) for c in range(3)] for r in range(3)]
         inv=_inverse3(innovation)
         mahal=sum(residual[r]*inv[r][c]*residual[c] for r in range(3) for c in range(3))
         if mahal>self.tag_gate:return None
@@ -146,6 +198,9 @@ class EncoderGyroEKF:
         for r in range(4):updated[r]+=sum(k[r][c]*residual[c] for c in range(3))
         updated[2]=wrap(updated[2]);old_p=p
         new_p=[[old_p[r][c]-sum(k[r][j]*old_p[j][c] for j in range(3)) for c in range(4)] for r in range(4)]
+        if scan:
+            for i,floor in enumerate((std[3][0],std[3][0],std[3][1])):
+                new_p[i][i]+=max(0.,min(old_p[i][i],floor)-new_p[i][i])
         return updated,new_p
 
     def _state_at(self, idx):
@@ -159,7 +214,7 @@ class EncoderGyroEKF:
         return x, p
 
     def _propagate_local(self,p,ds,mid,dt):
-        f=[[1,0,-ds*math.sin(mid),0],[0,1,ds*math.cos(mid),0],[0,0,1,-dt/2],[0,0,0,1]]
+        f=[[1,0,-ds*math.sin(mid),0],[0,1,ds*math.cos(mid),0],[0,0,1,-dt*self.gyro_weight],[0,0,0,1]]
         fp=[[sum(f[r][k]*p[k][c] for k in range(4)) for c in range(4)] for r in range(4)]
         for r in range(4):
             for c in range(4):p[r][c]=sum(fp[r][k]*f[c][k] for k in range(4))
@@ -185,3 +240,22 @@ class EncoderGyroEKF:
             raise ValueError('Pose timestamp is outside retained EKF history')
         events=list(self.events);idx=max(i for i,e in enumerate(events) if e[0]<=stamp)
         return tuple(self._state_at(idx)[0][:3])
+
+    def trajectory(self):
+        """Every retained time and pose, replayed once, for undoing scan motion."""
+        times, poses = [], []
+        x = p = None
+        for stamp, kind, data in self.events:
+            if kind == 'predict':
+                self._apply_prediction(x, p, data)
+            else:
+                x, p = list(data[0]), [row[:] for row in data[1]]
+            times.append(stamp)
+            poses.append(tuple(x[:3]))
+        return times, poses
+
+    def snapshot_at(self, stamp):
+        """Exact retained time at or before stamp, with its pose and 3x3 covariance."""
+        index = max((i for i, event in enumerate(self.events) if event[0] <= stamp), default=0)
+        x, p = self._state_at(index)
+        return self.events[index][0], tuple(x[:3]), [row[:3] for row in p[:3]]

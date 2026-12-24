@@ -151,7 +151,23 @@ class FootprintGrid(Grid):
     def inflate(self):
         self.allowed = self.allowed_for_masks(self.offsets([self.pose[2]]))
 
-    def plan(self, pose, goal):
+    ROOMY_M = .08
+
+    def plan_roomy(self, pose, goal, budget_s=.09):
+        """Complete route with extra clearance, or [] when there is none.
+
+        A route at the exact minimum clearance makes the live collision check
+        flip between clear and blocked, so the rover crawls past the obstacle."""
+        cfg, masks = self.cfg, self.masks
+        self.cfg = dict(cfg, margin_m=cfg['margin_m'] + self.ROOMY_M)
+        self.masks = self.__dict__.setdefault('roomy_masks', {})
+        try:
+            path = self.plan(pose, goal, budget_s)
+        finally:
+            self.cfg, self.masks = cfg, masks
+        return path if getattr(self, 'plan_reason', '') in ('DIRECT_ROUTE', 'ROUTE_READY') else []
+
+    def plan(self, pose, goal, budget_s=.12):
         self.plan_reason='SEARCHING'
         start,finish = self.cell(*pose[:2]),self.cell(*goal)
         if not self.inside(finish):
@@ -218,7 +234,7 @@ class FootprintGrid(Grid):
         if not roots:
             return straight_prefix('NO_SAFE_START_HEADING')
         root=roots[0][0]
-        deadline=time.monotonic()+.12
+        deadline=time.monotonic()+budget_s
         pad=math.ceil(1./self.res)
         near=(max(0,min(start[0],finish[0])-pad),max(0,min(start[1],finish[1])-pad),
               min(self.n,max(start[0],finish[0])+pad+1),min(self.n,max(start[1],finish[1])+pad+1))

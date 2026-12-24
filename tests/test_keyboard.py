@@ -28,6 +28,16 @@ class FakeLink:
 
 
 class KeyboardTests(unittest.TestCase):
+    def test_status_exposes_fresh_role_two_imu_readings(self):
+        self.control.tick(self.link, packet(), 10.)
+        p = Telemetry(10000, 1, 0, 0, (0, 0, 0, 0), (1500,)*4, 10.,
+                      controller_role=0, imu_yaw_rate_radps=0.012,
+                      imu_valid=True, imu_age_ms=5)
+        status = self.control.tick(self.link, p, 10.)
+        self.assertTrue(status['imu_valid'])
+        self.assertEqual(status['imu_yaw_rate_radps'], 0.012)
+        self.assertEqual(status['imu_age_ms'], 5)
+
     def test_pivot_keys_have_zero_translation_and_require_released_throttle(self):
         self.assertEqual(arc_mix({'q'},200,140),(-200,200))
         self.assertEqual(arc_mix({'e'},200,140),(200,-200))
@@ -122,10 +132,18 @@ class KeyboardTests(unittest.TestCase):
         self.control.tick(self.link, packet(10.16, 3, 2), 10.16)
         self.assertEqual(self.link.events[-1], ('K', 0, 0))
 
+    def test_dashboard_cannot_change_wheel_power(self):
+        with self.assertRaises(ValueError):
+            self.control.accept({'op': 'effort', 'session': 'power', 'seq': 1,
+                                 'stamp': self.now.return_value, 'keys': [], 'value': 60})
+        self.assertEqual(self.control.effort, 64)
+
     def test_heartbeat_timeout_latches_disarm(self):
         self.ready()
-        self.now.return_value = 10.5
-        status = self.control.tick(self.link, packet(10.5, 3, 2), 10.5)
+        # One slow browser poll is tolerated; losing the browser is not.
+        self.assertTrue(self.control.tick(self.link, packet(10.55, 3, 2), 10.55)['armed'])
+        self.now.return_value = 10.7
+        status = self.control.tick(self.link, packet(10.7, 3, 2), 10.7)
         self.assertFalse(status['armed'])
         self.assertEqual(self.link.events[-2:], [('K', 0, 0), ('R', 0)])
         self.send(keys='w')
@@ -167,12 +185,12 @@ class KeyboardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.send('arm', keys=keys)
 
-    def test_default_keyboard_effort_is_full_power(self):
+    def test_default_keyboard_effort_is_200_pwm(self):
         control = KeyboardControl()
-        self.assertEqual(control.effort, 255)
-        self.assertEqual(mix({'w'}, control.effort), (255, 255))
-        self.assertEqual(mix({'s'}, control.effort), (-255, -255))
-        self.assertEqual(mix({'w', 'd'}, control.effort), (255, 0))
+        self.assertEqual(control.effort, 200)
+        self.assertEqual(mix({'w'}, control.effort), (200, 200))
+        self.assertEqual(mix({'s'}, control.effort), (-200, -200))
+        self.assertEqual(mix({'w', 'd'}, control.effort), (200, 0))
 
     def test_keyboard_protocol_is_distinct_and_bounded(self):
         p = parse_telemetry(frame('T,100,1,3,0,0,0,0,0,0,0,0,0'), 1.)

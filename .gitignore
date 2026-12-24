@@ -21,3 +21,4 @@ debug_frames/
 .DS_Store
 .idea/
 .vscode/
+raspberry_pi/camera_calibration.json*

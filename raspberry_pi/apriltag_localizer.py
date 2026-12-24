@@ -81,9 +81,16 @@ class AprilTagLocalizer:
             yaw=math.atan2(T_world_robot[1,0],T_world_robot[0,0])
             distance=float(np.linalg.norm(tvec))
             if distance>self.max_range:continue
-            # Pixel corner spread and range provide a conservative initial noise estimate;
-            # acceptance range must be replaced by the measured range test.
-            sigma=max(.02,distance*0.015)
+            # Half a pixel of corner error barely changes a tag's centre or size, but
+            # it tilts a small, nearly square image a lot. Turning about the tag then
+            # also swings the implied rover position sideways by distance*angle.
+            side=float(np.mean(np.linalg.norm(corner.reshape(4,2)-np.roll(corner.reshape(4,2),1,axis=0),axis=1)))
+            oblique=math.sqrt(max(0.,1.-min(1.,abs(float(R[2,2])))**2))
+            yaw_sigma=max(.015,min(math.sqrt(1./side),.5/side/max(oblique,1e-3)))
+            sigma=max(.02,distance*0.015,.5*distance*yaw_sigma)
+            seen=T_robot_camera@np.append(tvec.ravel(),1.)
             observations.append({'stamp':capture_time,'id':int(tag_id),'pose':(float(T_world_robot[0,3]),float(T_world_robot[1,3]),yaw),
-                                 'std':(sigma,sigma,max(.015,sigma/self.tag_size*.08)),'distance_m':distance})
+                                 'std':(sigma,sigma,yaw_sigma),'distance_m':distance,'side_px':side,
+                                 'landmark':(tx,ty),'seen':(float(seen[0]),float(seen[1])),
+                                 'landmark_std':(math.hypot(.02,.02*distance),.012)})
         return observations

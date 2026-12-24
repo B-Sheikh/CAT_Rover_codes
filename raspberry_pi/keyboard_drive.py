@@ -12,8 +12,13 @@ from protocol import delta32
 from serial_link import SerialLink, controller_link
 
 
-INPUT_TIMEOUT = 0.25
+# Browser hold-to-run deadline. 0.25 s left no room for one slow poll in a real
+# browser on this Pi and disarmed the rover by itself. Released keys still stop
+# at once, and the 0.30 s ESP32 USB watchdog is unchanged.
+INPUT_TIMEOUT = 0.45
 TELEMETRY_TIMEOUT = 0.25
+EXCAVATOR_DEAF = ('Excavator ESP32 sends telemetry but does not accept USB commands; wheels only. '
+                  'Remove anything wired to its RX0/GPIO3 pin, then try another USB cable or board.')
 
 
 def pivot_mix(keys, effort):
@@ -56,7 +61,7 @@ def arc_mix(keys, effort, turn_effort):
 
 
 class KeyboardControl:
-    def __init__(self, effort=255, boom_effort=255, bucket_effort=255, auto_arm=False, turn_effort=None, arc_steering=False):
+    def __init__(self, effort=200, boom_effort=255, bucket_effort=255, auto_arm=False, turn_effort=None, arc_steering=False):
         self.lock = threading.RLock()
         self.effort = effort
         self.turn_effort = turn_effort
@@ -77,6 +82,7 @@ class KeyboardControl:
         self.epoch = None
         self.last_packet = None
         self.packet = None
+        self.link = None
         self.error = 'Disarmed. Check wiring, then click Arm with all keys released.'
         self.auto_arm=auto_arm
         self.startup_pending=auto_arm
@@ -140,7 +146,8 @@ class KeyboardControl:
                     if keys or self.implements_armed:
                         raise ValueError('Release all keys before arming excavator')
                     if pkt is None or now - pkt.received > TELEMETRY_TIMEOUT or not pkt.implements_enabled:
-                        raise ValueError('Excavator firmware not enabled or telemetry stale')
+                        raise ValueError(EXCAVATOR_DEAF if getattr(self.link, 'wheels_only', False)
+                                         else 'Excavator firmware not enabled or telemetry stale')
                     self.implements_armed = True
                     self.implements_ready = False
                     self.implements_armed_at = now
@@ -153,6 +160,7 @@ class KeyboardControl:
     def tick(self, link, pkt, now):
         with self.lock:
             self.packet = pkt
+            self.link = link
             fresh = pkt is not None and now - pkt.received <= TELEMETRY_TIMEOUT
             if self.startup_pending and fresh and pkt.mode==0 and not pkt.fault & ~2:
                 self.startup_pending=False
@@ -232,6 +240,9 @@ class KeyboardControl:
                     'keys': sorted(self.keys), 'wheel_pwm': [left, right], 'effort': self.effort,
                     'rc': list(pkt.rc) if pkt else None,
                     'counts': list(pkt.counts) if pkt else None,
+                    'imu_valid': bool(fresh and pkt.imu_valid) if pkt else False,
+                    'imu_yaw_rate_radps': pkt.imu_yaw_rate_radps if fresh else None,
+                    'imu_age_ms': pkt.imu_age_ms if fresh else None,
                     'wheel_output_pwm': pkt.wheel_output_pwm if fresh else None,
                     'front_enable_bits': pkt.front_enable_bits if fresh else None,
                     'implements_enabled': pkt.implements_enabled if fresh else False,
@@ -241,6 +252,7 @@ class KeyboardControl:
                     'boom_command': boom, 'bucket_command': bucket,
                     'boom_output_pwm': pkt.boom_output_pwm if fresh else None,
                     'bucket_output_pwm': pkt.bucket_output_pwm if fresh else None,
+                    'excavator_error': EXCAVATOR_DEAF if getattr(link, 'wheels_only', False) else '',
                     'boom_effort': self.boom_effort, 'bucket_effort': self.bucket_effort}
 
 
@@ -288,7 +300,7 @@ def main():
                         help='Shared Pi configuration for the Autonomous tab')
     parser.add_argument('--auto-arm', action='store_true', help='Maintain neutral armed wheel/excavator readiness until the process is stopped')
     parser.add_argument('--port', type=int, default=8080, help='Loopback browser port')
-    parser.add_argument('--effort', type=int, default=255, help='Open-loop wheel PWM, 1..255 (default 255, full power)')
+    parser.add_argument('--effort', type=int, default=200, help='Open-loop wheel PWM, 1..255 (default 200)')
     parser.add_argument('--boom-effort', type=int, default=255, help='Boom PWM 1..255, default 255 (full power)')
     parser.add_argument('--bucket-effort', type=int, default=255, help='Bucket PWM 1..255, default 255 (full power)')
     parser.add_argument('--turn-effort', type=int, help='Keyboard steering PWM, 1..wheel effort; defaults to wheel effort')
@@ -304,6 +316,22 @@ def main():
     from config import load_config
     connection_config = load_config(args.config)
     connection_config['controller_port'] = args.device
+    configured = dict(connection_config)
+    def open_link():
+        """Find the boards again on every attempt, so cables and boards can be swapped."""
+        nonlocal connection_config
+        if configured['controller_layout'] == 'dual':
+            from usb_roles import KEYS, apply_ports, detect
+            found = detect()
+            connection_config = apply_ports(configured, found)
+            control.set_ports({key: connection_config[key] for key in KEYS.values()}, found)
+            print('USB devices: ' + (', '.join(f'{role} = {port}' for role, port in found.items()) or 'none identified'), flush=True)
+            if 'wheels' not in found:
+                raise OSError('wheels ESP32 not found on any USB port')
+            if 'excavator' not in found:
+                # Wheels stay usable; Rescan USB picks the excavator up again.
+                return SerialLink(connection_config['controller_port'])
+        return controller_link(connection_config, single_factory=SerialLink)
     running = True
     def stop(*_):
         nonlocal running
@@ -319,11 +347,13 @@ def main():
         reconnect_at = 0.
         link_opened_at = 0.
         last_telemetry_at = 0.
+        ports_checked_at = 0.
+        from usb_roles import serial_ports
         try:
-            link = controller_link(connection_config, single_factory=SerialLink)
+            link = open_link()
             link_opened_at = last_telemetry_at = time.monotonic()
         except (OSError, ImportError) as exc:
-            controller_error = f'ESP32 unavailable at {args.device}: {exc}. Mapping remains available; retrying USB connection, arm remains disabled.'
+            controller_error = f'ESP32 unavailable: {exc}. Mapping remains available; retrying USB connection, arm remains disabled.'
             reconnect_at = time.monotonic() + reconnect_delay
             print(controller_error, flush=True)
         if args.auto_arm and link is None:
@@ -334,7 +364,7 @@ def main():
         dashboard = Dashboard(args.port, page_name='keyboard.html', input_handler=control.accept,
                               image_provider=control.camera_image)
         stack.callback(dashboard.close)
-        print(f'Keyboard: http://127.0.0.1:{args.port} | wheel USB: {args.device}' +
+        print(f'Keyboard: http://127.0.0.1:{args.port} | wheel USB: {connection_config["controller_port"]}' +
               (f" | excavator USB: {connection_config['excavator_port']}" if connection_config['controller_layout']=='dual' else ''), flush=True)
         print('Autonomous tab: connect LiDAR, select a map destination, then Start navigation.', flush=True)
         print(('Persistent armed readiness enabled: focused dashboard claims WASD and I/K/J/L control automatically.' if args.auto_arm else
@@ -343,6 +373,18 @@ def main():
             while running:
                 start = time.monotonic()
                 pkt = None
+                if link and configured['controller_layout'] == 'dual' and start >= ports_checked_at + 1.:
+                    ports_checked_at = start
+                    control.watch_ports(serial_ports(), start)
+                if control.take_rescan() and link:
+                    control.disarm('Looking for USB devices again')
+                    # Closing CP2102 ports can block for several seconds each.
+                    text = 'Looking for USB devices. This takes about 20 seconds.'
+                    dashboard.publish(dict(control.tick(None, None, start), controller_error=text, error=text,
+                                           devices=control.devices(None, None)))
+                    link.close()
+                    link = None
+                    reconnect_at = start
                 if link:
                     try:
                         pkt = link.get()
@@ -369,7 +411,8 @@ def main():
                         if args.auto_arm:raise
                 if link is None and start >= reconnect_at:
                     try:
-                        link = controller_link(connection_config, single_factory=SerialLink)
+                        link = open_link()
+                        start = time.monotonic()
                         link_opened_at = last_telemetry_at = start
                         controller_error = 'USB reconnected; waiting for fresh ESP32 telemetry. Re-arm after it returns.'
                     except (OSError, ImportError, RuntimeError) as exc:
@@ -397,6 +440,7 @@ def main():
                     status = control.tick(None, None, start)
                 if controller_error:
                     status.update(controller_error=controller_error, error=controller_error)
+                status['devices'] = control.devices(link, pkt)
                 dashboard.publish(status)
                 time.sleep(max(0, 0.05 - (time.monotonic() - start)))
         finally:

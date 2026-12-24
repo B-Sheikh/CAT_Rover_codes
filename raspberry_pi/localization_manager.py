@@ -22,6 +22,14 @@ class LocalizationManager:
             self.last_lock_stamp=observation['stamp']
             self.stable=[observation['pose']]
             return True
+        if self.locked and 'landmark' in observation:
+            # Orientation only helps close up; distance and direction always do.
+            ok=self.ekf.correct_landmark(observation['stamp'],observation['landmark'],
+                                         observation['seen'],observation['landmark_std'])
+            if observation['side_px']>=55 and observation['std'][2]<=.03:
+                ok=self.ekf.correct_tag(observation['stamp'],observation['pose'],observation['std']) or ok
+            if ok:self.last_tag=observation['stamp']
+            return ok
         ok=self.ekf.correct_tag(observation['stamp'],observation['pose'],observation['std'])
         if ok:
             self.last_tag=observation['stamp']

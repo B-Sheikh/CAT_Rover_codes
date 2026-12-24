@@ -9,13 +9,11 @@ MARKER_LABEL_M = .010
 MARKER_HEIGHT_LIMIT_M = .60
 MARKER_SIDE_LIMIT_M = .25
 DEFAULT_TAG_SIZE_M = .16
-# Entry order matches the four-page printable PDF. Coordinates locate each
-# black square's centre. The tags are mounted upright with their faces inward.
+# IDs 0 and 1 sit on the two walls meeting at the start corner. Keep the
+# black-square centres 0.5 m along each wall so the marker boards stay in-bounds.
 TAG_LAYOUT = (
     (0, 'top', .50, 0., .40),
-    (1, 'top', 1.50, 0., .40),
-    (2, 'left', 0., .50, .40),
-    (3, 'left', 0., 1.50, .40),
+    (1, 'left', 0., .50, .40),
 )
 
 
@@ -69,8 +67,8 @@ def validate_marker_positions(cfg, tags, tag_size):
     if (not numbers((tag_size,), 1) or tag_size <= 0
             or tag_size + 2 * MARKER_BORDER_M + MARKER_LABEL_M > MARKER_SIDE_LIMIT_M + 1e-9):
         raise ValueError('Black tag, white border and ID label must fit within 250 mm')
-    if len(tags) != 4 or {tag['id'] for tag in tags} != {tag[0] for tag in TAG_LAYOUT}:
-        raise ValueError('Survey the four printed AprilTags (IDs 0 to 3)')
+    if len(tags) != 2 or {tag['id'] for tag in tags} != {tag[0] for tag in TAG_LAYOUT}:
+        raise ValueError('Survey AprilTags 0 and 1 on the two start-corner walls')
     start = cfg['arena_zones_rulebook']['start']
     half_side = tag_size / 2 + MARKER_BORDER_M
     for tag in tags:
@@ -88,11 +86,6 @@ def validate_marker_positions(cfg, tags, tag_size):
                 or abs(math.remainder(tag['pitch_rad'], math.tau)) > .15
                 or abs(math.remainder(tag['yaw_internal_rad'] - expected_yaw, math.tau)) > .15):
             raise ValueError(f'Tag {tag_id}: mount upright and face the marker into the arena')
-    for first, second in ((0, 1), (2, 3)):
-        pair = sorted((tag for tag in tags if tag['id'] in (first, second)), key=lambda tag: tag['id'])
-        axis = 'x_rulebook' if first == 0 else 'y_rulebook'
-        if pair[1][axis] - pair[0][axis] < 2 * half_side:
-            raise ValueError(f'Tags {first} and {second} must be in the printed order with separate mounts')
 
 
 def berm_bounds(cfg):
@@ -109,13 +102,36 @@ def berm_bounds(cfg):
     return bounds
 
 
+def apply_tag_survey(cfg, survey):
+    """Apply measured start-corner tag positions for the route-only mission."""
+    if not isinstance(survey, dict) or survey.get('verified') is not True:
+        raise ValueError('Confirm the arena and AprilTag measurements before starting')
+    raw = survey.get('tags')
+    expected = {str(tag_id) for tag_id, *_ in TAG_LAYOUT}
+    if not isinstance(raw, dict) or set(raw) != expected:
+        raise ValueError('Enter measured XYZ coordinates for AprilTags 0 and 1')
+    tags = []
+    for tag_id, wall, *_ in TAG_LAYOUT:
+        xyz = raw[str(tag_id)]
+        if not numbers(xyz, 3):
+            raise ValueError(f'Enter measured X, Y and Z coordinates for tag {tag_id}')
+        x, y, z = xyz
+        tags.append({'id': tag_id, 'x_rulebook': x, 'y_rulebook': y, 'z_m': z,
+                     'roll_rad': math.pi/2, 'pitch_rad': 0.,
+                     'yaw_internal_rad': 0. if wall == 'top' else math.pi/2})
+    tag_size = survey.get('tag_size_m')
+    validate_marker_positions(cfg, tags, tag_size)
+    return dict(cfg, assumed_samples=dict(cfg['assumed_samples'], tag_map=tags,
+                                           tag_size_m=tag_size))
+
+
 def apply_survey(cfg, survey):
     """Use the operator's measured setup for this mission only."""
     if not isinstance(survey, dict) or survey.get('verified') is not True:
         raise ValueError('Confirm the arena, tag placements and discharge measurements before starting')
     raw = survey.get('tags')
     if not isinstance(raw, dict) or set(raw) != {str(row[0]) for row in TAG_LAYOUT}:
-        raise ValueError('Enter measured XYZ coordinates for all four tags')
+        raise ValueError('Enter measured XYZ coordinates for tags 0 and 1')
     tags = []
     for tag_id, wall, *_ in TAG_LAYOUT:
         xyz = raw[str(tag_id)]

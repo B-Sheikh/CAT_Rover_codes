@@ -92,7 +92,7 @@ class ExcavatorTests(unittest.TestCase):
                 self.send(keys='wij')
                 self.control.tick(self.link, self.packet(ack=True), 10.18)
                 if stop == 'stop': self.send('stop')
-                else: self.now.return_value = 10.5
+                else: self.now.return_value = 10.7
                 self.control.tick(self.link, self.packet(ack=True), self.now.return_value)
                 self.assertFalse(self.control.armed)
                 self.assertFalse(self.control.implements_armed)

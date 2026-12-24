@@ -82,10 +82,10 @@ ls -l /dev/serial/by-id/
 ```
 
 Set `ROVER_WHEEL_USB_ID` in the unit when the controller adapter has a
-different by-id name. `ROVER_EFFORT` can lower keyboard PWM; startup never
+different by-id name. `ROVER_EFFORT` sets keyboard PWM (default 200); startup never
 auto-arms the motors.
 
-Wheel, boom and bucket defaults are 255/255 effort. `--effort`, `--boom-effort`
+Wheels default to 200/255 effort, boom and bucket to 255/255. `--effort`, `--boom-effort`
 and `--bucket-effort` accept lower values. Existing observed forward/steering
 corrections are preserved. Wheel encoders and the MPU-6500 are captured by
 role 2. AUTO remains locked until wheel calibration is measured and confirmed.
@@ -100,8 +100,8 @@ are described in the wiring guide. Only one program may own the USB ports.
 ## Verification and retained features
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q raspberry_pi tests
+.venv/bin/python scripts/run_tests.py
+.venv/bin/python -m compileall -q raspberry_pi tests scripts
 ```
 
 [Validation record](docs/VALIDATION.md), [radio setup](docs/FS_I6_TELEOP.md),
@@ -114,3 +114,7 @@ The previous single **ESP32-S3 N16R8** firmware is retained under
 [legacy startup instructions](docs/START_AND_TROUBLESHOOT.md). Build it only
 with `./scripts/build_firmware.sh legacy-s3`. Never flash that sketch onto a
 classic ESP32 or mix the two pin maps.
+
+## Open-ground AprilTag navigation
+
+See [docs/OPEN_SPACE_NAVIGATION.md](docs/OPEN_SPACE_NAVIGATION.md) for the 9 x 5 m virtual boundary, tag placement and `scripts/commission.py` measurements.

@@ -10,10 +10,11 @@ from competition_navigation import CompetitionNavigator
 from ekf_localization import EncoderGyroEKF
 from localization_manager import LocalizationManager
 from protocol import delta32
+from static_map import LidarDriftCorrector
 
 
 class CameraNavigation:
-    """Camera tags anchor arena pose; encoders/gyro propagate between tags."""
+    """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
     def __init__(self, cfg):
         from camera_capture import NewestCamera, load_calibration
         from lidar import Lidar
@@ -30,6 +31,8 @@ class CameraNavigation:
             samples['tag_size_m'], samples['tag_map'], samples['camera_mount'],
             samples['camera_extrinsics'], max_range_m=samples['tag_max_range_m'])
         self.navigator = CompetitionNavigator(cfg)
+        # A nose-down LiDAR sweeps bare ground, which has no fixed landmarks.
+        self.drift = LidarDriftCorrector(cfg) if cfg['lidar_mode'] == 'level' else None
         self.lidar = Lidar(cfg)
         try:
             self.camera = NewestCamera(device=cfg['camera_device'],
@@ -47,7 +50,8 @@ class CameraNavigation:
         self.tag_thread = threading.Thread(target=self._detect_tags, daemon=True)
         self.tag_thread.start()
         self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
-            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'])
+            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'],
+            gyro_weight=.95, process_noise=(.002, .002, 5e-6, 1e-8))
         zone = cfg['arena_zones_rulebook']['start']
         _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
         _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
@@ -64,8 +68,8 @@ class CameraNavigation:
         self.scan = None
         self.motion_window = deque()
         self.wheel_metres_per_count = tuple(
-            math.pi * diameter / counts
-            for diameter, counts in zip(cfg['wheel_diameter_m'], cfg['counts_per_rev'])
+            sign * math.pi * diameter / counts
+            for sign, diameter, counts in zip(cfg['encoder_sign'], cfg['wheel_diameter_m'], cfg['counts_per_rev'])
         )
         self.last_stamp = None
         self.processed_frame = None
@@ -74,6 +78,7 @@ class CameraNavigation:
         self.started_at=time.monotonic()
         self.state = 'WAIT_TAG_LOCK'
         self.closed = False
+        self.camera_detached = False
 
     def _detect_tags(self):
         last_stamp = None
@@ -114,7 +119,11 @@ class CameraNavigation:
             raise RuntimeError(f'Camera capture failed: {self.camera.error}')
         if frame is None or not 0 <= now - frame[0] <= .5:
             raise RuntimeError('Camera frame is missing or stale')
-        if not scan_usable(scan, self.cfg, now):
+        # Open ground returns few or no points. Require a live scanner, not landmarks:
+        # position comes from tags/encoders and the LiDAR only looks for obstacles.
+        scan_live = (scan is not None and 0 <= now - scan.received <= self.cfg['lidar_max_age_s']
+                     if self.cfg['open_space_mode'] else scan_usable(scan, self.cfg, now))
+        if not scan_live:
             if now - self.started_at <= 5. and not self.localization.locked:
                 return 'WAIT_LIDAR'
             raise RuntimeError(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
@@ -182,20 +191,32 @@ class CameraNavigation:
                 and detected <= self.ekf.stamp and detected != self.processed_frame):
             self.processed_frame = detected
             if 0 <= now - detected <= .5 and observations:
-                # A frame supplies one correction. Contradictory tag poses cannot establish a lock.
+                # Contradictory tag poses cannot establish a lock.
                 best = min(observations, key=lambda obs: obs['distance_m'])
-                if ((self.localization.locked or self.stationary)
+                if self.localization.locked and 'landmark' in best:
+                    # Two tags together also fix the heading; use every one seen.
+                    for observation in observations:
+                        self.localization.observe_tag(observation)
+                elif ((self.localization.locked or self.stationary)
                         and all(math.dist(best['pose'][:2], obs['pose'][:2]) <= .20 for obs in observations)):
                     self.localization.observe_tag(best)
         if not self.localization.locked:
             if now - self.started_at > self.localization.lock_timeout:
                 raise RuntimeError('No stable AprilTag lock in the surveyed start area')
             return 'WAIT_TAG_LOCK'
-        if self.ekf.position_std > .25:
-            raise RuntimeError('Fused pose uncertainty exceeded 0.25 m')
+        if self.drift is not None:
+            self.drift.update(self.ekf, scan)
+        limit = self.cfg['camera_position_std_limit_m']
+        if self.ekf.position_std > limit:
+            raise RuntimeError(f'Fused pose uncertainty exceeded {limit:g} m')
         self.scan = scan
         self.navigator.mapper.update(self.ekf, scan)
         return 'LOCALIZED_STOPPED'
+
+    def detach_camera(self):
+        """Keep the open camera for the operator view when this mission closes."""
+        self.camera_detached = True
+        return self.camera
 
     def close(self):
         if self.closed:
@@ -203,7 +224,7 @@ class CameraNavigation:
         self.closed = True
         self.done.set()
         self.tag_thread.join(timeout=1.)
-        for device in (self.lidar, self.camera):
+        for device in (self.lidar,) if self.camera_detached else (self.lidar, self.camera):
             try:
                 device.close()
             except Exception:

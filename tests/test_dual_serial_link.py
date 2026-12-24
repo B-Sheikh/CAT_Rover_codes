@@ -65,6 +65,33 @@ class DualSerialTests(unittest.TestCase):
   self.assertEqual(p.mode,3)
   self.link.send_keyboard(p,0,0,0,0,True)
   self.assertEqual(self.a.events[-1],('K',0,0,0,0,True))
+ def wheels_only(self):
+  p=self.link.get();self.link.request_mode(p,3)
+  self.w.latest=replace(self.w.latest,mode=3,fault=0,epoch=3)
+  p=self.link.get();self.assertEqual(p.mode,0)
+  self.link.request_mode(p,3)
+  # The waiting wheel board is fed zero commands so its watchdog stays quiet.
+  self.assertEqual(self.w.events[-1],('K',0,0,0,0,False))
+  self.now+=.4
+  for l in (self.w,self.a):l.latest=replace(l.latest,received=self.now)
+  return self.link.get()
+ def test_deaf_excavator_board_leaves_wheels_usable_and_keeps_its_telemetry(self):
+  p=self.wheels_only()
+  self.assertEqual((p.mode,p.fault,p.implements_enabled,p.counts),(3,0,False,(21,22,23,24)))
+  before=len(self.a.events);self.link.send_keyboard(p,50,60)
+  self.assertEqual(self.w.events[-1],('K',50,60,0,0,False));self.assertEqual(len(self.a.events),before)
+  with self.assertRaisesRegex(RuntimeError,'not accepting USB'):self.link.send_keyboard(p,0,0,10,0,True)
+ def test_wheels_only_still_stops_when_excavator_telemetry_is_lost_or_wheels_stop(self):
+  self.wheels_only();self.now+=.3
+  self.w.latest=replace(self.w.latest,received=self.now)
+  with self.assertRaisesRegex(RuntimeError,'telemetry lost'):self.link.get()
+  self.assertEqual(self.w.events[-1],('R',0))
+ def test_wheels_only_recovers_when_excavator_answers(self):
+  p=self.wheels_only();self.link.request_mode(p,0)
+  self.w.latest=replace(self.w.latest,mode=0,fault=2,epoch=4)
+  p=self.link.get();self.link.request_mode(p,3)
+  for l in (self.w,self.a):l.latest=replace(l.latest,mode=3,fault=0,epoch=l.latest.epoch+1)
+  p=self.link.get();self.assertEqual(p.mode,3);self.assertTrue(p.implements_enabled)
  def test_competition_handles_staggered_ack_and_routes_implements_only_to_role_two(self):
   packet = self.link.get()
   self.link.request_competition_mode(packet)
@@ -163,7 +190,7 @@ class DualSerialTests(unittest.TestCase):
    c.owner='test';c.keys={'w','j'};c.last_input=self.now
    for l in (self.w,self.a):l.latest=replace(l.latest,received=self.now)
    c.tick(self.link,self.link.get(),self.now)
-   self.assertEqual(self.w.events[-1],('K',255,255,0,0,False))
+   self.assertEqual(self.w.events[-1],('K',200,200,0,0,False))
    self.assertEqual(self.a.events[-1],('K',0,0,0,255,True))
    c.disarm('stop');c.tick(self.link,self.link.get(),self.now)
    self.assertEqual(self.w.events[-1],('R',0));self.assertEqual(self.a.events[-1],('R',0))

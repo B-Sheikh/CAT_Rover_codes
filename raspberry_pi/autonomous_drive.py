@@ -59,7 +59,8 @@ def simulate(cfg, directory, kinds=None):
     import numpy as np
     from dataclasses import replace
     from simulate import scene_scan
-    cfg = dict(cfg, lidar_angle_sign=1, operator_confirm_stations=bool(kinds))
+    # This ideal model has no friction, so it takes the fixed speed-to-PWM scale.
+    cfg = dict(cfg, lidar_angle_sign=1, lidar_speed_control=False, operator_confirm_stations=bool(kinds))
     mission = LidarMission(cfg)
     truth = (0., 0., 0.)
     rng = np.random.default_rng(7)

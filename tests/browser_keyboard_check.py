@@ -53,14 +53,22 @@ def loop():
         done.wait(.02)
 thread=threading.Thread(target=loop);thread.start()
 with tempfile.TemporaryDirectory() as profile:
-    browser=subprocess.Popen([('/usr/lib/chromium/chromium' if Path('/usr/lib/chromium/chromium').exists() else 'chromium'),'--headless','--disable-background-networking','--single-process','--no-zygote','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-extensions','--no-first-run','--no-proxy-server','--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionCheck','--remote-debugging-port=0','--remote-allow-origins=*','--user-data-dir='+profile,'--log-net-log='+profile+'/netlog.json',base],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    browser=subprocess.Popen(['chromium','--headless=new','--no-first-run','--disable-gpu','--no-proxy-server',
+        '--disable-extensions','--password-store=basic','--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionCheck',
+        '--remote-debugging-port=0','--remote-allow-origins=*','--user-data-dir='+profile,base],
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         path=Path(profile)/'DevToolsActivePort'
         for _ in range(100):
             if path.exists():break
             time.sleep(.05)
         port=path.read_text().splitlines()[0]
-        with urlopen(Request(f'http://localhost:{port}/json/new?{base}',method='PUT')) as res:tab=json.load(res)
+        for _ in range(400):
+            with urlopen(f'http://127.0.0.1:{port}/json/list') as res:
+                tab=next((t for t in json.load(res) if t['type']=='page' and t['title'].startswith('CAT Rover')),None)
+            if tab:break
+            time.sleep(.05)
+        else:raise AssertionError('Chromium never opened the dashboard')
         ws=websocket.create_connection(tab['webSocketDebuggerUrl'],timeout=15)
         serial=0
         def call(method,**params):

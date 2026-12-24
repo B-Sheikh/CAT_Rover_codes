@@ -8,6 +8,7 @@ from test_firmware import STUB
 
 ROOT=Path(__file__).resolve().parents[1]
 STUB=STUB.replace('#define CONFIG_IDF_TARGET_ESP32S3 1','#define CONFIG_IDF_TARGET_ESP32 1')
+STUB=STUB.replace('#define INPUT 0','#define INPUT 0\n#define INPUT_PULLUP 2')
 # Track pin ownership and enforce zero PWM before either bucket DIR changes.
 STUB=STUB.replace('int levels[64]={}', 'bool touched[64]={};int levels[64]={}')
 a=STUB.index('void digitalWrite(');b=STUB.index('void attachInterrupt',a)
@@ -75,6 +76,13 @@ int main(){
    assert(abs(applied[2])==(turn?200:60));
   }
   drive();advance();zeros();
+ }else if(!EXCAVATION_ENABLED){
+  assert(!DRIVE_ENABLED);
+  auto old=lastSeq;drive(10,10);assert(lastSeq==old);
+  drive(0,0,255,255,true);assert(!keyboardAuxArmed);
+  drive(0,0,0,0,true);assert(!keyboardAuxArmed);
+  for(int i=0;i<25;i++){drive(0,0,255,255,true);advance();}
+  zeros();
  }else{
   assert(EXCAVATION_ENABLED);
   auto old=lastSeq;drive(10,10);assert(lastSeq==old);
@@ -90,7 +98,7 @@ int main(){
   drive();advance();zeros();assert(!keyboardAuxArmed);
  }
  fakeNow+=301;arbitrate(fakeNow);assert(mode==0);zeros();
- telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
+ telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u,",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
  // Decode an actual checksum-protected six-channel iBUS frame.
  fakeIbus[0]=0x20;fakeIbus[1]=0x40;
  uint16_t transmitted[14];for(int i=0;i<14;i++)transmitted[i]=1500;
@@ -105,7 +113,9 @@ int main(){
  channels[2]=1500;arbitrate(fakeNow);assert(mode==1);
  if(DRIVE_ENABLED)channels[1]=2000;else channels[4]=channels[5]=2000;
  for(int i=0;i<40;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
- if(DRIVE_ENABLED)assert(duties[RL_PWM]==RADIO_MAX_PWM);else assert(duties[BUCKET2_PWM]==255);
+ if(DRIVE_ENABLED)assert(duties[RL_PWM]==RADIO_MAX_PWM);
+ else if(EXCAVATION_ENABLED)assert(duties[BUCKET2_PWM]==255);
+ else zeros();
  if(EXCAVATION_ENABLED){
   // Radio permits a full 3.3-second bucket movement with fresh frames.
   for(int i=0;i<170;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
@@ -135,11 +145,13 @@ class DualFirmwareTests(unittest.TestCase):
   for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,1,True),(2,-1,True)):
    with self.subTest(role=role,sign=sign,encoders=enc),tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp);(folder/'driver').mkdir();(folder/'Arduino.h').write_text(STUB)
+    (folder/'Wire.h').write_text('''#pragma once\n#include <stdint.h>\nclass TwoWire { public: void begin(int,int){} void setClock(int){} void setTimeOut(int){} void beginTransmission(uint8_t){} void write(uint8_t){} int endTransmission(bool=true){return 1;} int requestFrom(uint8_t,uint8_t){return 0;} int read(){return 0;} };\nstatic TwoWire Wire;\n''')
     for name in ('esp_task_wdt.h','esp_arduino_version.h','driver/gpio.h','driver/uart.h'):
      (folder/name).write_text('#include <Arduino.h>\n')
     for name in ('Controller.h','DualConfig.h'):
      content=(ROOT/'esp32/dual_controller'/name).read_text().replace('BUCKET2_SIGN=1;',f'BUCKET2_SIGN={sign};')
      content=content.replace('ENCODERS_ENABLED=true',f'ENCODERS_ENABLED={str(enc).lower()}')
+     if not enc:content=content.replace('MANUAL_ONLY=false','MANUAL_ONLY=true')
      (folder/name).write_text(content)
     (folder/'test.cpp').write_text(f'#define ROVER_ROLE {role}\n'+HARNESS)
     result=subprocess.run(['g++','-std=c++17','-I',tmp,str(folder/'test.cpp'),'-o',str(folder/'check')],capture_output=True,text=True)
