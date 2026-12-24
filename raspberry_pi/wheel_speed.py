@@ -29,6 +29,8 @@ class WheelSpeedPwm:
         self.last = None
 
     def step(self, wheels, measured_motion, now):
+        if self.last is not None and now - self.last > .4:
+            self.reset()  # stopped or interrupted: old power and stall timers no longer apply
         dt = 0. if self.last is None else max(0., min(.1, now - self.last))
         self.last = now
         v, w = measured_motion

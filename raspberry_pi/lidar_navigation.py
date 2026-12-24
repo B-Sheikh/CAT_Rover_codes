@@ -8,6 +8,8 @@ import math
 from collections import deque
 from dataclasses import replace
 
+import numpy as np
+
 from checkpoint_mapping import match_scan
 from lidar import scan_usable
 from navigation import Grid, collision_free, wrap
@@ -49,7 +51,6 @@ class LidarOdometry:
         """Refer every return to the revolution start, using the last measured motion."""
         if len(scan.return_times) != len(scan.points) or not (abs(self.v) > .02 or abs(self.w) > .02):
             return scan
-        import numpy as np
         points = np.asarray(scan.points, float)
         dt = np.asarray(scan.return_times, float) - scan.received
         turn, travel = self.w * dt, self.v * dt
@@ -60,7 +61,6 @@ class LidarOdometry:
 
     def track_landmarks(self, scan, prediction):
         """Pose against where each static landmark was first seen, or None if unsure."""
-        import numpy as np
         spread = np.diag((.05**2, .05**2, .05**2))
         match = self.landmarks.match(scan.points, prediction, spread)
         if match is None:
@@ -149,9 +149,12 @@ class LidarOdometry:
                     refreshed_reference=True
             distance = math.dist(pose[:2], old[:2])
             yaw = wrap(pose[2] - old[2])
-            if (distance > self.cfg['max_wheel_mps'] * dt + .015
-                    or abs(yaw) > self.cfg['max_yaw_radps'] * dt + .025):
-                raise RuntimeError('LiDAR motion exceeds configured speed bounds')
+            # Speed control overshoots a little; braking checks use the measured speed.
+            if (distance > 1.2 * self.cfg['max_wheel_mps'] * dt + .015
+                    or abs(yaw) > 1.2 * self.cfg['max_yaw_radps'] * dt + .025):
+                # Wheels are held at zero while the next revolutions are tried; it
+                # becomes a fault if none is accepted within the tracking gap.
+                raise ScanTrackingError('LiDAR motion exceeds configured speed bounds')
             # Signed forward speed and full translation magnitude for braking checks.
             self.v = ((pose[0]-old[0])*math.cos(old[2])
                       + (pose[1]-old[1])*math.sin(old[2])) / dt
@@ -218,6 +221,7 @@ class LidarMission:
         """Wheel power for a checked speed, raised until the LiDAR measures that speed."""
         if self.speed_control is None:
             return wheel_pwm(left, right, self.cfg)
+        self.powered = True
         return self.speed_control.step((left, right), (self.odom.v, self.odom.w), now)
 
     def plan_to_goal(self, goal):
@@ -245,9 +249,10 @@ class LidarMission:
                 # literally would repeat every back-and-forth move, and retracing
                 # adds more of them, so the rover could shuttle in place forever.
                 last=len(trail)-1
+                places=np.array([p[:2] for p in trail])
                 while last>index:
-                    last=next(i for i in range(index,last+1)
-                              if i==last or math.dist(trail[i][:2],trail[last][:2])<.12)
+                    near=((places[index:last+1]-places[last])**2).sum(axis=1)<.12**2
+                    last=index+int(near.argmax())
                     if math.dist(retrace[-1],trail[last][:2])>=.10:retrace.append(tuple(trail[last][:2]))
                     last-=1
                 if math.dist(retrace[-1],goal)>1e-6:retrace.append(goal)
@@ -294,6 +299,14 @@ class LidarMission:
             self.state = 'COMPLETE' if self.complete else 'WAYPOINT_REACHED'
 
     def step(self, scan, now, drive=False):
+        self.powered = False
+        pwm = self._step(scan, now, drive)
+        if self.speed_control and not self.powered:
+            # Any stop forgets the boost, so the next start is gentle again.
+            self.speed_control.reset()
+        return pwm
+
+    def _step(self, scan, now, drive=False):
         if self.odom.previous is not None and scan.received == self.odom.previous.received:
             scan = self.odom.previous
         else:

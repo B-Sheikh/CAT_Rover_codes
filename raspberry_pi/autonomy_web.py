@@ -78,6 +78,7 @@ class MappingWorker:
             import numpy as np
             from lidar import Lidar, scan_usable
             from lidar_navigation import LidarMission, ScanTrackingError, TrackingGapError
+            from wheel_speed import WheelSpeedPwm
             cfg = dict(self.cfg, operator_confirm_stations=False)
             lidar = Lidar(cfg)
             mission = LidarMission(cfg)
@@ -114,6 +115,7 @@ class MappingWorker:
                 if revision != version:
                     from station_rotation import PickupDeparture
                     rotation=PickupDeparture() if spin else None
+                    rotation_power=WheelSpeedPwm(cfg,'LiDAR scans') if cfg['lidar_speed_control'] else None
                     new_goal=tuple(goal or (0.,0.))
                     if tuple(mission.cfg['waypoints'][0])!=new_goal:
                         mission.path=[]
@@ -166,6 +168,10 @@ class MappingWorker:
                     if rotation is not None:
                         pwm=rotation.step(mission.odom.pose,scan,mission.grid,cfg,began,mission.odom.v,mission.odom.w)
                         mission.state=rotation.state
+                        if rotation_power is not None:
+                            # The fixed scale is too weak to turn a loaded rover.
+                            scale=cfg['max_wheel_mps']/cfg['lidar_drive_max_pwm']
+                            pwm=rotation_power.step(tuple(p*scale for p in pwm),(mission.odom.v,mission.odom.w),began)
                     now = time.monotonic()
                     if not scan_usable(scan, cfg, now):
                         raise ScanTrackingError('Scan expired during navigation processing')
@@ -181,6 +187,7 @@ class MappingWorker:
                     if running and not reachable and not mission.complete:
                         pwm=(0,0)
                         mission.motion.reset()
+                        if mission.speed_control:mission.speed_control.reset()
                         mission.state='WAIT_ROUTE'
                     if rotation is not None:reachable=True
                     # Publish control results per new scan. Build the large display

@@ -142,23 +142,24 @@ class ObstacleTourTests(unittest.TestCase):
         self.assertLess(world.clock[0] - 100, 110)
 
 
-def lidar_laps(settings, seconds=150):
+def lidar_laps(settings, seconds=150, friction=75, gain=.0045, turn=.7):
     """LiDAR map mode in a 5 x 5 m room; motors need 75/255 before they turn."""
     from config import load_config
-    from lidar_navigation import LidarMission
+    from lidar_navigation import LidarMission, ScanTrackingError
     from simulate import scene_scan
     root = Path(__file__).resolve().parents[1] / 'raspberry_pi'
     cfg = load_config(root / 'config.dual.example.json')
     cfg.update(settings, lidar_angle_sign=1, operator_confirm_stations=False, lidar_self_mask_enabled=True,
                waypoints=[[1.6, 0.], [1.6, 1.6], [0., 1.6], [0., 0.]] * 2, waypoint_names=['p'] * 8)
+    holds = 0
     mission, noise = LidarMission(cfg), np.random.default_rng(3)
     pose, speed, pwm, history, worst, now = (0., 0., 0.), [0., 0.], (0, 0), [], 0., 0.
     for tick in range(round(seconds / .01)):
         now = tick * .01
         for i in (0, 1):
-            goal = math.copysign(max(0, abs(pwm[i]) - 75) * .0045, pwm[i])
+            goal = math.copysign(max(0, abs(pwm[i]) - friction) * gain, pwm[i])
             speed[i] += (goal - speed[i]) * .1
-        v, w = sum(speed) / 2, .7 * (speed[1] - speed[0]) / cfg['track_width_m']
+        v, w = sum(speed) / 2, turn * (speed[1] - speed[0]) / cfg['track_width_m']
         x, y, yaw = pose
         pose = x + v*math.cos(yaw)*.01, y + v*math.sin(yaw)*.01, yaw + w*.01
         history = (history + [(now, *pose)])[-20:]
@@ -177,6 +178,12 @@ def lidar_laps(settings, seconds=150):
         scan = Scan(tuple(map(tuple, points.tolist())), start, 1., (), tuple(stamps))
         try:
             pwm = mission.step(scan, now, True)
+        except ScanTrackingError:
+            # The mapping worker holds zero output and tries the next revolution.
+            pwm = (0, 0)
+            mission.motion.reset()
+            holds += 1
+            continue
         except RuntimeError as exc:
             print(f'\nstopped at {now:.1f} s: {exc}; true speed {v:.3f} m/s {w:.3f} rad/s, pwm {pwm}, '
                   f'measured {mission.odom.v:.3f} {mission.odom.w:.3f}, pose {pose}, estimate {mission.odom.pose}')
@@ -186,7 +193,7 @@ def lidar_laps(settings, seconds=150):
         worst = max(worst, math.dist(then[1:3], mission.odom.pose[:2]))
         if mission.complete:
             break
-    print(f'\nLiDAR mode: complete={mission.complete}, waypoint {mission.waypoint}, {now:.0f} s, worst error {worst:.3f} m')
+    print(f'\nLiDAR mode: complete={mission.complete}, waypoint {mission.waypoint}, {now:.0f} s, worst error {worst:.3f} m, {holds} holds')
     return mission, now, worst
 
 
@@ -196,6 +203,21 @@ class LidarModeTests(unittest.TestCase):
         self.assertTrue(mission.complete)
         self.assertLess(worst, .06)
         self.assertLess(seconds, 100)
+
+    def test_stronger_motors_are_held_to_the_requested_speed(self):
+        mission, seconds, worst = lidar_laps({}, 90, friction=40, gain=.007, turn=1.)
+        self.assertTrue(mission.complete)
+        self.assertLess(worst, .06)
+
+    def test_stop_forgets_boosted_power(self):
+        from config import load_config
+        from wheel_speed import WheelSpeedPwm
+        drive = WheelSpeedPwm(load_config(Path(__file__).resolve().parents[1] / 'raspberry_pi/config.dual.example.json'))
+        first = drive.step((.1, .1), (0., 0.), 0.)
+        for i in range(1, 15):
+            boosted = drive.step((.1, .1), (0., 0.), i*.1)
+        self.assertGreater(boosted[0], first[0])
+        self.assertEqual(drive.step((.1, .1), (0., 0.), 5.), first)
 
 
 if __name__ == '__main__':

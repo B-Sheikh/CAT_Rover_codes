@@ -67,7 +67,7 @@ class StaticMap:
             spread = np.hypot((xx - yy) / 2, xy_)
             large, small = (xx + yy) / 2 + spread, (xx + yy) / 2 - spread
             along = np.arctan2(2 * xy_, xx - yy) / 2
-            straight = (total >= 4) & (large > .05**2) & (small < .03 * large)
+            straight = (total >= 4) & (large > .05**2) & (small < np.maximum(.03 * large, .015**2))
             self.solid[part] = ~sparse
             self.normal[part] = np.where(straight[:, None], np.stack((-np.sin(along), np.cos(along)), 1), 0.)
         self.dirty[todo] = False
