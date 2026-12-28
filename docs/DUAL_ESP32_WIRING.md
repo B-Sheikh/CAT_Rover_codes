@@ -41,6 +41,22 @@ Front/rear names retain the existing firmware/harness labels. Manual direction
 corrections are preserved: MANUAL_FORWARD_SIGN=-1 and STEERING_SIGN=-1.
 Verify physical orientation with short unloaded movements after rewiring.
 
+### Which inputs each key drives
+
+With keyboard forward/steering corrections included. Front-left enable GPIO25 and
+front-right enable GPIO32 are HIGH for every key.
+
+| Key | Front-left | Front-right | Rear-left DIR (19) | Rear-right DIR (22) |
+| --- | --- | --- | --- | --- |
+| S | RPWM 13 | RPWM 26 | HIGH | HIGH |
+| W, A, D | LPWM 14 | LPWM 27 | LOW | LOW |
+| Q | RPWM 13 | LPWM 27 | HIGH | LOW |
+| E | LPWM 14 | RPWM 26 | LOW | HIGH |
+
+Rear PWM (18, 21) is active for every key. A front wheel that turns with S but not W
+has good power, enables and motor wiring; check its LPWM wire and buffer channel. The service log
+(`systemctl --user status cat-rover -n 50`) records the ESP32 output for each key press.
+
 ## Wheel encoders — role 2 only
 
 U1 is SN74LVC245A at 3.3 V. Encoder signals enter A; B goes to the ESP32.
@@ -97,6 +113,20 @@ allows `BUCKET2_SIGN=-1` if electrical polarity must be reversed on that side.
 Same PWM does not guarantee matched position or speed. No actuator position,
 skew or end-limit feedback exists in this firmware. Retain suitable hardware
 end limits, reverse escape and mechanical load holding.
+
+### Before connecting a replacement role 2 board
+
+If a role 2 board was damaged, do not connect another until the cause is found. ESP32
+GPIO and 3V3 pins must never see more than 3.3 V.
+
+1. Test a bare board on a USB charger, not the Pi. Then disconnect every wire from the socket.
+2. With power ON and no ESP32 fitted, measure each socket wire against ground. No signal
+   may exceed 3.3 V. The 3V3 wire must read 0 V, because only the ESP32 supplies it.
+3. With all power OFF, check that 3V3, 5V/VIN and GND are not shorted to each other.
+4. Check that U1 and U2 are SN74LVC245A on 3.3 V. The 5 V SN74AHCT245 parts belong only at U3/U4.
+5. Take no power from a Cytron shield's VIN or 5V pin. Use only its PWM, DIR and GND pins.
+6. Reconnect one group at a time with motor power off: ground, IMU, U1, U2, then the shields.
+   Feel the regulator after each step; disconnect at once if it gets hot.
 
 ## MPU-6500 IMU — role 2 I2C
 

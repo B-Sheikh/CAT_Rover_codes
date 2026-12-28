@@ -256,6 +256,27 @@ class KeyboardControl:
                     'boom_effort': self.boom_effort, 'bucket_effort': self.bucket_effort}
 
 
+class KeyLog:
+    """One log line per key hold: what was sent and what the wheel ESP32 put on its pins."""
+    def __init__(self, write=lambda text: print(text, flush=True)):
+        self.write, self.keys = write, []
+
+    def update(self, status, now):
+        keys = [k for k in status.get('keys') or [] if k in 'wasdqe'] if status.get('ready') else []
+        if keys != self.keys:
+            if self.keys:
+                self.write(f"Key {'+'.join(self.keys).upper()} {now-self.since:.1f} s: sent L/R {self.sent}, "
+                           f"ESP32 output FL/RL/FR/RR {self.output}, front enables {self.enables:04b}"
+                           + (f", ended by: {status['error']}" if status.get('error') else ''))
+            self.keys, self.since = keys, now
+            self.sent, self.output, self.enables = [0, 0], [0]*4, 0
+        if keys:
+            larger = lambda old, new: [b if abs(b) > abs(a) else a for a, b in zip(old, new)]
+            self.sent = larger(self.sent, status.get('wheel_pwm') or [0, 0])
+            self.output = larger(self.output, status.get('wheel_output_pwm') or [0]*4)
+            self.enables |= status.get('front_enable_bits') or 0
+
+
 def default_port():
     devices = sorted(Path('/dev/serial/by-id').glob('*Espressif*'))
     return str(devices[0]) if len(devices) == 1 else '/dev/ttyACM0'
@@ -349,6 +370,7 @@ def main():
         last_telemetry_at = 0.
         ports_checked_at = 0.
         logged_error = ''
+        key_log = KeyLog()
         from usb_roles import serial_ports
         try:
             link = open_link()
@@ -440,6 +462,7 @@ def main():
                     if args.auto_arm:
                         raise
                     status = control.tick(None, None, start)
+                key_log.update(status, start)
                 if controller_error != logged_error:
                     # Keep the reason for every dropout; the page only shows the latest one.
                     print('ESP32 link: ' + (controller_error or 'telemetry OK'), flush=True)
