@@ -266,15 +266,14 @@ class KeyLog:
         if keys != self.keys:
             if self.keys:
                 self.write(f"Key {'+'.join(self.keys).upper()} {now-self.since:.1f} s: sent L/R {self.sent}, "
-                           f"ESP32 output FL/RL/FR/RR {self.output}, front enables {self.enables:04b}"
+                           f"ESP32 output FL/RL/FR/RR {self.output}"
                            + (f", ended by: {status['error']}" if status.get('error') else ''))
             self.keys, self.since = keys, now
-            self.sent, self.output, self.enables = [0, 0], [0]*4, 0
+            self.sent, self.output = [0, 0], [0]*4
         if keys:
             larger = lambda old, new: [b if abs(b) > abs(a) else a for a, b in zip(old, new)]
             self.sent = larger(self.sent, status.get('wheel_pwm') or [0, 0])
             self.output = larger(self.output, status.get('wheel_output_pwm') or [0]*4)
-            self.enables |= status.get('front_enable_bits') or 0
 
 
 def default_port():

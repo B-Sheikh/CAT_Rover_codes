@@ -268,9 +268,8 @@ async function refresh(){
     }
     document.querySelector('#state').textContent=`${status.state||'STARTING'} · ESP32 ${status.mode_name||'UNKNOWN'}`;
     document.querySelector('#details').textContent=JSON.stringify({wheel_pwm:status.wheel_pwm,wheel_output_pwm:status.wheel_output_pwm,front_enable_bits:status.front_enable_bits,boom_command:status.boom_command,bucket_command:status.bucket_command,boom_output_pwm:status.boom_output_pwm,bucket_output_pwm:status.bucket_output_pwm,effort:status.effort,encoder_counts:status.counts,fault:status.fault,telemetry_fresh:status.telemetry_fresh,rc:status.rc},null,2);
-    const wheelRead=status.wheel_output_pwm,frontEnables=status.front_enable_bits;
-    const frontOn=(shift)=>frontEnables===null||frontEnables===undefined?'unavailable':((frontEnables>>shift)&3)===3?'on':'off';
-    document.querySelector('#wheel-output-status').textContent=Array.isArray(wheelRead)?`Wheel PWM readback FL/RL/FR/RR: ${wheelRead.join(' / ')} · front enables FL ${frontOn(0)}, FR ${frontOn(2)}`:'Wheel PWM readback unavailable';
+    const wheelRead=status.wheel_output_pwm;
+    document.querySelector('#wheel-output-status').textContent=Array.isArray(wheelRead)?`Wheel PWM readback FL/RL/FR/RR: ${wheelRead.join(' / ')}${status.front_enable_bits===5?'':' · OLD WHEEL FIRMWARE: made for BTS7960 front drivers. Flash the wheel ESP32 after rewiring.'}`:'Wheel PWM readback unavailable';
     document.querySelector('#output-status').textContent=`ESP32 PWM readback · boom: ${status.boom_output_pwm??'unavailable'} · bucket: ${status.bucket_output_pwm??'unavailable'}`;
     document.querySelector('#effort').textContent=status.effort??'–';
     renderDevices(status.devices||[]);document.querySelector('#state').dataset.live=status.armed?'1':'0';

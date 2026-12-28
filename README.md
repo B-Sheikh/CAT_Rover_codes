@@ -3,8 +3,8 @@
 The new profile uses two **classic ESP32-WROOM-32 DevKit boards**:
 
 - **Wheel controller:** four wheel motors, eight encoder signals and radio input.
-- **Excavator controller:** boom and two bucket actuators, with separate PWM/DIR
-  per bucket channel. Both bucket channels allow 100% duty.
+- **Excavator controller:** boom (PWM/DIR) and one BTS7960 that drives both
+  bucket actuators together.
 
 Both boards connect to the Raspberry Pi over separate USB ports. The browser
 controls WASD on the wheel board and I/K/J/L on the excavator board. USB role

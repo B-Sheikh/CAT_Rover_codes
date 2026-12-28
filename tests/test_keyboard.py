@@ -244,11 +244,11 @@ class KeyLogTests(unittest.TestCase):
         idle = {'ready': True, 'keys': [], 'error': ''}
         log.update(idle, 0.)
         for now, pwm in ((1., 0), (1.1, -80), (1.2, -200), (1.3, -150)):
-            log.update(dict(idle, keys=['w'], wheel_pwm=[200, 200], wheel_output_pwm=[pwm]*4, front_enable_bits=15), now)
+            log.update(dict(idle, keys=['w'], wheel_pwm=[200, 200], wheel_output_pwm=[pwm]*4), now)
         log.update(dict(idle, ready=False, error='Stopped'), 1.5)
         log.update(idle, 1.6)
         self.assertEqual(lines, ['Key W 0.5 s: sent L/R [200, 200], ESP32 output FL/RL/FR/RR '
-                                 '[-200, -200, -200, -200], front enables 1111, ended by: Stopped'])
+                                 '[-200, -200, -200, -200], ended by: Stopped'])
 
 if __name__ == '__main__':
     unittest.main()

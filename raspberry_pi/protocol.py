@@ -41,7 +41,7 @@ class Telemetry:
     bucket_output_pwm: int | None = None
     controller_role: int = 0 # 0 legacy single board, 1 wheels, 2 excavator
     wheel_output_pwm: tuple | None = None # FL, RL, FR, RR peripheral settings
-    front_enable_bits: int | None = None # FL R/L bits 0/1, FR R/L bits 2/3
+    front_enable_bits: int | None = None # 5: fronts on the Cytron MDD10; 0/3/12/15: old BTS7960 firmware
     imu_yaw_rate_radps: float | None = None
     imu_valid: bool = False
     imu_age_ms: int | None = None

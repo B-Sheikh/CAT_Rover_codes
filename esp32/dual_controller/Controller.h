@@ -96,41 +96,38 @@ uint16_t crc16(const char* s) {
 }
 void rawMotor(uint8_t i, int value) {
   if(!DRIVE_ENABLED)return;
+  static constexpr uint8_t pwmPin[4]={FL_PWM,RL_PWM,FR_PWM,RR_PWM};
+  static constexpr uint8_t dirPin[4]={FL_DIR,RL_DIR,FR_DIR,RR_DIR};
   value=constrain(value,-MAX_PWM,MAX_PWM)*MOTOR_SIGN[i];
-  if(i==0 || i==2) {
-    uint8_t rp=i==0?FL_RPWM:FR_RPWM, lp=i==0?FL_LPWM:FR_LPWM;
-    uint8_t ren=i==0?FL_REN:FR_REN, len=i==0?FL_LEN:FR_LEN;
-    if(!value) {
-      digitalWrite(ren,LOW);digitalWrite(len,LOW);
-      ledcWrite(rp,0);ledcWrite(lp,0);
-    } else {
-      // Keep enables and active PWM steady for same-direction updates.
-      // Clear the opposite leg before enabling a new direction.
-      uint8_t active=value>0?rp:lp, inactive=value>0?lp:rp;
-      if(ledcRead(inactive)) {
-        digitalWrite(ren,LOW);digitalWrite(len,LOW);ledcWrite(inactive,0);
-      }
-      ledcWrite(active,abs(value));
-      digitalWrite(ren,HIGH);digitalWrite(len,HIGH);
-    }
-  } else {
-    uint8_t pwm=i==1?RL_PWM:RR_PWM, dir=i==1?RL_DIR:RR_DIR;
-    int direction=value>=0?HIGH:LOW;
-    if(gpio_get_level((gpio_num_t)dir)!=direction){ledcWrite(pwm,0);digitalWrite(dir,direction);}
-    ledcWrite(pwm,abs(value));
-  }
+  int direction=value>=0?HIGH:LOW;
+  // Cytron sign-magnitude: clear PWM before every direction change.
+  if(gpio_get_level((gpio_num_t)dirPin[i])!=direction){ledcWrite(pwmPin[i],0);digitalWrite(dirPin[i],direction);}
+  ledcWrite(pwmPin[i],abs(value));
 }
-// Classic ESP32 has enough LEDC channels; excavator uses three PWM channels.
-bool initBucket2Pwm(){return ledcAttach(BUCKET2_PWM,1000,8);}
-bool writeBucket2Pwm(int duty){return ledcWrite(BUCKET2_PWM,duty);}
+// One BTS7960 moves both bucket actuators. Only one leg may carry PWM at a time.
+bool writeBucket(int value){
+  if(!value){
+    digitalWrite(BUCKET_EN,LOW);
+    bool right=ledcWrite(BUCKET_RPWM,0),left=ledcWrite(BUCKET_LPWM,0);
+    return right && left;
+  }
+  uint8_t active=value>0?BUCKET_RPWM:BUCKET_LPWM,inactive=value>0?BUCKET_LPWM:BUCKET_RPWM;
+  if(ledcRead(inactive)){
+    digitalWrite(BUCKET_EN,LOW);
+    if(!ledcWrite(inactive,0))return false;
+  }
+  if(!ledcWrite(active,abs(value)))return false;
+  digitalWrite(BUCKET_EN,HIGH);
+  return true;
+}
 uint32_t auxStarted[2]={},auxReverse[2]={};
 bool auxRunning[2]={},auxBlocked[2]={};
 int auxSign[2]={},auxApplied[2]={},keyboardAux[2]={};
 bool keyboardAuxArmed=false;
 void stopImplements() {
   if(EXCAVATION_ENABLED){
-    ledcWrite(BOOM_PWM,0);ledcWrite(BUCKET_PWM,0);writeBucket2Pwm(0);
-    digitalWrite(BOOM_DIR,LOW);digitalWrite(BUCKET_DIR,LOW);digitalWrite(BUCKET2_DIR,LOW);
+    ledcWrite(BOOM_PWM,0);writeBucket(0);
+    digitalWrite(BOOM_DIR,LOW);
   }
   auxApplied[0]=auxApplied[1]=0;
 }
@@ -161,31 +158,13 @@ void implements(uint32_t now) {
       }
       ledcWrite(BOOM_PWM,abs(value));
     }
-    else {
-      // SHIELD-MDD10: independent PWM and DIR; motor outputs stay separate.
-      // PWM LOW brakes both channels. Clear duty before every direction change.
-      int direction=value>0?LOW:HIGH;
-      int direction2=(value*BUCKET2_SIGN)>0?LOW:HIGH;
-      if(gpio_get_level((gpio_num_t)BUCKET_DIR)!=direction ||
-         gpio_get_level((gpio_num_t)BUCKET2_DIR)!=direction2){
-        ledcWrite(BUCKET_PWM,0);
-        if(!writeBucket2Pwm(0)){outputsReady=false;stopMotors();return;}
-        digitalWrite(BUCKET_DIR,direction);digitalWrite(BUCKET2_DIR,direction2);
-      }
-      ledcWrite(BUCKET_PWM,abs(value));
-      int secondDuty=(abs(value)*BUCKET2_PWM_PERCENT+50)/100;
-      if(!writeBucket2Pwm(secondDuty)){outputsReady=false;stopMotors();return;}
-    }
+    else if(!writeBucket(value)){outputsReady=false;stopMotors();return;}
   }
 }
 void stopMotors() {
   keyboardAuxArmed=false;keyboardAux[0]=keyboardAux[1]=0;
   stopImplements();
   for(uint8_t i=0;i<2;i++){auxRunning[i]=false;auxBlocked[i]=false;auxStarted[i]=0;}
-  if(DRIVE_ENABLED){
-    digitalWrite(FL_REN,LOW);digitalWrite(FL_LEN,LOW);
-    digitalWrite(FR_REN,LOW);digitalWrite(FR_LEN,LOW);
-  }
   for(uint8_t i=0;i<4;i++){ rawMotor(i,0);applied[i]=0;integral[i]=0;stalledSince[i]=0; }
 }
 void changeMode(uint8_t next) {
@@ -409,6 +388,9 @@ void control(uint32_t now) {
     applied[i]=output;rawMotor(i,output);
   }
 }
+// The last wheel field held the front BTS7960 enables, which could only read 0, 3, 12
+// or 15. 5 tells the Pi that this firmware drives the fronts through the MDD10.
+constexpr unsigned FRONT_DRIVER_MARK=5;
 void telemetry(uint32_t now) {
   if(txPos<txLen){int n=min((int)(txLen-txPos),Serial.availableForWrite());
     if(n>0){Serial.write((uint8_t*)tx+txPos,n);txPos+=n;}return;}
@@ -416,7 +398,7 @@ void telemetry(uint32_t now) {
   snapshot(c);
   // Read programmed PWM duty back from the peripheral; this is not voltage feedback.
   int boomRead=EXCAVATION_ENABLED?min((int)ledcRead(BOOM_PWM),255):0;
-  int bucketRead=EXCAVATION_ENABLED?min((int)ledcRead(BUCKET_PWM),255):0;
+  int bucketRead=EXCAVATION_ENABLED?min((int)max(ledcRead(BUCKET_RPWM),ledcRead(BUCKET_LPWM)),255):0;
   if(auxApplied[0]<0)boomRead=-boomRead;
   if(auxApplied[1]<0)bucketRead=-bucketRead;
   snprintf(tx,sizeof(tx),"T,%lu,%lu,%u,%u,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u,%u,%u,%d,%d,%u",
@@ -427,14 +409,11 @@ void telemetry(uint32_t now) {
     EXCAVATION_ENABLED && outputsReady && (mode==3?keyboardAuxArmed:mode==1),
     (auxBlocked[0]?1:0)|(auxBlocked[1]?2:0),boomRead,bucketRead,CONTROLLER_ROLE);
   if(DRIVE_ENABLED){
-    int fl=min((int)ledcRead(FL_RPWM),255)-min((int)ledcRead(FL_LPWM),255);
-    int fr=min((int)ledcRead(FR_RPWM),255)-min((int)ledcRead(FR_LPWM),255);
-    int rl=min((int)ledcRead(RL_PWM),255)*(gpio_get_level((gpio_num_t)RL_DIR)?1:-1);
-    int rr=min((int)ledcRead(RR_PWM),255)*(gpio_get_level((gpio_num_t)RR_DIR)?1:-1);
-    unsigned enables=gpio_get_level((gpio_num_t)FL_REN) | (gpio_get_level((gpio_num_t)FL_LEN)<<1)
-      | (gpio_get_level((gpio_num_t)FR_REN)<<2) | (gpio_get_level((gpio_num_t)FR_LEN)<<3);
+    auto signedDuty=[](uint8_t pwm,uint8_t dir){return min((int)ledcRead(pwm),255)*(gpio_get_level((gpio_num_t)dir)?1:-1);};
+    int fl=signedDuty(FL_PWM,FL_DIR),rl=signedDuty(RL_PWM,RL_DIR);
+    int fr=signedDuty(FR_PWM,FR_DIR),rr=signedDuty(RR_PWM,RR_DIR);
     uint16_t used=strlen(tx);
-    snprintf(tx+used,sizeof(tx)-used,",%d,%d,%d,%d,%u",fl,rl,fr,rr,enables);
+    snprintf(tx+used,sizeof(tx)-used,",%d,%d,%d,%d,%u",fl,rl,fr,rr,FRONT_DRIVER_MARK);
   }
   if(CONTROLLER_ROLE==2){
     uint16_t used=strlen(tx);
@@ -448,11 +427,11 @@ void setup() {
   for(uint8_t p:OUTPUT_PINS){digitalWrite(p,LOW);pinMode(p,OUTPUT);}
   outputsReady=true;
   if(DRIVE_ENABLED){
-    const uint8_t pwmPins[]={FL_RPWM,FL_LPWM,FR_RPWM,FR_LPWM,RL_PWM,RR_PWM};
+    const uint8_t pwmPins[]={FL_PWM,FR_PWM,RL_PWM,RR_PWM};
     for(uint8_t p:pwmPins)if(!ledcAttach(p,1000,8))outputsReady=false;
   }
   if(EXCAVATION_ENABLED){
-    if(!ledcAttach(BOOM_PWM,1000,8) || !ledcAttach(BUCKET_PWM,1000,8) || !initBucket2Pwm())outputsReady=false;
+    if(!ledcAttach(BOOM_PWM,1000,8) || !ledcAttach(BUCKET_RPWM,1000,8) || !ledcAttach(BUCKET_LPWM,1000,8))outputsReady=false;
   }
   stopMotors();
   if(ENCODER_CAPTURE_ENABLED) {

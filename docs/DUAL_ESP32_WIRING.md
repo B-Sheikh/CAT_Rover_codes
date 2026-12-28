@@ -13,49 +13,48 @@ to one driver input.
 
 ## Wheel board — role 1
 
-Use U3/U4 SN74AHCT245 buffers, powered at regulated 5 V, for wheel outputs.
-Each row is ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
+All four wheels use Cytron PWM/DIR drivers. The two front wheels share one
+two-channel **SHIELD-MDD10** (the former bucket driver); each rear wheel keeps
+its SHIELD-MD10. Signals pass through U3, an SN74AHCT245 on regulated 5 V:
+ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
 
-| Motor | Signal | GPIO | Buffer | Driver input / selector |
+| Motor | Signal | GPIO | Buffer | Shield input / selector |
 | --- | --- | --- | --- | --- |
-| Front-left BTS7960 | RPWM | 13 | U3 A1/B1 | RPWM |
-| Front-left BTS7960 | LPWM | 14 | U3 A2/B2 | LPWM |
-| Front-left BTS7960 | Enable | 25 | U4 A1/B1 | Both R_EN and L_EN |
-| Front-right BTS7960 | RPWM | 26 | U3 A3/B3 | RPWM |
-| Front-right BTS7960 | LPWM | 27 | U3 A4/B4 | LPWM |
-| Front-right BTS7960 | Enable | 32 | U4 A2/B2 | Both R_EN and L_EN |
+| Front-left, MDD10 channel 1 | PWM | 13 | U3 A1/B1 | D5; select PWM1 D5 |
+| Front-left, MDD10 channel 1 | DIR | 14 | U3 A2/B2 | D4; select DIR1 D4 |
+| Front-right, MDD10 channel 2 | PWM | 26 | U3 A3/B3 | D10; select PWM2 D10 |
+| Front-right, MDD10 channel 2 | DIR | 27 | U3 A4/B4 | D12; select DIR2 D12 |
 | Rear-left SHIELD-MD10 | PWM | 18 | U3 A5/B5 | D3; select PWM D3 |
 | Rear-left SHIELD-MD10 | DIR | 19 | U3 A6/B6 | D4; select DIR D4 |
 | Rear-right SHIELD-MD10 | PWM | 21 | U3 A7/B7 | D9; select PWM D9 |
 | Rear-right SHIELD-MD10 | DIR | 22 | U3 A8/B8 | D12; select DIR D12 |
 
-Each BTS7960 now has one enable signal driving both of that module's enable
-inputs. Disconnect the previous separate enable wires before joining its
-inputs to the single new buffer output. Never join two buffer outputs.
-Each module: VCC=regulated 5 V, GND=common, B+/B-=motor supply,
-M+/M-=its motor. Leave R_IS/L_IS disconnected and insulated.
-Each rear shield: its motor output pair -> its motor; protected motor supply
--> POWER+/POWER-. Follow the exact shield revision's logic power arrangement.
+GPIO25 and GPIO32 (the old BTS7960 enables) are now unused on this board. Remove
+their wires. The MDD10 selector jumpers stay where they were for the bucket.
 
-Front/rear names retain the existing firmware/harness labels. Manual direction
-corrections are preserved: MANUAL_FORWARD_SIGN=-1 and STEERING_SIGN=-1.
-Verify physical orientation with short unloaded movements after rewiring.
+MDD10 power: M1A/M1B -> front-left motor, M2A/M2B -> front-right motor. Protected
+motor supply -> VB+/VB-, 7-30 V. It is rated 10 A continuous per channel, so each front
+motor's working current must stay below that. Keep the shield's logic supply arrangement
+as it was, and never join its 5 V to the Pi or ESP32 5 V. D-labels belong to each shield
+separately: D4 and D12 on different shields must not be joined.
 
-### Which inputs each key drives
+Front/rear names retain the existing firmware/harness labels. If one front wheel
+turns opposite to the rear wheel on the same side, turn motor power off and swap that
+motor's two wires at the MDD10 (or set its `MOTOR_SIGN` to -1 and reflash).
 
-With keyboard forward/steering corrections included. Front-left enable GPIO25 and
-front-right enable GPIO32 are HIGH for every key.
+### Which way each key drives
 
-| Key | Front-left | Front-right | Rear-left DIR (19) | Rear-right DIR (22) |
+With keyboard forward/steering corrections included. PWM is active on all four wheels.
+
+| Key | Front-left DIR (14) | Rear-left DIR (19) | Front-right DIR (27) | Rear-right DIR (22) |
 | --- | --- | --- | --- | --- |
-| S | RPWM 13 | RPWM 26 | HIGH | HIGH |
-| W, A, D | LPWM 14 | LPWM 27 | LOW | LOW |
-| Q | RPWM 13 | LPWM 27 | HIGH | LOW |
-| E | LPWM 14 | RPWM 26 | LOW | HIGH |
+| S | HIGH | HIGH | HIGH | HIGH |
+| W, A, D | LOW | LOW | LOW | LOW |
+| Q | HIGH | HIGH | LOW | LOW |
+| E | LOW | LOW | HIGH | HIGH |
 
-Rear PWM (18, 21) is active for every key. A front wheel that turns with S but not W
-has good power, enables and motor wiring; check its LPWM wire and buffer channel. The service log
-(`systemctl --user status cat-rover -n 50`) records the ESP32 output for each key press.
+The service log (`systemctl --user status cat-rover -n 50`) records the ESP32 output
+for each key press.
 
 ## Wheel encoders — role 2 only
 
@@ -89,30 +88,32 @@ the Pi uses role-2 encoder/gyro data and AprilTag corrections to estimate path.
 
 ## Excavator board — role 2
 
-Use direct 3.3 V GPIO signals to the confirmed Cytron PWM/DIR inputs. Remove
-any old signal-buffer outputs from these inputs first. The two boards can
-reuse the same GPIO numbers because they are electrically separate outputs.
+The boom keeps its SHIELD-MD10 with direct 3.3 V signals. **One BTS7960 drives both
+bucket actuators**, connected in parallel. Its inputs need 5 V logic, so its signals
+go through U4, the SN74AHCT245 on regulated 5 V that the front enables used before.
 
-| Function | Board 2 GPIO | Shield input/header and selector |
-| --- | --- | --- |
-| Boom PWM | 18 | Boom SHIELD-MD10 PWM D9 |
-| Boom DIR | 19 | Boom SHIELD-MD10 DIR D12 |
-| Bucket channel 1 PWM | 25 | Bucket SHIELD-MDD10 PWM1 D5 |
-| Bucket channel 1 DIR | 26 | Bucket SHIELD-MDD10 DIR1 D4 |
-| Bucket channel 2 PWM | 27 | Bucket SHIELD-MDD10 PWM2 D10 |
-| Bucket channel 2 DIR | 32 | Bucket SHIELD-MDD10 DIR2 D12 |
+| Function | Board 2 GPIO | Buffer | Driver input |
+| --- | --- | --- | --- |
+| Boom PWM | 18 | direct | Boom SHIELD-MD10 PWM D9 |
+| Boom DIR | 19 | direct | Boom SHIELD-MD10 DIR D12 |
+| Bucket RPWM | 25 | U4 A1/B1 | BTS7960 RPWM |
+| Bucket LPWM | 27 | U4 A2/B2 | BTS7960 LPWM |
+| Bucket enable | 26 | U4 A3/B3 | BTS7960 R_EN and L_EN, joined |
 
-Move both the signal wires and physical selector jumpers. D12 on the boom
-shield and D12 on the bucket shield are separate connections; do not join them.
-Boom output pair -> boom actuator. M1A/M1B -> bucket actuator 1;
-M2A/M2B -> bucket actuator 2. Keep motor output pairs separate.
+GPIO32 is now unused on this board. U4 is powered at 5 V: connect ESP32 pins only to its
+A side, with DIR tied to its own 5 V VCC. A reversed buffer would put 5 V into the ESP32.
 
-Both bucket channels default to 100% effort, up to 255/255. Independent DIR2
-allows `BUCKET2_SIGN=-1` if electrical polarity must be reversed on that side.
-`BUCKET2_PWM_PERCENT` (1..100) scales its effort if later tuning is needed.
-Same PWM does not guarantee matched position or speed. No actuator position,
-skew or end-limit feedback exists in this firmware. Retain suitable hardware
-end limits, reverse escape and mechanical load holding.
+BTS7960: VCC = regulated 5 V, GND = common, B+/B- = protected motor supply. Leave R_IS and
+L_IS disconnected and insulated. M+ -> the same-colour wire of both actuators,
+M- -> the other wire of both. Test each actuator alone first. If one moves the opposite
+way, swap that actuator's two wires before connecting both: two actuators pushing
+against each other can bend the bucket. If J/L are both reversed, swap M+ and M-, or set
+`BUCKET_SIGN=-1` and reflash.
+
+Both actuators now always get the same power. The firmware cannot trim or stop one alone,
+and there is no position or end-limit feedback. Fuse the branch for the two actuators
+together, below the limit of the driver and wiring. Stop at once if the bucket racks.
+On stop the driver is disabled, so the actuators coast instead of being braked.
 
 ### Before connecting a replacement role 2 board
 
@@ -125,7 +126,7 @@ GPIO and 3V3 pins must never see more than 3.3 V.
 3. With all power OFF, check that 3V3, 5V/VIN and GND are not shorted to each other.
 4. Check that U1 and U2 are SN74LVC245A on 3.3 V. The 5 V SN74AHCT245 parts belong only at U3/U4.
 5. Take no power from a Cytron shield's VIN or 5V pin. Use only its PWM, DIR and GND pins.
-6. Reconnect one group at a time with motor power off: ground, IMU, U1, U2, then the shields.
+6. Reconnect one group at a time with motor power off: ground, IMU, U1, U2, U4, then the boom.
    Feel the regulator after each step; disconnect at once if it gets hot.
 
 ## MPU-6500 IMU — role 2 I2C
@@ -176,7 +177,7 @@ The independent cutoff must remove power from every wheel and implement driver.
 Motor supply voltage must match each actuator/motor and driver rating.
 
 Fit 10 kOhm pulldowns on every used U3/U4 input and driver PWM/enable input.
-Fit 10 kOhm pulldowns from board 2's PWM GPIO18/25/27 signals to ground.
+Fit 10 kOhm pulldowns from board 2's GPIO18/25/26/27 signals to ground.
 A pulldown connects signal-to-ground, not in series with the signal.
 Each buffer DIR -> its own VCC, /OE -> GND, and 100 nF across VCC/GND.
 Ground unused buffer A inputs and leave unused B outputs open.
@@ -201,6 +202,9 @@ Connect one labeled board at a time initially to identify each port.
 ls -l /dev/serial/by-id/
 systemctl --user stop cat-rover.service
 ./scripts/upload_dual_firmware.sh /dev/serial/by-id/WHEEL_BOARD /dev/serial/by-id/EXCAVATOR_BOARD
+# Or one board only:
+./scripts/upload_dual_firmware.sh wheel /dev/serial/by-id/WHEEL_BOARD
+./scripts/upload_dual_firmware.sh excavator /dev/serial/by-id/EXCAVATOR_BOARD
 cp raspberry_pi/config.dual.example.json raspberry_pi/config.dual.json
 ```
 

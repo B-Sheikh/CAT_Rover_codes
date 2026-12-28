@@ -52,7 +52,7 @@ def loop():
     while not done.is_set():
         now=time.monotonic()
         wheel_readback=(10,-20,30,-40) if show_wheel_diagnostics[0] else (0,0,0,0)
-        enables=15 if show_wheel_diagnostics[0] else 0
+        enables=5 if show_wheel_diagnostics[0] else 0
         pkt=replace(Telemetry(int(now*1000)&0xffffffff,link.epoch,link.mode,0,(0,)*4,(0,)*4,now,True,link.aux_armed,link.limits),
                     wheel_output_pwm=wheel_readback,front_enable_bits=enables)
         server.publish(supervisor.tick(link,pkt,now))
@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as profile:
             raise AssertionError(desc+' | URL='+str(js('location.href'))+' | '+str(server.status)+' | '+str(js('document.body.innerText')))
         wait(lambda:call('Page.getFrameTree')['frameTree']['frame'].get('url','').startswith(base),'Navigation ready',timeout=30)
         wait(lambda:js('typeof stamp!=="undefined"&&stamp!==null'),'Page JS initialized',timeout=30)
-        wait(lambda:js('document.getElementById("wheel-output-status").textContent.includes("10 / -20 / 30 / -40") && document.getElementById("wheel-output-status").textContent.includes("FL on, FR on")'),'Front wheel diagnostics')
+        wait(lambda:js('document.getElementById("wheel-output-status").textContent.includes("10 / -20 / 30 / -40") && !document.getElementById("wheel-output-status").textContent.includes("OLD WHEEL")'),'Front wheel diagnostics')
         show_wheel_diagnostics[0]=False
         js('document.getElementById("arm").click()')
         wait(lambda:control.ready,'Armed')
