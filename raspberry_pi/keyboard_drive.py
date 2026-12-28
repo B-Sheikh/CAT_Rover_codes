@@ -273,7 +273,8 @@ class KeyLog:
         if keys:
             larger = lambda old, new: [b if abs(b) > abs(a) else a for a, b in zip(old, new)]
             self.sent = larger(self.sent, status.get('wheel_pwm') or [0, 0])
-            self.output = larger(self.output, status.get('wheel_output_pwm') or [0]*4)
+            # Latest, not largest: the first readings still show the previous key.
+            self.output = list(status.get('wheel_output_pwm') or [0]*4)
 
 
 def default_port():

@@ -237,13 +237,13 @@ class KeyboardHTTPTests(unittest.TestCase):
 
 
 class KeyLogTests(unittest.TestCase):
-    def test_each_hold_is_logged_once_with_the_largest_output(self):
+    def test_each_hold_is_logged_once_with_its_own_final_output(self):
         from keyboard_drive import KeyLog
         lines = []
         log = KeyLog(lines.append)
         idle = {'ready': True, 'keys': [], 'error': ''}
         log.update(idle, 0.)
-        for now, pwm in ((1., 0), (1.1, -80), (1.2, -200), (1.3, -150)):
+        for now, pwm in ((1., 200), (1.1, 0), (1.2, -120), (1.3, -200)):
             log.update(dict(idle, keys=['w'], wheel_pwm=[200, 200], wheel_output_pwm=[pwm]*4), now)
         log.update(dict(idle, ready=False, error='Stopped'), 1.5)
         log.update(idle, 1.6)
