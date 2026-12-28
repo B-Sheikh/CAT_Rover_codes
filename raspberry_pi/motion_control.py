@@ -7,6 +7,12 @@ def clamp(value, low, high):
     return max(low, min(high, value))
 
 
+def forward_wheels(left, right, cfg):
+    """With `forward_only`, keep the turn rate but swing around the slower side."""
+    lowest = min(left, right, 0.) if cfg.get('forward_only') else 0.
+    return left-lowest, right-lowest
+
+
 class SmoothFollower:
     def __init__(self):
         self.reset()
@@ -69,6 +75,17 @@ class SmoothFollower:
                 self.aligning = False
         elif abs(error) > math.radians(75):
             self.aligning = True
+        forward_only = cfg.get('forward_only', False)
+        if forward_only and self.aligning:
+            # Swinging around one side cannot reach a target inside that circle:
+            # its distance from the stopped side never changes. Drive past it first.
+            dx, dy = target[0]-pose[0], target[1]-pose[1]
+            ahead = dx*math.cos(pose[2])+dy*math.sin(pose[2])
+            aside = -dx*math.sin(pose[2])+dy*math.cos(pose[2])
+            radius = cfg['track_width_m']/2
+            if math.hypot(ahead, aside-math.copysign(radius, aside)) < radius+.10:
+                self.aligning = False
+                error = 0.
         corrected = math.copysign(max(0., abs(error)-math.radians(2)), error)
         alignment = max(0., math.cos(error))**2
         approach = min(1., distance/.45)
@@ -82,6 +99,8 @@ class SmoothFollower:
             desired_w = (2*abs(target_v)*math.sin(corrected)/lookahead
                          + .55*corrected*(1-alignment))
         target_w = cfg['max_yaw_radps']*math.tanh(desired_w/cfg['max_yaw_radps'])
+        if self.aligning and forward_only:
+            target_v = abs(target_w)*cfg['track_width_m']/2
         ratio = cfg.get('navigation_min_inner_ratio', 0.)
         if not self.aligning and ratio:
             limit = 2*abs(target_v)*(1-ratio)/((1+ratio)*cfg['track_width_m'])
@@ -95,6 +114,7 @@ class SmoothFollower:
         w = self.w+clamp(filtered_w-self.w, -cfg['navigation_yaw_accel_radps2']*dt,
                         cfg['navigation_yaw_accel_radps2']*dt)
         left, right = v-w*cfg['track_width_m']/2, v+w*cfg['track_width_m']/2
+        left, right = forward_wheels(left, right, cfg)
         scale = max(1., abs(left)/cfg['max_wheel_mps'], abs(right)/cfg['max_wheel_mps'])
         # Every resulting command must still pass the caller's swept-body check.
         return left/scale, right/scale

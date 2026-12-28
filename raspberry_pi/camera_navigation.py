@@ -20,6 +20,11 @@ class CameraNavigation:
         from lidar import Lidar
         from arena_frame import rulebook_to_internal
 
+        self.motion = None
+        if cfg.get('lidar_odometry'):
+            from lidar_wheels import LidarWheels, lidar_motion_config
+            cfg = lidar_motion_config(cfg)
+            self.motion = LidarWheels(cfg)
         self.cfg = cfg
         samples = cfg['assumed_samples']
         calibration_path = samples['camera_calibration_path']
@@ -72,7 +77,8 @@ class CameraNavigation:
             for sign, diameter, counts in zip(cfg['encoder_sign'], cfg['wheel_diameter_m'], cfg['counts_per_rev'])
         )
         self.last_stamp = None
-        self.processed_frame = None
+        self.queued_frame = None
+        self.waiting_tags = deque(maxlen=30)
         self.last_detection = None
         self.slip_limit = samples['slip_threshold_m']
         self.started_at=time.monotonic()
@@ -127,10 +133,18 @@ class CameraNavigation:
             if now - self.started_at <= 5. and not self.localization.locked:
                 return 'WAIT_LIDAR'
             raise RuntimeError(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
+        if self.motion is not None:
+            # Role 2 is not needed: the LiDAR measures travel and turning.
+            packet = self.motion.update(packet, scan, now)
+            if packet is None:
+                if now - self.started_at > 30. and not self.localization.locked:
+                    raise RuntimeError(f'LiDAR cannot track position here: {self.motion.problem}. '
+                                       'It needs walls or large objects within its range')
+                return 'WAIT_SCAN_MATCH'
         if (packet is None or not packet.imu_valid or packet.imu_yaw_rate_radps is None
                 or packet.imu_age_ms is None or packet.imu_age_ms > 50):
             raise RuntimeError('Fresh role-2 MPU-6500 telemetry is required')
-        if not 0 <= now - packet.received <= .20:
+        if not 0 <= now - packet.received <= (self.cfg['lidar_max_age_s'] if self.motion else .20):
             raise RuntimeError('Wheel encoder telemetry is stale')
 
         if self.ekf.stamp is None and now-self.started_at > 30.:
@@ -143,7 +157,7 @@ class CameraNavigation:
                 dt = 0.
             else:
                 dt_ms = delta32(packet.ms, self.previous_esp_ms)
-                if not 0 < dt_ms <= 500:
+                if not 0 < dt_ms <= (5000 if self.motion else 500):
                     raise RuntimeError('Encoder telemetry clock gap exceeds 0.5 s')
                 self.unwrapped_ms += dt_ms
                 dt = dt_ms / 1000.
@@ -174,8 +188,13 @@ class CameraNavigation:
                 self.motion_window.popleft()
             self.stationary = (stamp - self.motion_window[0][0] >= .25
                                and not any(motion for _, motion in self.motion_window))
-            self.ekf.predict_counts(stamp, left / self.ekf.wheel_m, right / self.ekf.wheel_m,
-                                    gyro, slip_limit_m=self.slip_limit)
+            # A LiDAR search can span several revolutions; the filter takes short steps.
+            start = self.ekf.stamp
+            steps = 1 if start is None else max(1, math.ceil((stamp - start) / .45))
+            for i in range(1, steps + 1):
+                self.ekf.predict_counts(stamp if i == steps else start + (stamp - start) * i / steps,
+                                        left / steps / self.ekf.wheel_m, right / steps / self.ekf.wheel_m,
+                                        gyro, slip_limit_m=self.slip_limit)
             self.last_stamp = stamp
 
         if self.ekf.stamp is None:
@@ -187,9 +206,16 @@ class CameraNavigation:
             detected, observations, error = self.last_detection, list(self.tags), self.tag_error
         if error:
             raise RuntimeError(f'AprilTag processing failed: {error}')
-        if (detected is not None and self.ekf.stamp is not None
-                and detected <= self.ekf.stamp and detected != self.processed_frame):
-            self.processed_frame = detected
+        if detected is not None and detected != self.queued_frame:
+            self.queued_frame = detected
+            self.waiting_tags.append((detected, observations))
+        # Motion samples can trail the camera, by up to a revolution with LiDAR
+        # motion. Hold each sighting until the pose history reaches it.
+        ready = None
+        while self.waiting_tags and self.waiting_tags[0][0] <= self.ekf.stamp:
+            ready = self.waiting_tags.popleft()
+        if ready is not None:
+            detected, observations = ready
             if 0 <= now - detected <= .5 and observations:
                 # Contradictory tag poses cannot establish a lock.
                 best = min(observations, key=lambda obs: obs['distance_m'])

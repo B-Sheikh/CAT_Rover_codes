@@ -60,7 +60,14 @@ def arc_mix(keys, effort, turn_effort):
     return throttle*left, throttle*right
 
 
+def forward_mix(keys, wheels):
+    """Reverse is unavailable: S stops, and Q/E swing around the stopped side."""
+    return (0, 0) if 's' in keys else tuple(max(0, value) for value in wheels)
+
+
 class KeyboardControl:
+    forward_only = False
+
     def __init__(self, effort=200, boom_effort=255, bucket_effort=255, auto_arm=False, turn_effort=None, arc_steering=False):
         self.lock = threading.RLock()
         self.effort = effort
@@ -207,6 +214,8 @@ class KeyboardControl:
                     if now >= self.zero_until:
                         if self.arc_steering:
                             target = arc_mix(self.keys, self.effort, self.turn_effort or self.effort)
+                            if self.forward_only:
+                                target = forward_mix(self.keys, target)
                             dt = .05 if self.shaped_at is None else max(0., min(.1, now-self.shaped_at))
                             if (('q' in self.keys or 'e' in self.keys)
                                     and abs(sum(self.shaped_wheels))>1e-6):
@@ -223,6 +232,8 @@ class KeyboardControl:
                             left,right = map(round,self.shaped_wheels)
                         else:
                             left, right = mix(self.keys, self.effort, self.turn_effort)
+                            if self.forward_only:
+                                left, right = forward_mix(self.keys, (left, right))
                     if self.implements_armed:
                         if not self.implements_ready:
                             left = right = 0  # neutral excavator arming handshake
@@ -238,6 +249,7 @@ class KeyboardControl:
                     'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode] if pkt else 'UNKNOWN',
                     'fault': pkt.fault if pkt else None, 'telemetry_fresh': fresh,
                     'keys': sorted(self.keys), 'wheel_pwm': [left, right], 'effort': self.effort,
+                    'forward_only': self.forward_only, 'reverse_refused': self.forward_only and 's' in self.keys,
                     'rc': list(pkt.rc) if pkt else None,
                     'counts': list(pkt.counts) if pkt else None,
                     'imu_valid': bool(fresh and pkt.imu_valid) if pkt else False,
@@ -361,6 +373,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     from autonomy_web import RoverControl
     control = RoverControl(KeyboardControl(args.effort, args.boom_effort, args.bucket_effort, auto_arm=args.auto_arm, turn_effort=args.turn_effort, arc_steering=args.arc_steering), args.config)
+    control.keyboard.forward_only = connection_config['forward_only']
     with ExitStack() as stack:
         link = None
         controller_error = ''

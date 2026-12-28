@@ -19,7 +19,7 @@ def camera_navigation_ready(c, *, route_only=False):
             or c.get('calibration_confirmed') is not True
             or c.get('measurement_status')!='CONFIRMED'
             or c.get('competition_mode') is not True or c.get('controller_layout')!='dual'
-            or s.get('imu_confirmed') is not True or s.get('camera_mount')!='fixed_rear'):
+            or c.get('lidar_odometry') is not True and s.get('imu_confirmed') is not True or s.get('camera_mount')!='fixed_rear'):
         return False
     open_space=c.get('open_space_mode') is True
     if c.get('camera')!='usb' or not open_space and c.get('lidar_mode')!='pitched':
@@ -67,7 +67,7 @@ def camera_navigation_blockers(c, *, route_only=False):
     if c.get('competition_mode') is not True:blockers.append('competition_mode is disabled')
     if c.get('controller_layout')!='dual':
         blockers.append(f'controller_layout is {c.get("controller_layout", "missing")!r}; AprilTag navigation requires role 1 wheel drive plus role 2 encoder/IMU telemetry, even with excavator outputs unused')
-    if s.get('imu_confirmed') is not True:blockers.append('IMU calibration is not confirmed')
+    if c.get('lidar_odometry') is not True and s.get('imu_confirmed') is not True:blockers.append('IMU calibration is not confirmed')
     if s.get('camera_mount')!='fixed_rear':blockers.append('camera_mount must be the measured fixed_rear mount')
     if c.get('camera')!='usb':blockers.append('camera must be configured as USB')
     open_space=c.get('open_space_mode') is True
@@ -132,6 +132,8 @@ def load_config(path):
     if isinstance(supplied.get('assumed_samples'), dict):
         supplied['assumed_samples'] = dict(defaults['assumed_samples'], **supplied['assumed_samples'])
     defaults.update(supplied)
+    if defaults['forward_only'] is True:
+        defaults['navigation_allow_reverse'] = False
     validate(defaults)
     return defaults
 
@@ -158,6 +160,11 @@ def validate(c):
         raise ValueError('camera_test_mode must be boolean')
     if not isinstance(c['open_space_mode'], bool):
         raise ValueError('open_space_mode must be boolean')
+    for key in ('forward_only', 'lidar_odometry'):
+        if not isinstance(c[key], bool):
+            raise ValueError(f'{key} must be boolean')
+        if c[key] and c['competition_mode'] and c['camera_drive'] != 'usb_pwm':
+            raise ValueError(f'{key} requires camera_drive usb_pwm')
     if c['camera_drive'] not in ('firmware_auto', 'usb_pwm'):
         raise ValueError('camera_drive must be firmware_auto or usb_pwm')
     low, high = c['camera_drive_min_pwm'], c['camera_drive_max_pwm']

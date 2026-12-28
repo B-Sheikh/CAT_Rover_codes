@@ -14,7 +14,7 @@ from checkpoint_mapping import match_scan
 from lidar import scan_usable
 from navigation import Grid, collision_free, wrap
 from wheel_speed import WheelSpeedPwm
-from motion_control import SmoothFollower, remaining_path, observed_path_clear, soften_path
+from motion_control import SmoothFollower, forward_wheels, remaining_path, observed_path_clear, soften_path
 from protocol import delta32
 from static_map import StaticMap
 
@@ -413,7 +413,7 @@ class LidarMission:
             # stopping and restarting a forward arc that cannot fit yet.
             w=(right-left)/self.cfg['track_width_m']
             l,r=-w*self.cfg['track_width_m']/2,w*self.cfg['track_width_m']/2
-            l,r=minimum_pivot(l,r,self.cfg)
+            l,r=forward_wheels(*minimum_pivot(l,r,self.cfg),self.cfg)
             if collision_free(self.odom.pose,l,r,scan,self.grid,self.cfg,measured,self.odom.w):
                 left,right,safe=l,r,True
         recovering=False

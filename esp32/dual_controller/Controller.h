@@ -99,7 +99,8 @@ void rawMotor(uint8_t i, int value) {
   static constexpr uint8_t pwmPin[4]={FL_PWM,RL_PWM,FR_PWM,RR_PWM};
   static constexpr uint8_t dirPin[4]={FL_DIR,RL_DIR,FR_DIR,RR_DIR};
   value=constrain(value,-MAX_PWM,MAX_PWM)*MOTOR_SIGN[i];
-  int direction=value>=0?HIGH:LOW;
+  // DIR rests LOW, so a DIR line that reaches a PWM input cannot run a stopped wheel.
+  int direction=value>0?HIGH:LOW;
   // Cytron sign-magnitude: clear PWM before every direction change.
   if(gpio_get_level((gpio_num_t)dirPin[i])!=direction){ledcWrite(pwmPin[i],0);digitalWrite(dirPin[i],direction);}
   ledcWrite(pwmPin[i],abs(value));

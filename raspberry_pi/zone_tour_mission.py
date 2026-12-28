@@ -11,7 +11,9 @@ def zone_tour_points_rulebook(cfg):
     width, height = cfg['arena_width_m'], cfg['arena_height_m']
     margin = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + cfg['margin_m']
     zones = cfg['arena_zones_rulebook']
-    excavation = {'x_min': zones['excavation_x_min'], 'x_max': width,
+    # Without reverse the rover turns around here by swinging one track width sideways.
+    turning = cfg['track_width_m'] if cfg.get('forward_only') else 0.
+    excavation = {'x_min': zones['excavation_x_min'], 'x_max': width - turning,
                   'y_min': 0., 'y_max': height}
     dump = zones['construction']
 

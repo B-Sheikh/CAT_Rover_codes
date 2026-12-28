@@ -5,9 +5,9 @@ from collections import defaultdict
 from dataclasses import replace
 from ground_scan import classify_returns,crater_traversal_allowed
 from footprint_navigation import FootprintGrid,ray_cells
-from motion_control import SmoothFollower
+from motion_control import SmoothFollower,forward_wheels
 from navigation import collision_free
-from virtual_boundary import check_boundary
+from virtual_boundary import check_boundary,footprint_margin
 
 
 class ArenaObstacleMapper:
@@ -202,7 +202,7 @@ class CompetitionNavigator:
     def __init__(self,cfg):
         self.cfg=cfg;self.mapper=ArenaObstacleMapper(cfg);self.follower=SmoothFollower();self.path=[];self.goal=None
         self.used_dig_cells=set()
-        self.last_plan=0.;self.tight_until=-math.inf
+        self.swing_side=self.turn_side=0;self.last_plan=0.;self.tight_until=-math.inf
 
     def target_cell_clear(self,goal):
         cell=self.mapper.grid.cell(*goal)
@@ -275,13 +275,26 @@ class CompetitionNavigator:
                     if not self.path:return (0.,0.),'PLANNING'
             else:
                 self.path=grid.plan(current,self.goal[:2]);self.last_plan=now
+        if self.cfg.get('forward_only') and not self.mapper.grid.pose_clear(current):
+            # Inside the safety margin of the edge no route can start. Swing back in.
+            left,right=self._swing(pose,current,measured_v,measured_w)
+            self.follower.commit(0.,0.,self.cfg)
+            return (left,right),'SWING_CLEAR' if left or right else 'NO_SAFE_PATH'
         if len(self.path) < 2:
             # Aim the forward scan at a frontier only when the footprint can turn there.
             bearing = math.atan2(self.goal[1]-current[1], self.goal[0]-current[0])
             speeds, state = self.align(pose, scan, bearing, measured_v, measured_w)
+            if self.cfg.get('forward_only') and state == 'ALIGN_BLOCKED':
+                speeds = self._swing(pose, current, measured_v, measured_w)
+                self.follower.commit(0., 0., self.cfg)
+                return speeds, 'SWING_CLEAR' if any(speeds) else 'NO_SAFE_PATH'
             self.follower.commit(*speeds, self.cfg)
             return speeds, 'SCAN_TOWARD_GOAL' if state == 'ALIGN' else 'NO_SAFE_PATH'
         left,right=self.follower.command(current,self.path,self.cfg,now,math.dist(current[:2],self.goal[:2]))
+        swing=self._turn(pose,current,measured_v,measured_w)
+        if swing is not None:
+            self.follower.commit(0.,0.,self.cfg);self.follower.aligning=False
+            return swing,'TURN'
         # Slow down where cruise would not leave stopping room, instead of stopping
         # dead at an obstacle or tripping the virtual boundary.
         for scale in (1.,.75,.5,.3):
@@ -290,17 +303,119 @@ class CompetitionNavigator:
                 left,right=l,r
                 break
         else:
-            self.follower.commit(0.,0.,self.cfg);return (0.,0.),'BLOCKED'
+            left,right=self._swing(pose,current,measured_v,measured_w)
+            if left==right==0.:
+                self.follower.commit(0.,0.,self.cfg);return (0.,0.),'BLOCKED'
+            self.follower.commit(0.,0.,self.cfg);return (left,right),'SWING_CLEAR'
+        self.swing_side=0
         # Without this the follower never remembers its speed, so every call restarts
         # from zero and the rover crawls at ~0.012 m/s (accel * 50 ms) instead of cruise.
         self.follower.commit(left,right,self.cfg)
         return (left,right),'FOLLOW'
 
+    SWING_MPS=.20
+
+    def _turn(self,ekf,current,measured_v,measured_w):
+        """A large forward-only turn, started toward the side with room for all of it.
+
+        Turning around a stopped side moves the rover sideways. The shorter turn can
+        end against an edge that it cannot back away from."""
+        if not self.cfg.get('forward_only'):return None
+        target=next((p for p in self.path[1:] if math.dist(p,current[:2])>=.5),self.path[-1])
+        error=math.remainder(math.atan2(target[1]-current[1],target[0]-current[0])-current[2],math.tau)
+        # Finish a turn once started. Replanning on the way otherwise ends it early,
+        # and the rest becomes a wide creeping curve into whatever is beside the rover.
+        if abs(error)<math.radians(12 if self.turn_side else 55):
+            self.turn_side=0
+            return None
+        if not self.turn_side:
+            radius=self.cfg['track_width_m']/2
+            ahead=(target[0]-current[0])*math.cos(current[2])+(target[1]-current[1])*math.sin(current[2])
+            aside=-(target[0]-current[0])*math.sin(current[2])+(target[1]-current[1])*math.cos(current[2])
+            if math.hypot(ahead,aside-math.copysign(radius,aside))<radius+.10:
+                return None  # inside the turning circle: the follower drives past it first
+            shorter=1 if error>=0 else -1
+            seen=self._seen(current)
+            room={side:self._swing_room(current,side,abs(error) if side==shorter else math.tau-abs(error),seen)
+                  -getattr(ekf,'position_std',0.) for side in (1,-1)}
+            self.turn_side=shorter if room[shorter]>=.05 or room[shorter]>=room[-shorter]-.03 else -shorter
+        for side in (self.turn_side,-self.turn_side):
+            for speed in (self.SWING_MPS,self.SWING_MPS/2):
+                wheels=(0.,speed) if side>0 else (speed,0.)
+                if (self._inside_boundary(ekf,current,*wheels)
+                        and self._motion_clear(current,*wheels,measured_v,measured_w)):
+                    self.turn_side=side
+                    return wheels
+        return None
+
+    def _seen(self,pose):
+        """Current returns and confirmed static obstacles, in arena coordinates."""
+        import numpy as np
+        x,y,yaw=pose;co,si=math.cos(yaw),math.sin(yaw)
+        scan=self.mapper.latest_scan
+        points=[(x+co*px-si*py,y+si*px+co*py) for px,py in (scan.points if scan else ())]
+        points+=[self.mapper.grid.world(c) for c,n in self.mapper.hit_scans.items() if n>=3]
+        points=np.array(points,float).reshape(-1,2)
+        return points[np.hypot(points[:,0]-x,points[:,1]-y)<2.]
+
+    def _gap(self,pose,seen):
+        """Distance from the chassis to the nearest seen point."""
+        import numpy as np
+        if not len(seen):return math.inf
+        co,si=math.cos(pose[2]),math.sin(pose[2]);dx,dy=seen[:,0]-pose[0],seen[:,1]-pose[1]
+        return float(np.maximum(abs(co*dx+si*dy)-self.cfg['body_length_m']/2,
+                                abs(-si*dx+co*dy)-self.cfg['body_width_m']/2).min())
+
+    def _swing_room(self,pose,side,angle,seen):
+        """Smallest clearance over the whole turn, allowing for wide skid-steer turns."""
+        x,y,yaw=pose;radius=.65*self.cfg['track_width_m'];room=math.inf
+        steps=max(1,math.ceil(angle/.15))
+        for i in range(1,steps+1):
+            a=angle*i/steps
+            heading=yaw+side*a
+            px=x+side*radius*(math.sin(heading)-math.sin(yaw))
+            py=y-side*radius*(math.cos(heading)-math.cos(yaw))
+            room=min(room,footprint_margin((px,py,heading),self.cfg),self._gap((px,py,heading),seen))
+        return room
+
+    def _swing(self,ekf,current,measured_v,measured_w):
+        """Forward-only escape: turn around whichever side has room, and keep to it."""
+        if not self.cfg.get('forward_only'):return 0.,0.
+        bearing=math.atan2(self.goal[1]-current[1],self.goal[0]-current[0])
+        nearer=1 if math.sin(bearing-current[2])>=0 else -1
+        first=self.swing_side or nearer
+        at_edge=not self.mapper.grid.pose_clear(current)
+        for side in (first,-first,0):
+            for speed in (.16,.08):
+                left,right=(0.,speed) if side>0 else (speed,0.) if side<0 else (speed,speed)
+                clear=(self._leaves_edge(current,left,right) if at_edge else
+                       self._inside_boundary(ekf,current,left,right)
+                       and self._motion_clear(current,left,right,measured_v,measured_w))
+                if clear:
+                    self.swing_side=side
+                    return left,right
+        self.swing_side=0
+        return 0.,0.
+
+    def _leaves_edge(self,pose,left,right):
+        """True if moving away from the virtual edge touches nothing the LiDAR has seen.
+
+        For a rover already within the edge margin, where the map calls every pose blocked."""
+        if self.mapper.latest_scan is None or not self.mapper.open_space:return False
+        x,y,yaw=pose;seen=self._seen(pose)
+        v,w=(left+right)/2,(right-left)/self.cfg['track_width_m']
+        here=footprint_margin(pose,self.cfg);lowest=min(0.,here)-.03
+        for _ in range(24):
+            x+=v*math.cos(yaw+w*.025)*.05;y+=v*math.sin(yaw+w*.025)*.05;yaw+=w*.05
+            if footprint_margin((x,y,yaw),self.cfg)<lowest:return False
+            if self._gap((x,y,yaw),seen)<=self.cfg['margin_m']:return False
+        return True
+
     def align(self,pose,scan,target_yaw,measured_v=0.,measured_w=0.):
         current=tuple(pose.state[:3]);error=math.atan2(math.sin(target_yaw-current[2]),math.cos(target_yaw-current[2]))
         if abs(error)<math.radians(8):return (0.,0.),'ALIGNED'
         effort=min(max(.06,.4*self.cfg['max_yaw_radps']*self.cfg['track_width_m']),abs(error)*self.cfg['track_width_m']/.80)
-        left,right=(-effort,effort) if error>0 else (effort,-effort)
+        left,right=forward_wheels(*((-effort,effort) if error>0 else (effort,-effort)),self.cfg)
         if not self._motion_clear(current,left,right,measured_v,measured_w):
             return (0.,0.),'ALIGN_BLOCKED'
         return (left,right),'ALIGN'

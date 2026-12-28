@@ -149,6 +149,8 @@
   "camera_drive": "firmware_auto",
   "camera_drive_min_pwm": 60,
   "camera_drive_max_pwm": 170,
+  "forward_only": false,
+  "lidar_odometry": false,
   "encoder_sign": [1, 1, 1, 1],
   "camera_position_std_limit_m": 0.25,
   "zone_tour_position_std_limit_m": 0.15

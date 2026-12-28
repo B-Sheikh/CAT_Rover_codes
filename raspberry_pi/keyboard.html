@@ -134,6 +134,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
     <li>Check the tag values above, tick "I measured the arena boundaries and AprilTag positions", then press <b>Calibrate camera</b>. This also arms the keyboard; it never moves the rover by itself.</li>
     <li>Tap the keys to make short moves, then wait about a second for "Recorded". Drive forward and back, and turn both ways, keeping a tag in view at most stops. Ten or more stops are needed.</li>
   </ol>
+  <p class="forward-only" hidden><b>Wheel board only:</b> switch motor power off and push the rover by hand; the LiDAR measures the movement. Make slow moves of 10–30 cm and turns of 15–40° both ways, mostly turning on the spot, 1–2.5 m from the tags. Let go and wait for "Recorded" after each one.</p>
   <label><input id="calibration-verified" type="checkbox" style="width:auto"> The arena is flat and empty, the rover size in the configuration is measured, W drives forward, and someone holds the motor power cutoff</label>
   <div class="auto-actions"><button id="calibration-start" type="button">Calibrate camera</button>
   <button id="calibration-stop" type="button" hidden>Cancel calibration</button></div>
@@ -280,8 +281,10 @@ async function refresh(){
     if(localArmed){
       if(status.armed)seenArmed=true;
       if(!status.telemetry_fresh || (!status.armed&&(seenArmed||performance.now()-armedAt>1000)))stop(status.error||'Controller disarmed. Click Arm when ready.');
+      else if(status.reverse_refused)notice.textContent='Reverse is unavailable: S only stops. Turn around with Q or E.';
       else if(status.ready)notice.textContent=status.implements_ready?'WASD drive · I/K boom · J/L bucket · Space stops ALL':'Keyboard active. Hold WASD to drive. Arm excavator separately for I/K and J/L.';
     }else if(!armPending)notice.textContent=status.error||'Release keys and click Arm.';
+    for(const e of document.querySelectorAll('.forward-only'))e.hidden=!status.forward_only;
     const cn=status.camera_navigation;
     if(cn)renderCameraMission(cn);
   }catch(e){stopBrowserDrive('Dashboard connection lost. Reconnect and re-arm.');document.querySelector('#state').textContent='Disconnected'}

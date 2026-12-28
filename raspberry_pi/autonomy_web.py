@@ -1,4 +1,5 @@
 """Browser LiDAR missions sharing the keyboard controller's sole USB owner."""
+from dataclasses import replace
 import math
 from pathlib import Path
 import secrets
@@ -374,6 +375,10 @@ class RoverControl:
         rows.append(('Webcam', camera.name, *(('ok', 'Connected') if camera.exists() else ('bad', 'Not found'))))
         return [dict(zip(('name', 'port', 'level', 'text'), row)) for row in rows]
 
+    def _forward(self, pwm):
+        """Last guard: never ask for reverse while it is configured as unavailable."""
+        return tuple(max(0, value) for value in pwm) if self.cfg['forward_only'] else tuple(pwm)
+
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
                 and 0 <= now-snapshot.get('scan_received', 0) <= self.cfg['lidar_max_age_s'])
@@ -475,6 +480,9 @@ class RoverControl:
                 return
             if op in ('camera_start', 'auto_map') and self.calibration and not self.calibration.done.is_set():
                 raise ValueError('Finish or cancel the camera calibration first')
+            if (op in ('camera_start', 'auto_map') and self.calibration
+                    and self.calibration.lidar is not None and self.calibration.thread.is_alive()):
+                raise ValueError('The LiDAR is still shutting down after the calibration. Try again in a few seconds.')
             if op == 'camera_start':
                 if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
                     raise ValueError('Wait for all other drive modes to stop')
@@ -493,7 +501,8 @@ class RoverControl:
                         raise ValueError(f'AprilTag zone tour blocked: {detail}')
                     mission = ZoneTourMission(cfg, now, duration_s=data.get('duration_s'))
                     from wheel_speed import WheelSpeedPwm
-                    self.camera_speed = WheelSpeedPwm(cfg) if cfg['camera_drive'] == 'usb_pwm' else None
+                    self.camera_speed = (WheelSpeedPwm(cfg, 'LiDAR scans' if cfg['lidar_odometry'] else 'encoders')
+                                         if cfg['camera_drive'] == 'usb_pwm' else None)
                     if self.worker:
                         self.worker.close()
                         self.worker = None
@@ -515,6 +524,7 @@ class RoverControl:
                 self.stop_confirmed_at = None
                 self.camera_arm_started = None
                 self.camera_drive_ready = False
+                self.fence_since = None
                 return
             if self.camera_active or self.camera_stop_requested:
                 raise ValueError('Stop the full mission before changing another control mode')
@@ -712,9 +722,11 @@ class RoverControl:
                         raise RuntimeError('ESP32 telemetry lost during the full mission')
                     if pkt.fault & 4:
                         raise RuntimeError('ESP32 setup/calibration fault. Confirm the commissioned firmware.')
-                    if not callable(getattr(link, 'request_competition_mode', None)) or not getattr(link, 'previous', None):
+                    if (not callable(getattr(link, 'request_competition_mode', None)) or not getattr(link, 'previous', None)) \
+                            and not self.cfg['lidar_odometry']:
                         raise RuntimeError('Both ESP32 roles are required for the full mission')
-                    wheels, implements = link.previous
+                    # With LiDAR motion the wheel board is enough on its own.
+                    wheels, implements = getattr(link, 'previous', None) or (pkt, pkt)
                     if wheels.mode == 1 or implements.mode == 1:
                         raise RuntimeError('Radio MANUAL took control')
                     usb_drive = self.camera_speed is not None
@@ -751,18 +763,32 @@ class RoverControl:
                             else:
                                 link.request_competition_mode(pkt)
                     elif self.camera_drive_ready:
-                        if time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']:
+                        if (any(command.wheels) or not self.cfg['lidar_odometry']) and (
+                                time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']):
                             raise RuntimeError('LiDAR scan expired while computing the mission command')
                         if self.cfg['open_space_mode']:
                             from virtual_boundary import check_boundary
-                            check_boundary(tuple(self.camera_nav.ekf.state[:3]), *command.wheels,
-                                           self.camera_nav.measured_motion, self.cfg,
-                                           self.camera_nav.ekf.position_std)
+                            fence = (tuple(self.camera_nav.ekf.state[:3]), self.cfg, self.camera_nav.ekf.position_std)
+                            try:
+                                check_boundary(fence[0], *command.wheels, self.camera_nav.measured_motion, *fence[1:])
+                                self.fence_since = None
+                            except RuntimeError:
+                                if not self.cfg['forward_only']:
+                                    raise
+                                # Without reverse the rover must arrive close to the edge and
+                                # turn there. Brake now; give up only if already outside, or
+                                # if braking for two seconds has not cleared the prediction.
+                                check_boundary(fence[0], 0., 0., (0., 0.), *fence[1:])
+                                if self.fence_since is None:
+                                    self.fence_since = now
+                                if now - self.fence_since > 2.:
+                                    raise
+                                command = replace(command, wheels=(0., 0.))
                         if usb_drive:
                             # K frames use the operator-verified forward/steering polarity
                             # and need neither a radio nor calibrated firmware AUTO.
-                            link.send_keyboard(pkt, *self.camera_speed.step(
-                                command.wheels, self.camera_nav.measured_motion, now))
+                            link.send_keyboard(pkt, *self._forward(self.camera_speed.step(
+                                command.wheels, self.camera_nav.measured_motion, now)))
                         else:
                             link.send_competition(pkt, *command.wheels, boom=command.boom,
                                                   bucket=command.bucket, implements=command.implements)
@@ -901,6 +927,7 @@ class RoverControl:
                             self.route_wait_reason=''
                             pwm = snapshot['pwm']
                     if self.active:
+                        pwm = self._forward(pwm)
                         if aux is None:self.drive.tick(link, pkt, now, pwm)
                         else:self.drive.tick(link, pkt, now, pwm, aux=aux)
                 except (RuntimeError, ValueError) as exc:
@@ -966,7 +993,11 @@ class RoverControl:
         camera = self._open_preview()
         if camera is None:
             raise ValueError(f'The webcam did not open: {self.preview_error or "camera is not set to USB"}')
-        self.calibration = AutoCalibration(cfg, self.config_path, camera)
+        lidar = None
+        if cfg['lidar_odometry']:
+            from lidar import Lidar
+            lidar = Lidar(cfg)
+        self.calibration = AutoCalibration(cfg, self.config_path, camera, lidar=lidar)
 
     def _calibration_status(self, now):
         if self.calibration is None:

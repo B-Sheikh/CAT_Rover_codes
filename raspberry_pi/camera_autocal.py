@@ -8,6 +8,7 @@ of it. Standing still removes camera delay and motion blur from the measurement.
 `solve` runs in its own process (this file as a program), so it can never delay
 the motor control loop.
 """
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -47,7 +48,8 @@ def save_settings(path, changes, samples=None):
 
 class Recorder:
     """Turns live telemetry and frames into stops. Pure bookkeeping; moves nothing."""
-    def __init__(self):
+    def __init__(self, averaged=False):
+        self.averaged = averaged
         self.lock = threading.Lock()
         self.stops, self.views, self.still_gyro = [], [], []
         self.previous = self.still_since = self.bias = None
@@ -89,7 +91,9 @@ class Recorder:
                 self.still_gyro.append(rate)
                 if len(self.still_gyro) >= 10:
                     self.bias = float(np.mean(self.still_gyro[-40:]))
-            step = (.5 * (rate + old.imu_yaw_rate_radps) - (self.bias or 0.)) * dt if moving else 0.
+            # LiDAR motion is already the average over the interval; a gyro is a sample.
+            average = rate if self.averaged else .5 * (rate + old.imu_yaw_rate_radps)
+            step = (average - (self.bias or 0.)) * dt if moving else 0.
             middle = self.turn + step / 2
             self.turn += step
             self.path += np.abs(counts)
@@ -157,7 +161,9 @@ def wrap(a):
 
 
 class Problem:
-    def __init__(self, stops, tags, tag_size, diameters, track, nominal_counts):
+    def __init__(self, stops, tags, tag_size, diameters, track, nominal_counts, measured_metres=False):
+        # LiDAR motion is in true metres and does not slip; wheel counts are neither.
+        self.measured_metres = measured_metres
         """tags: {id: 4x4 pose in the internal arena frame}."""
         h = tag_size / 2
         square = np.array([[-h, h, 0, 1], [h, h, 0, 1], [h, -h, 0, 1], [-h, -h, 0, 1]])
@@ -244,7 +250,7 @@ class Problem:
         if self.legs:
             travelled = np.linalg.norm(np.diff(place[:, :2], axis=0), axis=1)[self.leg_at - 1].sum()
             rolled = np.linalg.norm(np.stack(((self.ahead * self.metres).mean(1), (self.side * self.metres).mean(1))), axis=0).sum()
-            self.unit = travelled / rolled if rolled > .01 and travelled > .05 else 1.
+            self.unit = travelled / rolled if rolled > .01 and travelled > .05 and not self.measured_metres else 1.
         shared = np.zeros(GLOBALS)
         shared[0], shared[6] = math.log(focal), np.median(place[:, 2])
         shared[10:14], shared[14], shared[15] = 1., 1.5 * self.track, 1.
@@ -277,7 +283,7 @@ class Problem:
         turn = wrap(b[:, 2] - a[:, 2])
         gyro = self.gyro_sign * x[15] * self.turn
         rolled = np.abs(self.path * scale).mean(1)
-        slip = .006 + .04 * rolled + .015 * np.abs(turn)
+        slip = .010 + .01 * rolled if self.measured_metres else .006 + .04 * rolled + .015 * np.abs(turn)
         forward = (self.ahead * scale).mean(1)
         left = self.gyro_sign * (self.side * scale).mean(1)
         wheel = self.net * scale
@@ -287,7 +293,7 @@ class Problem:
                                   wrap(turn - gyro) / (.008 + .02 * np.abs(gyro)),
                                   .5 * (wheel - expected) / (.01 + .08 * rolled[:, None])))
         pixels, motion = pixels / self.pixel_noise, motion / self.motion_noise
-        priors = np.array([x[1] / 15., x[2] / 15., x[3] / .15, *((x[10:14] - x[10:14].mean()) / .05),
+        priors = np.array([x[1] / 15., x[2] / 15., x[3] / .15, *((x[10:14] - 1.) / .01 if self.measured_metres else (x[10:14] - x[10:14].mean()) / .05),
                            (x[15] - 1.) / .01, (x[14] / self.track - 1.5) / 1., *(x[16:19] / self.tag_slack)])
         return pixels, motion, priors
 
@@ -379,7 +385,7 @@ def solve(data):
     if len(stops) < MIN_STOPS:
         raise NotReady(f'{len(stops)} of at least {MIN_STOPS} stops recorded')
     problem = Problem(stops, {int(k): v for k, v in data['tags'].items()}, data['tag_size_m'],
-                      data['wheel_diameter_m'], data['track_width_m'], data['counts_per_rev'])
+                      data['wheel_diameter_m'], data['track_width_m'], data['counts_per_rev'], data.get('measured_metres', False))
     if len(problem.legs) < MIN_STOPS - 2:
         raise NotReady('Telemetry was interrupted too often. Keep going')
     turns = problem.turn
@@ -459,7 +465,8 @@ def problem_data(cfg, stops):
         tags[str(tag['id'])] = transform((*place, tag['z_m']),
                                          (tag['roll_rad'], tag['pitch_rad'], tag['yaw_internal_rad'])).tolist()
     return {'stops': stops, 'tags': tags, 'tag_size_m': samples['tag_size_m'], 'track_width_m': cfg['track_width_m'],
-            'wheel_diameter_m': cfg['wheel_diameter_m'], 'counts_per_rev': cfg['counts_per_rev']}
+            'wheel_diameter_m': cfg['wheel_diameter_m'], 'counts_per_rev': cfg['counts_per_rev'],
+            'measured_metres': bool(cfg.get('lidar_odometry'))}
 
 
 def solve_apart(data):
@@ -488,30 +495,69 @@ def save_result(path, cfg, result):
         'views': result['stops'], 'accuracy': result['accuracy']}, indent=2) + '\n')
     temporary.replace(target)
     samples = cfg['assumed_samples']
-    save_settings(path, {'encoder_sign': result['encoder_sign'], 'counts_per_rev': result['counts_per_rev'],
-                         'calibration_confirmed': True, 'measurement_status': 'CONFIRMED'},
+    # LiDAR motion says nothing about the real encoders or gyro: keep their settings.
+    measured = {} if cfg.get('lidar_odometry') else {'encoder_sign': result['encoder_sign'],
+                                                      'counts_per_rev': result['counts_per_rev']}
+    gyro = {} if cfg.get('lidar_odometry') else {'imu_yaw_sign': result['imu_yaw_sign']}
+    save_settings(path, {**measured, 'calibration_confirmed': True, 'measurement_status': 'CONFIRMED'},
                   {'camera_calibration_path': str(target), 'webcam_width_px': WIDTH, 'webcam_height_px': HEIGHT,
                    'camera_mount': 'fixed_rear', 'camera_extrinsics': result['camera_extrinsics'],
-                   'tag_max_range_m': result['tag_max_range_m'], 'imu_yaw_sign': result['imu_yaw_sign'],
+                   'tag_max_range_m': result['tag_max_range_m'], **gyro,
                    'tag_map': samples['tag_map'], 'tag_size_m': samples['tag_size_m']})
 
 
 class AutoCalibration:
     """Watches the preview camera while the operator drives, and saves when accurate enough."""
-    def __init__(self, cfg, config_path, camera, *, solver=solve_apart, thread=True):
+    def __init__(self, cfg, config_path, camera, *, solver=solve_apart, thread=True, lidar=None):
         from apriltag_localizer import AprilTagDecoder
+        self.lidar, self.motion = lidar, None
+        if lidar is not None:
+            from lidar_wheels import PRECISE_STILL, LidarWheels, lidar_motion_config
+            # Allow brisk pushing by hand, which can exceed the driving limits.
+            cfg = dict(lidar_motion_config(cfg), max_wheel_mps=.8, max_yaw_radps=1.6)
+            self.motion = LidarWheels(cfg, PRECISE_STILL, pushed=True)
         self.cfg, self.config_path, self.camera, self.solver = cfg, config_path, camera, solver
         self.decoder = AprilTagDecoder([tag['id'] for tag in cfg['assumed_samples']['tag_map']])
-        self.recorder = Recorder()
+        self.recorder = Recorder(averaged=lidar is not None)
         self.last_stamp, self.solved_at, self.applied = None, 0, False
         self.hint, self.error, self.result = '', '', None
         self.done = threading.Event()
+        self.thread = None
         if thread:
-            threading.Thread(target=self._run, daemon=True).start()
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
 
     def telemetry(self, packet, wheel_pwm, now):
-        if not self.done.is_set():
-            self.recorder.telemetry(packet, wheel_pwm, now)
+        if self.done.is_set():
+            return
+        if self.motion is not None:
+            packet, wheel_pwm = self._lidar_motion(packet, now)
+            if packet is None:
+                return
+        self.recorder.telemetry(packet, wheel_pwm, now)
+
+    def _lidar_motion(self, packet, now):
+        from lidar_navigation import TrackingGapError
+        try:
+            scan = self.lidar.get()
+        except RuntimeError as exc:
+            self.error = str(exc)
+            self.done.set()
+            return None, None
+        if scan is None:
+            return None, None
+        try:
+            measured = self.motion.update(packet, scan, now)
+        except TrackingGapError:
+            # Moved too fast or blocked: start a new leg from here.
+            self.motion.restart()
+            return replace(packet, imu_valid=False, ms=int(now * 1000) & 0xffffffff), (0, 0)
+        if measured is None:
+            return None, None
+        old = self.recorder.previous
+        moved = [delta32(a, b) for a, b in zip(measured.counts, old.counts)] if old and old.imu_valid else [0] * 4
+        # These counts already carry the true direction, so pushing by hand works too.
+        return measured, tuple((d > 0) - (d < 0) for d in (moved[0], moved[2]))
 
     def _run(self):
         while not self.done.is_set():
@@ -520,6 +566,8 @@ class AutoCalibration:
             except Exception as exc:
                 self.error = str(exc)
             self.done.wait(.03)
+        if self.lidar is not None:
+            self.lidar.close()
 
     def step(self):
         frame = self.camera.get()
@@ -556,6 +604,8 @@ class AutoCalibration:
             message = 'Calibration saved'
         elif self.done.is_set():
             message = 'Calibration stopped. Nothing was saved'
+        elif self.motion is not None and not self.motion.started:
+            message = 'Waiting for the LiDAR to track its surroundings' + (f' ({self.motion.problem})' if self.motion.problem else '')
         elif recorder.bias is None:
             message = 'Keep the rover still for a second'
         elif not still:
