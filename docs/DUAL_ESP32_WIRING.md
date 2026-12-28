@@ -22,7 +22,7 @@ ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
 | --- | --- | --- | --- | --- |
 | Front-left, MDD10 channel 1 | PWM | 13 | U3 A1/B1 | D5; select PWM1 D5 |
 | Front-left, MDD10 channel 1 | DIR | 14 | U3 A2/B2 | D4; select DIR1 D4 |
-| Front-right, MDD10 channel 2 | PWM | 26 | U3 A3/B3 | D10; select PWM2 D10 |
+| Front-right, MDD10 channel 2 | PWM | 26 | U3 A3/B3 | D6; select PWM2 D6 |
 | Front-right, MDD10 channel 2 | DIR | 27 | U3 A4/B4 | D12; select DIR2 D12 |
 | Rear-left SHIELD-MD10 | PWM | 18 | U3 A5/B5 | D3; select PWM D3 |
 | Rear-left SHIELD-MD10 | DIR | 19 | U3 A6/B6 | D4; select DIR D4 |
@@ -30,7 +30,8 @@ ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
 | Rear-right SHIELD-MD10 | DIR | 22 | U3 A8/B8 | D12; select DIR D12 |
 
 GPIO25 and GPIO32 (the old BTS7960 enables) are now unused on this board. Remove
-their wires. The MDD10 selector jumpers stay where they were for the bucket.
+their wires. On the MDD10, move the PWM2 selector jumper from D10 to
+D6 together with its wire; the other three jumpers stay where they were for the bucket.
 
 MDD10 power: M1A/M1B -> front-left motor, M2A/M2B -> front-right motor. Protected
 motor supply -> VB+/VB-, 7-30 V. It is rated 10 A continuous per channel, so each front
