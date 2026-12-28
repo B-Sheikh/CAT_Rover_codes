@@ -55,7 +55,8 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <div class="card"><h2>Drive</h2>
 <p>Wheel power: <b id="effort">200</b> PWM</p>
 <div class="keys"><div class="key" id="q">Q ↶</div><div class="key" id="w">W</div><div class="key" id="e">E ↷</div><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
-<p class="muted">W/S drive, A/D steer, Q/E turn on the spot. Release to stop.</p></div>
+<p class="muted">W/S drive; A/D steer while moving (A/D alone roll forward); Q/E pivot. Release to stop.</p>
+<p id="wheel-output-status" class="muted">Wheel PWM readback unavailable…</p></div>
 <div class="card"><h2>Excavator</h2>
 <p id="aux-status">Excavator disarmed</p>
 <div class="keys"><span></span><div class="key" id="i">I</div><span></span><div class="key" id="j">J</div><div class="key" id="k">K</div><div class="key" id="l">L</div></div>
@@ -267,6 +268,9 @@ async function refresh(){
     }
     document.querySelector('#state').textContent=`${status.state||'STARTING'} · ESP32 ${status.mode_name||'UNKNOWN'}`;
     document.querySelector('#details').textContent=JSON.stringify({wheel_pwm:status.wheel_pwm,wheel_output_pwm:status.wheel_output_pwm,front_enable_bits:status.front_enable_bits,boom_command:status.boom_command,bucket_command:status.bucket_command,boom_output_pwm:status.boom_output_pwm,bucket_output_pwm:status.bucket_output_pwm,effort:status.effort,encoder_counts:status.counts,fault:status.fault,telemetry_fresh:status.telemetry_fresh,rc:status.rc},null,2);
+    const wheelRead=status.wheel_output_pwm,frontEnables=status.front_enable_bits;
+    const frontOn=(shift)=>frontEnables===null||frontEnables===undefined?'unavailable':((frontEnables>>shift)&3)===3?'on':'off';
+    document.querySelector('#wheel-output-status').textContent=Array.isArray(wheelRead)?`Wheel PWM readback FL/RL/FR/RR: ${wheelRead.join(' / ')} · front enables FL ${frontOn(0)}, FR ${frontOn(2)}`:'Wheel PWM readback unavailable';
     document.querySelector('#output-status').textContent=`ESP32 PWM readback · boom: ${status.boom_output_pwm??'unavailable'} · bucket: ${status.bucket_output_pwm??'unavailable'}`;
     document.querySelector('#effort').textContent=status.effort??'–';
     renderDevices(status.devices||[]);document.querySelector('#state').dataset.live=status.armed?'1':'0';

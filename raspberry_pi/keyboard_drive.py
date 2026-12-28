@@ -348,6 +348,7 @@ def main():
         link_opened_at = 0.
         last_telemetry_at = 0.
         ports_checked_at = 0.
+        logged_error = ''
         from usb_roles import serial_ports
         try:
             link = open_link()
@@ -378,6 +379,7 @@ def main():
                     control.watch_ports(serial_ports(), start)
                 if control.take_rescan() and link:
                     control.disarm('Looking for USB devices again')
+                    print('USB rescan started', flush=True)
                     # Closing CP2102 ports can block for several seconds each.
                     text = 'Looking for USB devices. This takes about 20 seconds.'
                     dashboard.publish(dict(control.tick(None, None, start), controller_error=text, error=text,
@@ -438,6 +440,10 @@ def main():
                     if args.auto_arm:
                         raise
                     status = control.tick(None, None, start)
+                if controller_error != logged_error:
+                    # Keep the reason for every dropout; the page only shows the latest one.
+                    print('ESP32 link: ' + (controller_error or 'telemetry OK'), flush=True)
+                    logged_error = controller_error
                 if controller_error:
                     status.update(controller_error=controller_error, error=controller_error)
                 status['devices'] = control.devices(link, pkt)
