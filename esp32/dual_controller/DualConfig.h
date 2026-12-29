@@ -28,7 +28,7 @@ constexpr uint8_t ENC_B[4]={4,16,17,33};
 constexpr uint32_t ENCODER_MIN_EDGE_US=1000;
 constexpr int8_t ENC_SIGN[4]={1,1,1,1}, MOTOR_SIGN[4]={1,1,1,1};
 // Wheel board only: PWM/DIR for every wheel. Front wheels share one two-channel
-// SHIELD-MDD10 (FL = channel 1, FR = channel 2); each rear wheel has a SHIELD-MD10.
+// Cytron MDD10A Rev2 (FL = PWM1/DIR1, FR = PWM2/DIR2); each rear wheel has a SHIELD-MD10.
 constexpr uint8_t FL_PWM=13,FL_DIR=14,FR_PWM=26,FR_DIR=27;
 constexpr uint8_t RL_PWM=18,RL_DIR=19,RR_PWM=21,RR_DIR=22;
 // Both boards receive the same buffered iBUS signal, independently.

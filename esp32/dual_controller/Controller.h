@@ -390,7 +390,7 @@ void control(uint32_t now) {
   }
 }
 // The last wheel field held the front BTS7960 enables, which could only read 0, 3, 12
-// or 15. 5 tells the Pi that this firmware drives the fronts through the MDD10.
+// or 15. 5 tells the Pi that this firmware drives the fronts through a Cytron PWM/DIR board.
 constexpr unsigned FRONT_DRIVER_MARK=5;
 void telemetry(uint32_t now) {
   if(txPos<txLen){int n=min((int)(txLen-txPos),Serial.availableForWrite());

@@ -14,38 +14,65 @@ to one driver input.
 ## Wheel board — role 1
 
 All four wheels use Cytron PWM/DIR drivers. The two front wheels share one
-two-channel **SHIELD-MDD10** (the former bucket driver); each rear wheel keeps
+two-channel **MDD10A Rev2**, which has named pins and no selector jumpers; each rear wheel keeps
 its SHIELD-MD10. Signals pass through U3, an SN74AHCT245 on regulated 5 V:
 ESP32 GPIO -> buffer A -> corresponding buffer B -> driver input.
 
-| Motor | Signal | GPIO | Buffer | Shield input / selector |
+| Motor | Signal | GPIO | Buffer | Driver input / selector |
 | --- | --- | --- | --- | --- |
-| Front-left, MDD10 channel 1 | PWM | 13 | U3 A1/B1 | D5; select PWM1 D5 |
-| Front-left, MDD10 channel 1 | DIR | 14 | U3 A2/B2 | D4; select DIR1 D4 |
-| Front-right, MDD10 channel 2 | PWM | 26 | U3 A3/B3 | D6; select PWM2 D6 |
-| Front-right, MDD10 channel 2 | DIR | 27 | U3 A4/B4 | D12; select DIR2 D12 |
+| Front-left, MDD10A channel 1 | PWM | 13 | U3 A1/B1 | PWM1 (input pin 4) |
+| Front-left, MDD10A channel 1 | DIR | 14 | U3 A2/B2 | DIR1 (input pin 5) |
+| Front-right, MDD10A channel 2 | PWM | 26 | U3 A3/B3 | PWM2 (input pin 2) |
+| Front-right, MDD10A channel 2 | DIR | 27 | U3 A4/B4 | DIR2 (input pin 3) |
+| Front MDD10A | GND | GND | - | GND (input pin 1) |
 | Rear-left SHIELD-MD10 | PWM | 18 | U3 A5/B5 | D3; select PWM D3 |
 | Rear-left SHIELD-MD10 | DIR | 19 | U3 A6/B6 | D4; select DIR D4 |
 | Rear-right SHIELD-MD10 | PWM | 21 | U3 A7/B7 | D9; select PWM D9 |
 | Rear-right SHIELD-MD10 | DIR | 22 | U3 A8/B8 | D12; select DIR D12 |
 
 GPIO25 and GPIO32 (the old BTS7960 enables) are now unused on this board. Remove
-their wires. On the MDD10, move the PWM2 selector jumper from D10 to
-D6 together with its wire; the other three jumpers stay where they were for the bucket.
+their wires.
 
-MDD10 power: M1A/M1B -> front-left motor, M2A/M2B -> front-right motor. Protected
-motor supply -> VB+/VB-, 7-30 V. It is rated 10 A continuous per channel, so each front
-motor's working current must stay below that. Keep the shield's logic supply arrangement
-as it was, and never join its 5 V to the Pi or ESP32 5 V. D-labels belong to each shield
-separately: D4 and D12 on different shields must not be joined.
+### Front MDD10A Rev2 power and motors
+
+| MDD10A terminal | Connect to |
+| --- | --- |
+| M1A / M1B | Front-left motor |
+| M2A / M2B | Front-right motor |
+| POWER + | Fused motor supply, 5-30 V |
+| POWER - | Motor supply negative |
+
+- **There is no reverse-polarity protection.** Check + and - with a meter before powering up.
+- It is rated 10 A continuous per motor (30 A for at most 10 s).
+- Its logic runs from the motor supply. It needs no 5 V wire from the ESP32 or Pi.
+- Logic HIGH is 3-5.5 V and LOW is 0-0.5 V.
+
+Test it without the ESP32: turn motor power off, unplug the 5-pin input connector, lift
+the wheels, restore power and press the four buttons. M1A and M1B turn the front-left motor
+each way; M2A and M2B the front-right. If a button does not turn its motor, the fault is the
+driver, its power or the motor. The green LED shows power.
+
+While driving, the red LEDs show what the driver received:
+
+| Key | Front-left LED | Front-right LED |
+| --- | --- | --- |
+| W | M1A | M2A |
+| S | M1B | M2B |
+
+M1A or M2A lit while S is held means DIR is not arriving. No red LED means PWM is not arriving.
+
+Source: [Cytron MDD10A manual](https://docs.google.com/document/d/1ol8nICCTTw5dAHHE_hju08cCVH2GN5_Y3cGC6B4Gbas/edit).
+
+On the rear shields, D4 and D12 on different shields must not be joined.
 
 Front/rear names retain the existing firmware/harness labels. If one front wheel
 turns opposite to the rear wheel on the same side, turn motor power off and swap that
-motor's two wires at the MDD10 (or set its `MOTOR_SIGN` to -1 and reflash).
+motor's two wires at the MDD10A (or set its `MOTOR_SIGN` to -1 and reflash).
 
 ### Which way each key drives
 
 With keyboard forward/steering corrections included. PWM is active on all four wheels.
+With `forward_only: true`, Q and E instead stop one side and keep every DIR LOW.
 
 | Key | Front-left DIR (14) | Rear-left DIR (19) | Front-right DIR (27) | Rear-right DIR (22) |
 | --- | --- | --- | --- | --- |
