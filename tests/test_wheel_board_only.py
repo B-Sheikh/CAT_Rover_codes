@@ -234,6 +234,8 @@ class WheelBoardOnlyTests(unittest.TestCase):
             for keys, sign in (('w', (1, 1)), ('s', (-1, -1)), ('q', (0, 1)), ('s', (-1, -1)), ('e', (1, 0)),
                                ('sa', (-1, -1)), ('sd', (-1, -1)), ('sq', (0, 0)), ('ws', (0, 0)), ('', (0, 0))):
                 self.assertEqual(tuple((v > 0)-(v < 0) for v in hold(keys)), sign, (arc, keys))
+            if not arc:
+                continue  # the ESP32 alone inserts the pause here (REVERSAL_PAUSE_MS)
             for before, after in (('w', 's'), ('s', 'w')):
                 hold(before)
                 start = len(sent)
