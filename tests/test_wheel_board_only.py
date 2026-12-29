@@ -195,6 +195,25 @@ class WheelBoardOnlyTests(unittest.TestCase):
             self.assertEqual(world.wheels.pwm, expected, keys)
             self.assertEqual(status['reverse_refused'], keys == ['s'])
 
+    def test_every_key_with_the_dashboard_start_options(self):
+        # scripts/start_dashboard.sh always passes --arc-steering, which shapes the wheels differently.
+        world = WheelOnlyWorld(self)
+        world.control.keyboard.arc_steering = True
+        world.control.keyboard.turn_effort = 112
+        world.step()
+        sent = []
+        def send(op, keys):
+            sent.append(op)
+            world.control.accept({'op': op, 'session': 'k', 'seq': len(sent), 'stamp': world.clock[0], 'keys': list(keys)})
+        send('arm', '')
+        for keys, expected in (('', (0, 0)), ('w', (200, 200)), ('q', (0, 200)), ('e', (200, 0)), ('', (0, 0)),
+                               ('q', (0, 200)), ('', (0, 0)), ('e', (200, 0)), ('s', (0, 0)),
+                               ('a', (88, 200)), ('d', (200, 88)), ('wa', (88, 200)), ('ws', (0, 0))):
+            for _ in range(12):
+                send('state', keys)
+                world.step()
+            self.assertEqual(world.wheels.pwm, expected, keys)
+
     def test_keyboard_never_reverses(self):
         self.assertEqual(forward_mix({'s'}, (-200, -200)), (0, 0))
         self.assertEqual(forward_mix({'q'}, (-200, 200)), (0, 200))

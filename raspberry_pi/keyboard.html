@@ -56,6 +56,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <p>Wheel power: <b id="effort">200</b> PWM</p>
 <div class="keys"><div class="key" id="q">Q ↶</div><div class="key" id="w">W</div><div class="key" id="e">E ↷</div><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
 <p class="muted">W/S drive; A/D steer while moving (A/D alone roll forward); Q/E pivot. Release to stop.</p>
+<p class="forward-only" hidden><b>Reverse is switched off.</b> S only stops. Q/E turn by stopping one side and driving the other forward.</p>
 <p id="wheel-output-status" class="muted">Wheel PWM readback unavailable…</p></div>
 <div class="card"><h2>Excavator</h2>
 <p id="aux-status">Excavator disarmed</p>
@@ -307,7 +308,7 @@ function renderCameraMission(mission){
   const setup=mission.setup||{};
   const key=JSON.stringify(setup.tag_ids||[]);
   document.getElementById('camera-state').textContent=mission.stop_pending
-    ? 'Waiting for both ESP32s to confirm STOP' : mission.state.replaceAll('_',' ');
+    ? 'Waiting for the ESP32 to confirm STOP' : mission.state.replaceAll('_',' ');
   const total=Math.ceil(mission.remaining_s??0);
   const timer=mission.remaining_s==null?'':` · ${Math.floor(total/60)}:${String(total%60).padStart(2,'0')} remaining`;
   const route=mission.route_progress;

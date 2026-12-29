@@ -97,7 +97,6 @@ class DisplayTests(unittest.TestCase):
         original=lidar_navigation.match_scan
         def match(*args):
             if reject.is_set():
-                reject.clear()
                 raise RuntimeError('Noisy registration rejected')
             return original(*args)
         with patch('lidar.Lidar',return_value=sensor), patch('lidar_navigation.match_scan',side_effect=match), \
@@ -107,6 +106,7 @@ class DisplayTests(unittest.TestCase):
                 first=wait_snapshot(worker,lambda s:s.get('ready'))
                 reject.set()
                 held=wait_snapshot(worker,lambda s:s.get('state')=='TRACKING_HOLD')
+                reject.clear()
                 self.assertFalse(held['ready'])
                 self.assertEqual(held['pwm'],(0,0))
                 self.assertEqual(held['map_id'],first['map_id'])

@@ -217,7 +217,8 @@ class KeyboardControl:
                             if self.forward_only:
                                 target = forward_mix(self.keys, target)
                             dt = .05 if self.shaped_at is None else max(0., min(.1, now-self.shaped_at))
-                            if (('q' in self.keys or 'e' in self.keys)
+                            # A forward-only swing never passes through reverse: no neutral stop.
+                            if (not self.forward_only and ('q' in self.keys or 'e' in self.keys)
                                     and abs(sum(self.shaped_wheels))>1e-6):
                                 # Neutral transition before starting a pivot.
                                 self.shaped_wheels=(0.,0.)
