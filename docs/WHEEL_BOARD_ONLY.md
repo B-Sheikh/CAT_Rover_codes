@@ -1,11 +1,12 @@
 # Autonomy with only the wheel ESP32
 
 For use while role 2 (encoders, gyro, excavator) is missing and the wheels cannot
-reverse. Two settings in `raspberry_pi/config.dual.json` select it:
+reverse. These settings in `raspberry_pi/config.dual.json` select it:
 
 | Setting | Effect |
 | --- | --- |
 | `forward_only: true` | No reverse anywhere. Q/E and autonomous turns stop one side and drive the other. S only stops. |
+| `keyboard_reverse: true` | S drives backward from the dashboard. Q/E and autonomy stay forward-only. |
 | `lidar_odometry: true` | The LiDAR measures travel and turning in place of encoders and gyro. |
 
 Set `forward_only` to `false` once every wheel reverses, and `lidar_odometry` to

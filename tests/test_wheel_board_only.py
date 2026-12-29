@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from config import camera_navigation_blockers, load_config
 from keyboard_drive import KeyboardControl, forward_mix
 from lidar_wheels import LidarWheels, lidar_motion_config
 from motion_control import SmoothFollower
+from protocol import Telemetry
 from test_camera_autocal import Drive, solve_here
 from test_open_space_navigation import FX, MOUNT
 
@@ -213,6 +215,30 @@ class WheelBoardOnlyTests(unittest.TestCase):
                 send('state', keys)
                 world.step()
             self.assertEqual(world.wheels.pwm, expected, keys)
+
+    def test_keyboard_reverse_moves_only_s_backward(self):
+        for arc in (True, False):
+            keyboard = KeyboardControl(200, turn_effort=112, arc_steering=arc)
+            keyboard.forward_only = keyboard.keyboard_reverse = True
+            keyboard.armed, keyboard.owner, keyboard.armed_at = True, 'k', 100.
+            sent, now, ms = [], 100., 0
+            link = SimpleNamespace(send_keyboard=lambda p, l=0, r=0, *a: sent.append((l, r)), request_mode=lambda *a: None)
+            def hold(keys, ticks=20):
+                nonlocal now, ms
+                for _ in range(ticks):
+                    now, ms = now+.05, ms+50
+                    keyboard.keys, keyboard.last_input = set(keys), now
+                    keyboard.tick(link, Telemetry(ms, 1, 3, 0, (0,)*4, (0,)*4, now), now)
+                return sent[-1]
+            hold('')
+            for keys, sign in (('w', (1, 1)), ('s', (-1, -1)), ('q', (0, 1)), ('s', (-1, -1)), ('e', (1, 0)),
+                               ('sa', (-1, -1)), ('sd', (-1, -1)), ('sq', (0, 0)), ('ws', (0, 0)), ('', (0, 0))):
+                self.assertEqual(tuple((v > 0)-(v < 0) for v in hold(keys)), sign, (arc, keys))
+            for before, after in (('w', 's'), ('s', 'w')):
+                hold(before)
+                start = len(sent)
+                hold(after)
+                self.assertIn((0, 0), sent[start:start+2], 'power removed before changing direction')
 
     def test_keyboard_never_reverses(self):
         self.assertEqual(forward_mix({'s'}, (-200, -200)), (0, 0))

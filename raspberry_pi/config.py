@@ -160,7 +160,7 @@ def validate(c):
         raise ValueError('camera_test_mode must be boolean')
     if not isinstance(c['open_space_mode'], bool):
         raise ValueError('open_space_mode must be boolean')
-    for key in ('forward_only', 'lidar_odometry'):
+    for key in ('forward_only', 'keyboard_reverse', 'lidar_odometry'):
         if not isinstance(c[key], bool):
             raise ValueError(f'{key} must be boolean')
         if c[key] and c['competition_mode'] and c['camera_drive'] != 'usb_pwm':
