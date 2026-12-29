@@ -6,7 +6,7 @@ reverse. These settings in `raspberry_pi/config.dual.json` select it:
 | Setting | Effect |
 | --- | --- |
 | `forward_only: true` | No reverse anywhere. Q/E and autonomous turns stop one side and drive the other. S only stops. |
-| `keyboard_reverse: true` | S drives backward from the dashboard. Q/E and autonomy stay forward-only. |
+| `keyboard_reverse: true` | Dashboard keys use reverse normally: S backs up, Q/E spin on the spot. Autonomy stays forward-only. |
 | `lidar_odometry: true` | The LiDAR measures travel and turning in place of encoders and gyro. |
 
 Set `forward_only` to `false` once every wheel reverses, and `lidar_odometry` to

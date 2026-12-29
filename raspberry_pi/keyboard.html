@@ -56,7 +56,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <p>Wheel power: <b id="effort">200</b> PWM</p>
 <div class="keys"><div class="key" id="q">Q ↶</div><div class="key" id="w">W</div><div class="key" id="e">E ↷</div><div class="key" id="a">A</div><div class="key" id="s">S</div><div class="key" id="d">D</div></div>
 <p class="muted">W/S drive; A/D steer while moving (A/D alone roll forward); Q/E pivot. Release to stop.</p>
-<p class="forward-only" hidden><span id="reverse-note"></span> Q/E turn by stopping one side and driving the other forward.</p>
+<p class="forward-only" hidden><span id="reverse-note"></span></p>
 <p id="wheel-output-status" class="muted">Wheel PWM readback unavailable…</p></div>
 <div class="card"><h2>Excavator</h2>
 <p id="aux-status">Excavator disarmed</p>
@@ -287,7 +287,7 @@ async function refresh(){
       else if(status.ready)notice.textContent=status.implements_ready?'WASD drive · I/K boom · J/L bucket · Space stops ALL':'Keyboard active. Hold WASD to drive. Arm excavator separately for I/K and J/L.';
     }else if(!armPending)notice.textContent=status.error||'Release keys and click Arm.';
     for(const e of document.querySelectorAll('.forward-only'))e.hidden=!status.forward_only;
-    document.querySelector('#reverse-note').textContent=status.keyboard_reverse?'S drives backward.':'Reverse is switched off: S only stops.';
+    document.querySelector('#reverse-note').textContent=status.keyboard_reverse?'S drives backward and Q/E spin on the spot. Autonomy still never reverses.':'Reverse is switched off: S only stops, and Q/E turn by stopping one side and driving the other forward.';
     const cn=status.camera_navigation;
     if(cn)renderCameraMission(cn);
   }catch(e){stopBrowserDrive('Dashboard connection lost. Reconnect and re-arm.');document.querySelector('#state').textContent='Disconnected'}

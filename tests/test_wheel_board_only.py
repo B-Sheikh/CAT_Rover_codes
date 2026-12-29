@@ -216,31 +216,24 @@ class WheelBoardOnlyTests(unittest.TestCase):
                 world.step()
             self.assertEqual(world.wheels.pwm, expected, keys)
 
-    def test_keyboard_reverse_moves_only_s_backward(self):
-        for arc in (True, False):
+    def test_keyboard_reverse_restores_normal_keys_under_forward_only(self):
+        def drive(arc, limited):
             keyboard = KeyboardControl(200, turn_effort=112, arc_steering=arc)
-            keyboard.forward_only = keyboard.keyboard_reverse = True
+            keyboard.forward_only = keyboard.keyboard_reverse = limited
             keyboard.armed, keyboard.owner, keyboard.armed_at = True, 'k', 100.
-            sent, now, ms = [], 100., 0
+            sent, now, ms, held = [], 100., 0, {}
             link = SimpleNamespace(send_keyboard=lambda p, l=0, r=0, *a: sent.append((l, r)), request_mode=lambda *a: None)
-            def hold(keys, ticks=20):
-                nonlocal now, ms
-                for _ in range(ticks):
+            for keys in ('', 'w', 's', 'q', 's', 'e', 'w', 'q', 'sa', 'sd', 'wa', 'sq', 'ws', ''):
+                for _ in range(20):
                     now, ms = now+.05, ms+50
                     keyboard.keys, keyboard.last_input = set(keys), now
                     keyboard.tick(link, Telemetry(ms, 1, 3, 0, (0,)*4, (0,)*4, now), now)
-                return sent[-1]
-            hold('')
-            for keys, sign in (('w', (1, 1)), ('s', (-1, -1)), ('q', (0, 1)), ('s', (-1, -1)), ('e', (1, 0)),
-                               ('sa', (-1, -1)), ('sd', (-1, -1)), ('sq', (0, 0)), ('ws', (0, 0)), ('', (0, 0))):
-                self.assertEqual(tuple((v > 0)-(v < 0) for v in hold(keys)), sign, (arc, keys))
-            if not arc:
-                continue  # the ESP32 alone inserts the pause here (REVERSAL_PAUSE_MS)
-            for before, after in (('w', 's'), ('s', 'w')):
-                hold(before)
-                start = len(sent)
-                hold(after)
-                self.assertIn((0, 0), sent[start:start+2], 'power removed before changing direction')
+                held[keys] = sent[-1]
+            return sent, held
+        for arc in (True, False):
+            sent, held = drive(arc, True)
+            self.assertEqual(sent, drive(arc, False)[0])
+            self.assertEqual([held[k] for k in 'sqe'], [(-200, -200), (-200, 200), (200, -200)])
 
     def test_keyboard_never_reverses(self):
         self.assertEqual(forward_mix({'s'}, (-200, -200)), (0, 0))
