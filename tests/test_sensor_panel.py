@@ -121,5 +121,20 @@ class LidarViewTests(unittest.TestCase):
             self.assertEqual(self.tick(), {'error': 'bug'})
 
 
+class ExcavatorKeyLogTests(unittest.TestCase):
+    def test_log_tells_software_from_wiring(self):
+        from keyboard_drive import KeyLog
+        lines = []
+        log = KeyLog(lines.append)
+        base = dict(ready=True, implements_ready=True, boom_command=0, boom_output_pwm=0)
+        log.update(dict(base, keys=['j'], bucket_command=255, bucket_output_pwm=0), 1.)
+        log.update(dict(base, keys=['j'], bucket_command=255, bucket_output_pwm=255), 1.5)
+        log.update(dict(base, keys=[]), 2.)
+        log.update(dict(base, keys=['j'], implements_ready=False), 3.)
+        log.update(dict(base, keys=[]), 4.)
+        self.assertIn('Key J 1.0 s: sent boom/bucket [0, 255], ESP32 output [0, 255]', lines[0])
+        self.assertIn('NOT ARMED', lines[1])
+
+
 if __name__ == '__main__':
     unittest.main()

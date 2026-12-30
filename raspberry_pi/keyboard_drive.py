@@ -278,9 +278,10 @@ class KeyboardControl:
 class KeyLog:
     """One log line per key hold: what was sent and what the wheel ESP32 put on its pins."""
     def __init__(self, write=lambda text: print(text, flush=True)):
-        self.write, self.keys = write, []
+        self.write, self.keys, self.arm_keys = write, [], []
 
     def update(self, status, now):
+        self._excavator(status, now)
         keys = [k for k in status.get('keys') or [] if k in 'wasdqe'] if status.get('ready') else []
         if keys != self.keys:
             if self.keys:
@@ -294,6 +295,24 @@ class KeyLog:
             self.sent = larger(self.sent, status.get('wheel_pwm') or [0, 0])
             # Latest, not largest: the first readings still show the previous key.
             self.output = list(status.get('wheel_output_pwm') or [0]*4)
+
+    def _excavator(self, status, now):
+        """Shows whether a dead boom or bucket key stopped in software or after the ESP32's pins."""
+        keys = [k for k in status.get('keys') or [] if k in 'ikjl']
+        if keys != self.arm_keys:
+            if self.arm_keys:
+                self.write(f"Key {'+'.join(self.arm_keys).upper()} {now-self.arm_since:.1f} s: "
+                           + ('' if self.arm_ready else 'EXCAVATOR NOT ARMED, ') +
+                           f"sent boom/bucket {self.arm_sent}, ESP32 output {self.arm_output}"
+                           + (f", limit bits {self.arm_limits}" if self.arm_limits else '')
+                           + (f", ended by: {status['error']}" if status.get('error') else ''))
+            self.arm_keys, self.arm_since = keys, now
+            self.arm_sent, self.arm_output, self.arm_ready, self.arm_limits = [0, 0], [0, 0], False, 0
+        if keys:
+            self.arm_ready |= bool(status.get('implements_ready'))
+            self.arm_limits |= status.get('implement_limits') or 0
+            self.arm_sent = [status.get('boom_command') or 0, status.get('bucket_command') or 0]
+            self.arm_output = [status.get('boom_output_pwm') or 0, status.get('bucket_output_pwm') or 0]
 
 
 def default_port():

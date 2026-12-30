@@ -296,6 +296,15 @@ function stopBrowserDrive(reason){
 window.addEventListener('blur',()=>stopBrowserDrive('Window lost focus. Click Arm when ready.'));
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopBrowserDrive('Tab hidden. Click Arm when ready.')});
 window.addEventListener('pagehide',()=>stopBrowserDrive());
+function armKeyHint(){
+  // Says where a boom or bucket key stops working.
+  const key=['i','k','j','l'].find(k=>held.has(k));if(!key)return '';
+  const name=key.toUpperCase(),boom='ik'.includes(key),out=boom?status.boom_output_pwm:status.bucket_output_pwm;
+  if(!localArmed)return ` · ${name} ignored: arm the keyboard first`;
+  if(!status.implements_armed)return ` · ${name} ignored: release all keys, then arm the excavator (R)`;
+  if(!status.implements_ready)return '';
+  return out?` · ${name}: ESP32 is driving the ${boom?'boom':'bucket'} (${out}). If it does not move, check its driver, power and wiring`:` · ${name}: waiting for ESP32 output`;
+}
 async function refresh(){
   if(pollBusy)return;pollBusy=true;
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),450);
@@ -327,7 +336,7 @@ async function refresh(){
     document.querySelector('#aux').disabled=!localArmed||!status.ready||!status.implements_enabled||auxPending;
     document.querySelector('#aux').textContent=status.implements_armed?'Disarm excavator (R)':'Arm excavator (R)';
     const limits=[];if(status.implement_limits&1)limits.push('Boom limit: release I/K');if(status.implement_limits&2)limits.push('Bucket limit: release J/L');
-    document.querySelector('#aux-status').textContent=(status.implements_ready?'Excavator ARMED':status.implements_armed?'Excavator ARMING':status.implements_enabled?'Excavator disarmed':status.excavator_error||'Excavator unavailable: check firmware and controller_layout')+(limits.length?' · '+limits.join(' · '):'');
+    document.querySelector('#aux-status').textContent=(status.implements_ready?'Excavator ARMED':status.implements_armed?'Excavator ARMING':status.implements_enabled?'Excavator disarmed':status.excavator_error||'Excavator unavailable: check firmware and controller_layout')+(limits.length?' · '+limits.join(' · '):'')+armKeyHint();
     if(localArmed){
       if(status.armed)seenArmed=true;
       if(!status.telemetry_fresh || (!status.armed&&(seenArmed||performance.now()-armedAt>1000)))stop(status.error||'Controller disarmed. Click Arm when ready.');
