@@ -6,6 +6,10 @@ import time
 from dataclasses import dataclass
 
 
+class LidarLost(RuntimeError):
+    """The device stopped answering, usually a loose USB cable. Opening it again may work."""
+
+
 @dataclass(frozen=True)
 class Scan:
     points: tuple  # (robot-frame x,y), metres
@@ -112,7 +116,7 @@ class Lidar:
 
     def get(self):
         if self.error:
-            raise RuntimeError(f'LiDAR failed: {self.error}')
+            raise LidarLost(f'LiDAR failed: {self.error}')
         with self.lock:
             return self.latest
 

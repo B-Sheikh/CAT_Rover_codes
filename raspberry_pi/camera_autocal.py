@@ -11,6 +11,7 @@ the motor control loop.
 from dataclasses import replace
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from protocol import delta32
 
 WHEELS = ('front-left', 'rear-left', 'front-right', 'rear-right')
 MIN_STOPS, MAX_STOPS = 10, 40
+SILENT_S = 1.  # without motion data for this long, a move may have gone unmeasured
 WIDTH, HEIGHT = 640, 480
 # Largest accepted one-sigma error of each result.
 LIMITS = {'focal_pct': 2., 'x_m': .025, 'y_m': .025, 'z_m': .015, 'angle_deg': .9, 'wheel_pct': 3.}
@@ -47,16 +49,77 @@ def save_settings(path, changes, samples=None):
     temporary.replace(path)
 
 
+class StopLog:
+    """The recorded stops on disk, so that a lost cable, a restart or Cancel costs none."""
+    def __init__(self, config_path):
+        self.path = Path(config_path).resolve().with_name('calibration_stops.json')
+
+    @staticmethod
+    def key(cfg):
+        """Stops only belong together while these stay the same."""
+        data = problem_data(cfg, [])
+        del data['stops']
+        # Wheel counts are only comparable with the same encoder settings.
+        return json.loads(json.dumps(dict(data, resolution=[WIDTH, HEIGHT], camera=cfg.get('camera_device'))))
+
+    def _read(self):
+        data = json.loads(self.path.read_text())
+        for stop in data['stops']:
+            corners = [np.array(c, float) for c in stop['tags'].values()]
+            if not corners or any(c.shape != (4, 2) or not np.isfinite(c).all() for c in corners):
+                raise ValueError('bad tag corners')
+            if stop['leg'] is not None:
+                leg = [np.array(stop['leg'][k], float) for k in ('path', 'net', 'ahead', 'side', 'driven')]
+                if any(v.shape != (4,) or not np.isfinite(v).all() for v in leg) or not math.isfinite(stop['leg']['turn']):
+                    raise ValueError('bad movement')
+        return data
+
+    def count(self):
+        try:
+            return len(self._read()['stops'])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return 0
+
+    def load(self, cfg):
+        """The earlier stops, or [] after putting unusable ones aside."""
+        try:
+            data = self._read()
+            if data['key'] == self.key(cfg) and len(data['stops']) < MAX_STOPS:
+                return data['stops']
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        self.set_aside()
+        return []
+
+    def save(self, cfg, stops):
+        partial = self.path.with_suffix('.partial')
+        with partial.open('w') as f:
+            json.dump({'key': self.key(cfg), 'stops': stops}, f)
+            f.flush()
+            os.fsync(f.fileno())  # pulling the Pi's power must not lose it either
+        partial.replace(self.path)
+
+    def set_aside(self):
+        """Stop using the stops, but keep the last set for inspection."""
+        try:
+            self.path.replace(self.path.with_name('calibration_stops.old.json'))
+        except FileNotFoundError:
+            pass
+
+
 class Recorder:
     """Turns live telemetry and frames into stops. Pure bookkeeping; moves nothing."""
-    def __init__(self, averaged=False):
+    def __init__(self, averaged=False, stops=()):
         self.averaged = averaged
         self.lock = threading.Lock()
-        self.stops, self.views, self.still_gyro = [], [], []
+        self.stops, self.views, self.still_gyro = list(stops), [], []
         self.previous = self.still_since = self.bias = None
         self.recorded_here = False
         self.last_moving = -math.inf
-        self.gap = False
+        self.heard = -math.inf
+        self.gap = bool(self.stops)  # nobody measured how it moved since the earlier stops
         self._clear_leg()
 
     def _clear_leg(self):
@@ -66,6 +129,11 @@ class Recorder:
 
     def telemetry(self, packet, wheel_pwm, now):
         with self.lock:
+            if now - self.heard > SILENT_S:
+                # Nothing was measured meanwhile, so it may have been moved.
+                self.gap, self.still_since = self.gap or self.heard > -math.inf, None
+                self.still_gyro, self.views, self.recorded_here = [], [], False
+            self.heard = now
             old, self.previous = self.previous, packet
             if old is not None and packet.ms == old.ms:
                 return
@@ -110,7 +178,7 @@ class Recorder:
     def frame(self, stamp, corners):
         """corners: {tag id: 4x2 pixels} seen in one frame. True when a stop was added."""
         with self.lock:
-            if (not self.settled or stamp < self.still_since + .5 or self.recorded_here
+            if (not self.settled or stamp < self.still_since + .5 or stamp > self.heard + SILENT_S or self.recorded_here
                     or len(self.stops) >= MAX_STOPS):
                 return False
             self.views.append(corners)
@@ -127,6 +195,8 @@ class Recorder:
             self.recorded_here = True
             if self.stops and self.path.max() < 8 and abs(self.turn) < .04 and not self.gap:
                 return False  # the rover has not really moved since the last stop
+            if self.stops and self.gap and self._same_view(tags, self.stops[-1]['tags']):
+                return False  # only the connection was interrupted
             leg = None if not self.stops or self.gap else {
                 'turn': self.turn, 'path': self.path.tolist(), 'net': self.net.tolist(), 'ahead': self.ahead.tolist(),
                 'side': self.side.tolist(), 'driven': self.driven.tolist()}
@@ -134,6 +204,10 @@ class Recorder:
             self.gap = False
             self._clear_leg()
             return True
+
+    @staticmethod
+    def _same_view(a, b):
+        return a.keys() == b.keys() and all(np.abs(np.subtract(a[k], b[k])).max() < .5 for k in a)
 
     def snapshot(self):
         with self.lock:
@@ -550,7 +624,9 @@ class AutoCalibration:
             self.motion = LidarWheels(cfg, PRECISE_STILL, pushed=True)
         self.cfg, self.config_path, self.camera, self.solver = cfg, config_path, camera, solver
         self.decoder = AprilTagDecoder([tag['id'] for tag in cfg['assumed_samples']['tag_map']])
-        self.recorder = Recorder(averaged=lidar is not None)
+        self.log = StopLog(config_path)
+        self.recorder = Recorder(averaged=lidar is not None, stops=self.log.load(cfg))
+        self.resumed = self.logged = len(self.recorder.stops)
         self.last_stamp, self.solved_at, self.applied = None, 0, False
         self.hint, self.error, self.result = '', '', None
         self.lidar_lost, self.lidar_tried = '', 0.
@@ -625,6 +701,12 @@ class AutoCalibration:
                     raise ValueError(f'Calibration needs a {WIDTH}x{HEIGHT} picture')
                 recorder.frame(frame[0], self.decoder.detect(frame[1]))
         stops = len(self.recorder.stops)
+        if stops != self.logged:
+            self.logged = stops
+            try:
+                self.log.save(self.cfg, self.recorder.snapshot())
+            except OSError as exc:
+                self.error = f'The stops could not be saved to disk: {exc}'
         if stops >= MIN_STOPS and stops >= self.solved_at + 2 or stops == MAX_STOPS != self.solved_at:
             self.solved_at = stops
             try:
@@ -637,9 +719,11 @@ class AutoCalibration:
                 if self.done.is_set():
                     return
                 save_result(self.config_path, self.cfg, result)
+                self.log.set_aside()
                 self.result, self.hint, self.error = result, '', ''
                 self.done.set()
             if stops == MAX_STOPS and self.result is None:
+                self.log.set_aside()
                 self.error = (self.error or self.hint) + '. Nothing was saved; start the calibration again'
                 self.done.set()
 
@@ -649,7 +733,7 @@ class AutoCalibration:
         if self.result:
             message = 'Calibration saved'
         elif self.done.is_set():
-            message = 'Calibration stopped. Nothing was saved'
+            message = 'Calibration stopped'
         elif self.lidar_lost:
             message = ('The LiDAR USB connection was lost. Push its cable in firmly; it reconnects by itself and the '
                        'recorded stops are kept')
@@ -663,7 +747,7 @@ class AutoCalibration:
             message = 'Recorded. Make another short move, then stop'
         else:
             message = 'Hold still: looking for a tag. If none is found, move until a tag is in the picture'
-        return {'active': not self.done.is_set(), 'stops': len(recorder.stops), 'needed': MIN_STOPS,
+        return {'active': not self.done.is_set(), 'resumed': self.resumed, 'stops': len(recorder.stops), 'needed': MIN_STOPS,
                 'message': message, 'hint': self.hint, 'error': self.error, 'result': self.result}
 
     def close(self):

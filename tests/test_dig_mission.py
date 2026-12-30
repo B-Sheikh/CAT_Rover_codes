@@ -265,6 +265,21 @@ class DigFailureTests(unittest.TestCase):
             self.assertTrue(world.control.camera_active, world.control.camera_notice)
         self.fail('Condition never reached')
 
+    def test_lidar_lost_on_the_way_keeps_the_map_for_the_next_run(self):
+        from lidar import LidarLost
+        world = DigWorld(self)
+        world.start()
+        self.until(world, lambda: world.pose[0] > 5.)
+        world.lidar.get.side_effect = LidarLost('LiDAR failed: unplugged')
+        for _ in range(4):
+            super(DigWorld, world).step()
+        self.assertFalse(world.control.camera_active)
+        self.assertEqual(world.wheels.pwm, (0, 0))
+        self.assertTrue(world.map_path.exists(), 'the map up to here must be on disk')
+        again = DigWorld(self, saved=world.map_path.read_text())
+        again.start()
+        self.until(again, lambda: 'Using the saved map' in again.control.camera_nav.map_message)
+
     def test_excavator_lost_while_digging_stops_everything(self):
         world = DigWorld(self)
         world.start()

@@ -162,7 +162,8 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
   <p class="forward-only" hidden><b>Wheel board only:</b> switch motor power off and push the rover by hand; the LiDAR measures the movement. Make slow moves of 10–30 cm and turns of 15–40° both ways, mostly turning on the spot, 1–2.5 m from the tags. Let go and wait for "Recorded" after each one.</p>
   <label><input id="calibration-verified" type="checkbox" style="width:auto"> The arena is flat and empty, the rover size in the configuration is measured, W drives forward, and someone holds the motor power cutoff</label>
   <div class="auto-actions"><button id="calibration-start" type="button">Calibrate camera</button>
-  <button id="calibration-stop" type="button" hidden>Cancel calibration</button></div>
+  <button id="calibration-stop" type="button" hidden>Cancel calibration</button>
+  <button id="calibration-clear" type="button" hidden>Discard recorded stops</button></div>
   <p id="calibration-state" role="status" aria-live="polite"></p>
 </details>
 <p id="camera-error" role="alert"></p>
@@ -493,11 +494,18 @@ function renderCalibration(calibration){
   // Bring the mission form back once calibration is over and the keyboard is disarmed.
   else if(calibrationDriving&&!localArmed&&!armPending&&!cameraHandoff){calibrationDriving=false;cameraTeleop=false}
   const line=document.getElementById('calibration-state');
+  const kept=!active&&calibration?.kept||0;
+  document.getElementById('calibration-clear').hidden=!kept;
+  document.getElementById('calibration-start').textContent=kept?'Continue calibration':'Calibrate camera';
   if(!calibration){line.textContent='';return}
+  if(kept){
+    line.textContent=`${calibration.error?`Problem: ${calibration.error}. `:''}${kept} recorded stops are kept. Continue adds to them. Discard them if the tags, the camera or the LiDAR were moved since.`;
+    return;
+  }
   const r=calibration.result;
   line.textContent=r
     ? `Calibration saved. Camera ${Math.round(r.camera_extrinsics.x_m*100)} cm forward, ${Math.round(r.camera_extrinsics.y_m*100)} cm left and ${Math.round(r.camera_extrinsics.z_m*100)} cm above the ground, measured from the rover's turning point, facing ${Math.round(r.camera_facing_deg)}° from forward. Tags usable to ${r.tag_max_range_m} m. Check these against the rover.`
-    : `${calibration.message}. Stops: ${calibration.stops} of at least ${calibration.needed}.${calibration.hint?` Next: ${calibration.hint}.`:''}${calibration.error?` Problem: ${calibration.error}.`:''}`;
+    : `${calibration.message}. Stops: ${calibration.stops} of at least ${calibration.needed}${calibration.resumed?` (${calibration.resumed} from earlier)`:''}.${calibration.hint?` Next: ${calibration.hint}.`:''}${calibration.error?` Problem: ${calibration.error}.`:''}`;
 }
 document.getElementById('calibration-start').onclick=async()=>{
   const error=document.getElementById('camera-error');
@@ -510,6 +518,11 @@ document.getElementById('calibration-start').onclick=async()=>{
     if(!cameraTeleop)document.getElementById('camera-teleop').onclick();
     await refresh();
   }catch(e){error.textContent=e.message}
+};
+document.getElementById('calibration-clear').onclick=async()=>{
+  if(!confirm('Discard the recorded calibration stops?'))return;
+  try{await post('camera_calibrate_clear');await refresh()}
+  catch(e){document.getElementById('camera-error').textContent=e.message}
 };
 document.getElementById('calibration-stop').onclick=async()=>{
   try{await post('camera_calibrate_stop');await refresh()}
@@ -648,7 +661,7 @@ function renderAutonomy(a){
   el('auto-state').textContent=a.active?(a.post_pickup_spin?(['REVERSE_AFTER_PICKUP','WAIT_REVERSE_CLEARANCE','SETTLE_BEFORE_ROTATION'].includes(a.state)?`Pickup departure · ${a.state} · ${((a.departure_reverse_m||0)*100).toFixed(1)} cm / 12 cm`:a.state==='WAIT_ROTATION_CLEARANCE'?'Waiting for full rotation clearance':`Rotating after pickup · ${(a.rotation_degrees||0).toFixed(0)}° / 360°`):a.planning_wait?'Planning next leg · rover stopped':a.waiting_for_route?'Waiting for route · rover stopped':a.navigation_hold?'Waiting for fresh LiDAR · rover stopped':a.state==='TURN_IN_PLACE'?'Rotating in place':a.state==='REVERSE_CLEARANCE'?'Backing up for turning clearance':a.state==='AVOID_OBSTACLE'?'Turning around observed obstacle':'Navigating autonomously'):a.notice==='Destination reached'?'Destination reached · rover stopped':a.state||'Connect LiDAR to build the map';
   el('auto-start').disabled=a.active||a.origin_reference_valid===false||a.selection_pending||!fresh||!goal||!a.hardware_confirmed||status.mode_name!=='STOP';
   el('auto-start').textContent=goal&&!a.reachable?'Start · wait for clear route':'Start autonomous navigation';
-  el('auto-map').textContent=a.state==='FAULT'?'Reconnect LiDAR / map':'Connect LiDAR / map';
+  el('auto-map').textContent=a.state==='FAULT'&&!a.map_kept?'Reconnect LiDAR / map':'Connect LiDAR / map';
   for(const id of ['auto-map','auto-reset'])el(id).disabled=Boolean(a.active);
   for(const id of ['auto-relative','goal-forward','goal-left'])el(id).disabled=Boolean(a.active)||a.can_set_relative===false;
   el('auto-error').textContent=autoClientError||a.hold_reason||a.error||(goal&&!a.reachable?a.route_message:'')||a.notice||'';

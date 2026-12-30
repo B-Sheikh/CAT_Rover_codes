@@ -79,7 +79,7 @@ class MappingWorker:
         lidar = None
         try:
             import numpy as np
-            from lidar import Lidar, scan_usable
+            from lidar import Lidar, LidarLost, scan_usable
             from lidar_navigation import LidarMission, ScanTrackingError, TrackingGapError
             from wheel_speed import WheelSpeedPwm
             cfg = dict(self.cfg, operator_confirm_stations=False)
@@ -89,6 +89,7 @@ class MappingWorker:
             version = -1
             fault = ''
             recoverable_gap=False
+            unplugged, opened_at = False, time.monotonic()
             map_id = self.map_id
             view = planning_view(cfg,map_id)
             last_attempt = None
@@ -137,7 +138,14 @@ class MappingWorker:
                                                ready=False,pwm=(0,0),complete=False)
                 scan = None
                 try:
+                    if unplugged and began-opened_at > 4.:
+                        # Keep the map: the rover is found on it again once scans return.
+                        opened_at = began
+                        lidar.close()
+                        lidar = Lidar(cfg)
                     scan = lidar.get()
+                    if scan is not None:
+                        unplugged = False
                     if fault and recoverable_gap and stationary and not running and not spin:
                         if mission.odom.recover_stopped(scan,began):
                             fault='';recoverable_gap=False
@@ -237,10 +245,11 @@ class MappingWorker:
                 except Exception as exc:
                     mission.motion.reset()
                     previous = mission.odom.previous
-                    initial_wait=isinstance(exc,ScanTrackingError) and previous is None
+                    unplugged = unplugged or isinstance(exc, LidarLost)
+                    initial_wait=(isinstance(exc,ScanTrackingError) or unplugged) and previous is None
                     retry = initial_wait or (isinstance(exc, ScanTrackingError) and scan is not None and previous is not None
                              and 0 <= scan.received-previous.received <= cfg['lidar_tracking_max_gap_s'])
-                    recoverable_gap = (recoverable_gap or isinstance(exc,TrackingGapError)
+                    recoverable_gap = (recoverable_gap or unplugged or isinstance(exc,TrackingGapError)
                                        or isinstance(exc,ScanTrackingError) and previous is not None and scan is not None
                                        and scan.received-previous.received>cfg['lidar_tracking_max_gap_s'])
                     fault = '' if retry else str(exc)
@@ -251,8 +260,12 @@ class MappingWorker:
                                   error=('Waiting for usable LiDAR positioning features: '+str(exc)) if initial_wait else str(exc),
                                   localized=previous is not None,
                                   ready=False, reachable=False, pwm=(0, 0), path=[],
-                                  revision=version, map_id=map_id)
-                    if fault and recoverable_gap and stationary and not running and not spin:
+                                  revision=version, map_id=map_id,
+                                  map_kept=bool(fault) and recoverable_gap)
+                    if unplugged:
+                        result['error']=('The LiDAR USB connection was lost; rover stopped. Push its cable in firmly. '
+                                         'It reconnects by itself and the map and saved points are kept')
+                    elif fault and recoverable_gap and stationary and not running and not spin:
                         result['error']=('Position lost; rover stopped. Finding it again on the map. If this stays, '
                                          'the rover was moved: press New map at current position')
                 result['processing_s'] = time.monotonic()-began
@@ -333,6 +346,7 @@ class RoverControl:
         self.map_notice=''
         self.arena_map=None
         self.calibration=None
+        self.kept_stops=None         # calibration stops left on disk by an earlier attempt
         self.map_path=Path(config_path).with_name('saved_map.json')
         self.camera_setup=self._camera_setup()
 
@@ -488,6 +502,14 @@ class RoverControl:
                 if self.calibration:
                     self.calibration.close()
                 return
+            if op == 'camera_calibrate_clear':
+                if self.calibration and not self.calibration.done.is_set():
+                    raise ValueError('Cancel the calibration before discarding its stops')
+                from camera_autocal import StopLog
+                StopLog(self.config_path).set_aside()
+                self.calibration = None
+                self.kept_stops = None
+                return
             if op == 'camera_calibrate':
                 self._start_calibration(data)
                 return
@@ -576,7 +598,11 @@ class RoverControl:
             if self.active or self.keyboard.armed:
                 raise ValueError('Stop all motion before changing map or destination')
             if op == 'auto_map':
-                reconnect=self.worker is not None and self.worker.get().get('state')=='FAULT'
+                shown=self.worker.get() if self.worker is not None else {}
+                if shown.get('map_kept'):
+                    self.auto_error='The map is kept and the rover is found on it again by itself. To start over, press New map at current position'
+                    return
+                reconnect=shown.get('state')=='FAULT'
                 if reconnect:
                     if (self.packet is None or self.packet.mode!=0 or not 0<=now-self.packet.received<=.25
                             or self.stopped_at is None or now-self.stopped_at<1.):
@@ -725,11 +751,16 @@ class RoverControl:
                 self.stopped_at = None
             restarted = pkt and self.last_packet and delta32(pkt.ms, self.last_packet.ms) < 0
             self.last_packet = pkt
+            snapshot = self.worker.get() if self.worker else {}
+            if restarted and (snapshot.get('localized') or snapshot.get('map_kept')):
+                # The LiDAR measures position without the ESP32, so its map is still right.
+                self.halt('ESP32 restarted; rover stopped. The map and saved points are kept')
+                restarted = False
             if restarted and self.worker:
                 self.halt('ESP32 restarted; reset the map from a stationary position')
                 self.revision = self.worker.command(reset=True)
                 self.goal = None
-            snapshot = self.worker.get() if self.worker else {}
+                snapshot = self.worker.get()
             if snapshot.get('ready') and not self.active and self.auto_error.startswith('LiDAR tracking gap'):
                 self.auto_error='LiDAR positioning recovered. Mission stopped; start again explicitly.'
             if self.worker and callable(getattr(self.worker,'set_stationary',None)):
@@ -1035,11 +1066,16 @@ class RoverControl:
             from lidar import Lidar
             lidar = Lidar(cfg)
         self.calibration = AutoCalibration(cfg, self.config_path, camera, lidar=lidar)
+        self.kept_stops = None
 
     def _calibration_status(self, now):
+        if self.calibration is None or self.calibration.done.is_set() and not self.calibration.result:
+            if self.kept_stops is None:
+                from camera_autocal import StopLog
+                self.kept_stops = StopLog(self.config_path).count()
         if self.calibration is None:
-            return None
-        result = self.calibration.status(now)
+            return {'active': False, 'kept': self.kept_stops} if self.kept_stops else None
+        result = dict(self.calibration.status(now), kept=self.kept_stops or 0)
         if result['result'] and not self.calibration.applied:
             self.calibration.applied = True
             self.camera_setup = self._camera_setup()

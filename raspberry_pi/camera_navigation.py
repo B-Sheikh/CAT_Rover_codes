@@ -44,6 +44,7 @@ class CameraNavigation:
             from saved_map import SavedMapCheck
             self.saved = SavedMapCheck(self.map_path, cfg)
         self.hold_map = False       # the boom is moving in front of the LiDAR
+        self.map_saved_at = time.monotonic()
         self.trusted = False        # the newest pose was good enough to save a map from
         self.lidar = Lidar(cfg)
         try:
@@ -130,6 +131,8 @@ class CameraNavigation:
         """Write the map without holding up the motor watchdog."""
         if not self.map_path or not self.trusted or self.drift.map.count < 30:
             return
+        if self.saved.pending:
+            return  # do not replace the earlier map before it has been checked
         from saved_map import snapshot, write
         data = snapshot(self.cfg, self.drift.map, self.navigator.mapper)
         def work():
@@ -147,6 +150,11 @@ class CameraNavigation:
         self.trusted = False
         state = self._observe(packet, now)
         self.trusted = state == 'LOCALIZED_STOPPED' and self.ekf.position_std <= .20
+        if self.trusted and now - self.map_saved_at >= 10.:
+            # Losing a device or the Pi's power ends the run without a trusted pose to
+            # save from, so keep a recent copy on disk while driving.
+            self.map_saved_at = now
+            self.save_map()
         return state
 
     def _observe(self, packet, now):
