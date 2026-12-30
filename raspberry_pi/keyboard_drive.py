@@ -333,6 +333,20 @@ def startup_telemetry(link):
     raise RuntimeError('ESP32 did not produce telemetry after startup reset')
 
 
+def read_packet(link, start):
+    """Newest telemetry and the time to judge it by.
+
+    The reader thread runs on its own, so a packet can arrive after this cycle began.
+    That packet is newer than `start`, not stale."""
+    pkt = link.get()
+    if pkt is None:
+        return None, start
+    now = max(start, pkt.received)
+    if now-pkt.received > TELEMETRY_TIMEOUT or now-start > 1.:
+        raise RuntimeError('ESP32 telemetry is stale; stopped and reconnecting USB')
+    return pkt, now
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', help='ESP32 USB path; overrides controller_port in the configuration')
@@ -415,7 +429,7 @@ def main():
                'Arm keyboard: WASD. Arm excavator separately: I/K boom, J/L bucket. Space/Escape stops ALL.'),flush=True)
         try:
             while running:
-                start = time.monotonic()
+                start = now = time.monotonic()
                 pkt = None
                 if link and configured['controller_layout'] == 'dual' and start >= ports_checked_at + 1.:
                     ports_checked_at = start
@@ -432,10 +446,8 @@ def main():
                     reconnect_at = start
                 if link:
                     try:
-                        pkt = link.get()
+                        pkt, now = read_packet(link, start)
                         if pkt is not None:
-                            if not 0 <= start-pkt.received <= TELEMETRY_TIMEOUT:
-                                raise RuntimeError('ESP32 telemetry is stale; stopped and reconnecting USB')
                             last_telemetry_at = start
                             if controller_error:
                                 controller_error = ''
@@ -450,14 +462,14 @@ def main():
                             link.close()
                         except Exception:
                             pass
-                        link = None
+                        link = pkt = None
                         reconnect_delay = .5
                         reconnect_at = start + reconnect_delay
                         if args.auto_arm:raise
                 if link is None and start >= reconnect_at:
                     try:
                         link = open_link()
-                        start = time.monotonic()
+                        start = now = time.monotonic()
                         link_opened_at = last_telemetry_at = start
                         controller_error = 'USB reconnected; waiting for fresh ESP32 telemetry. Re-arm after it returns.'
                     except (OSError, ImportError, RuntimeError) as exc:
@@ -476,7 +488,7 @@ def main():
                 if args.auto_arm and start-(pkt.received if pkt else controller_started)>5.:
                     raise RuntimeError('No fresh ESP32 telemetry for five seconds; restarting startup control')
                 try:
-                    status = control.tick(link, pkt, start)
+                    status = control.tick(link, pkt, now)
                 except (OSError, RuntimeError) as exc:
                     controller_error = str(exc)
                     control.disarm(controller_error)
