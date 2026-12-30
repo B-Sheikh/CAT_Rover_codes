@@ -24,7 +24,9 @@ import numpy as np
 from protocol import delta32
 
 WHEELS = ('front-left', 'rear-left', 'front-right', 'rear-right')
-MIN_STOPS, MAX_STOPS = 10, 40
+MIN_STOPS, MAX_STOPS = 10, 60
+SAME_PX = 1.5  # tag corners this close were seen from the same place
+LIDAR_MOVED = 150, .035  # counts of 0.2 mm, radians: scan matching jitters by millimetres at rest
 SILENT_S = 1.  # without motion data for this long, a move may have gone unmeasured
 WIDTH, HEIGHT = 640, 480
 # Largest accepted one-sigma error of each result.
@@ -84,8 +86,13 @@ class StopLog:
         """The earlier stops, or [] after putting unusable ones aside."""
         try:
             data = self._read()
-            if data['key'] == self.key(cfg) and len(data['stops']) < MAX_STOPS:
-                return data['stops']
+            if data['key'] == self.key(cfg):
+                kept = []
+                for stop in data['stops']:      # earlier versions also stored a standing rover
+                    if not kept or not same_view(kept[-1]['tags'], stop['tags']):
+                        kept.append(stop)
+                if len(kept) < MAX_STOPS:
+                    return kept
         except FileNotFoundError:
             return []
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -109,6 +116,10 @@ class StopLog:
             pass
 
 
+def same_view(a, b):
+    return a.keys() == b.keys() and all(np.abs(np.subtract(a[k], b[k])).max() < SAME_PX for k in a)
+
+
 class Recorder:
     """Turns live telemetry and frames into stops. Pure bookkeeping; moves nothing."""
     def __init__(self, averaged=False, stops=()):
@@ -116,7 +127,8 @@ class Recorder:
         self.lock = threading.Lock()
         self.stops, self.views, self.still_gyro = list(stops), [], []
         self.previous = self.still_since = self.bias = None
-        self.recorded_here = False
+        self.recorded_here = self.unmoved = False
+        self.look = None            # tags in the last judged picture at this stop; {} means none
         self.last_moving = -math.inf
         self.heard = -math.inf
         self.gap = bool(self.stops)  # nobody measured how it moved since the earlier stops
@@ -154,6 +166,7 @@ class Recorder:
                 self.last_moving = now
                 self.still_since, self.still_gyro, self.views = None, [], []
                 self.recorded_here = False
+                self.look = None
             else:
                 if self.still_since is None:
                     self.still_since = now
@@ -190,13 +203,19 @@ class Recorder:
                 if len(seen) >= 4 and seen.std(axis=0).max() < .8:
                     tags[str(tag_id)] = np.median(seen, axis=0).tolist()
             self.views = []
+            self.look = tags
             if not tags:
                 return False
             self.recorded_here = True
-            if self.stops and self.path.max() < 8 and abs(self.turn) < .04 and not self.gap:
-                return False  # the rover has not really moved since the last stop
-            if self.stops and self.gap and self._same_view(tags, self.stops[-1]['tags']):
-                return False  # only the connection was interrupted
+            if self.averaged:
+                small = np.abs(self.net).max() < LIDAR_MOVED[0] and abs(self.turn) < LIDAR_MOVED[1]
+            else:
+                small = self.path.max() < 8 and abs(self.turn) < .04
+            same = bool(self.stops) and same_view(tags, self.stops[-1]['tags'])
+            # After a gap only the picture can tell whether it moved.
+            self.unmoved = bool(self.stops) and (same if self.gap else small or same and self.averaged)
+            if self.unmoved:
+                return False
             leg = None if not self.stops or self.gap else {
                 'turn': self.turn, 'path': self.path.tolist(), 'net': self.net.tolist(), 'ahead': self.ahead.tolist(),
                 'side': self.side.tolist(), 'driven': self.driven.tolist()}
@@ -204,10 +223,6 @@ class Recorder:
             self.gap = False
             self._clear_leg()
             return True
-
-    @staticmethod
-    def _same_view(a, b):
-        return a.keys() == b.keys() and all(np.abs(np.subtract(a[k], b[k])).max() < .5 for k in a)
 
     def snapshot(self):
         with self.lock:
@@ -630,6 +645,7 @@ class AutoCalibration:
         self.last_stamp, self.solved_at, self.applied = None, 0, False
         self.hint, self.error, self.result = '', '', None
         self.lidar_lost, self.lidar_tried = '', 0.
+        self.scan = self.drive = None
         self.done = threading.Event()
         self.thread = None
         if thread:
@@ -653,6 +669,7 @@ class AutoCalibration:
             # A loose cable must not cost the recorded stops. `step` opens it again.
             self.lidar_lost = self.lidar_lost or str(exc)
             return None, None
+        self.scan = scan
         if scan is None:
             return None, None
         if self.lidar_lost:
@@ -743,12 +760,18 @@ class AutoCalibration:
             message = 'Keep the rover still for a second'
         elif not still:
             message = 'Moving. Stop and wait for the next recording'
+        elif recorder.recorded_here and recorder.unmoved:
+            message = 'Not counted: the rover has not moved since the last stop. Move it 10-30 cm or turn it 15-40 degrees'
         elif recorder.recorded_here:
             message = 'Recorded. Make another short move, then stop'
         else:
             message = 'Hold still: looking for a tag. If none is found, move until a tag is in the picture'
-        return {'active': not self.done.is_set(), 'resumed': self.resumed, 'stops': len(recorder.stops), 'needed': MIN_STOPS,
-                'message': message, 'hint': self.hint, 'error': self.error, 'result': self.result}
+        drive = self.drive
+        if drive and not self.done.is_set():
+            message = f'Driving by itself. {drive.message}' if not drive.error else 'The rover stopped driving by itself'
+        return {'active': not self.done.is_set(), 'driving': bool(drive and not drive.error), 'resumed': self.resumed, 'stops': len(recorder.stops), 'needed': MIN_STOPS,
+                'message': message, 'hint': '' if drive and not drive.error else self.hint,
+                'error': (drive.error if drive else '') or self.error, 'result': self.result}
 
     def close(self):
         self.done.set()

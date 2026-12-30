@@ -15,6 +15,7 @@ from camera_mission import MissionCommand
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
 from excavation_cycle import ExcavationCycle
 from forward_route import ForwardRoute
+from tag_search import STEP_RAD, TagSearch, turn_circle
 from virtual_boundary import footprint_margin
 
 # The dashboard keys: K lowers the boom, J closes the bucket, I raises, L opens.
@@ -25,6 +26,7 @@ BUCKET_TOLERANCE_M = .22
 HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
+HOME_RESERVE_S = 35.
 
 
 def validate_dig_settings(cfg, settings):
@@ -38,8 +40,8 @@ def validate_dig_settings(cfg, settings):
     for name in ('lower_s', 'close_s', 'raise_s', 'open_s'):
         if not numbers((s[name],), 1) or not .1 <= s[name] <= 15:
             raise ValueError(f'{name[:-2].capitalize()} time must be 0.1..15 seconds')
-    if type(s['rounds']) is not int or not 1 <= s['rounds'] <= 50:
-        raise ValueError('Rounds must be a whole number from 1 to 50')
+    if type(s['rounds']) is not int or not 0 <= s['rounds'] <= 50:
+        raise ValueError('Rounds must be a whole number from 1 to 50, or 0 for as many as the time allows')
     width, height = cfg['arena_width_m'], cfg['arena_height_m']
     # The rover drives straight at each spot, so it must fit there itself.
     room = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + cfg['margin_m']
@@ -90,10 +92,17 @@ class DigMission:
         self.reach = self.settings['reach_m']
         self.berm = self._internal(self.settings['berm_xy'])
         self.dig_spot = self._internal(self.settings['dig_xy'])
-        self.round_limit = self.settings['rounds']
+        self.round_limit = self.settings['rounds'] or None      # None: as many as the time allows
         self.rounds = 0
+        self.round_began, self.longest_round = now, 0.
         self.finished = False
         self.state = 'WAIT_TAG_LOCK'
+        self.search = None          # the full turn at the start, looking for the tags
+        # Turning on the spot keeps the start circle inside its corner. It needs the reverse
+        # that the keys already use; everything after it stays forward-only as configured.
+        self.pivot = not cfg['forward_only'] or cfg['keyboard_reverse']
+        self.circle_done = cfg['camera_drive'] != 'usb_pwm' or not cfg['lidar_odometry']
+        self.look_since = now
         self.home = None
         self.leg = 'excavation'
         self.route = None
@@ -218,7 +227,9 @@ class DigMission:
                     return
             self.candidates.pop(0)
             self.rejected = []
-        if not self.candidates:
+        if not self.candidates and self.rounds and self.round_limit is None:
+            self._new_leg('start', now)     # everything reachable is dug: finish at the start
+        elif not self.candidates:
             raise RuntimeError('No clear, undug place with room to turn is left in the excavation zone')
 
     # ---- control ----
@@ -234,11 +245,14 @@ class DigMission:
         if self.cycle is not None:
             return self._work(nav, packet, now)
         self.state = observed
+        if not self.circle_done and observed in ('WAIT_TAG_LOCK', 'LOCALIZED_STOPPED'):
+            return self._full_turn(nav, now, drive_ready, observed == 'LOCALIZED_STOPPED')
         if observed != 'LOCALIZED_STOPPED':
             return MissionCommand()
         pose = tuple(nav.ekf.state[:3])
         if self.home is None:
             self.home, self.last_progress = pose, now
+            self.round_began = now
         if not drive_ready:
             self.state = 'ARMING'
             return MissionCommand()
@@ -253,6 +267,54 @@ class DigMission:
         if self.leg == 'start':
             return self._return(nav, pose, now)
         return self._drive_to_spot(nav, pose, now)
+
+    @property
+    def may_reverse(self):
+        return self.pivot and not self.circle_done
+
+    def _another_round(self, now):
+        if self.round_limit is not None:
+            return self.rounds < self.round_limit
+        # Start only what can be finished, with the drive home after it.
+        return self.deadline - now > 1.15 * self.longest_round + HOME_RESERVE_S
+
+    def _full_turn(self, nav, now, drive_ready, locked):
+        """One full circle first: stop and look until the tags fix the position, then finish it."""
+        if not drive_ready:
+            self.state = 'ARMING'
+            return MissionCommand()
+        odom, points = nav.motion.odom, nav.scan.points
+        if self.search is None:
+            nav.localization.lock_timeout = now - nav.started_at + 150.
+            self.search = TagSearch(self.cfg, pivot=self.pivot)
+            self.search.begin_turn(odom.pose, points, now)
+        search = self.search
+        self.state = (f'TURNING_360_{min(360, round(math.degrees(search.total)))}_DEGREES_DONE_'
+                      + ('POSITION_FIXED' if locked else 'LOOKING_FOR_TAGS'))
+        if search.mover.job:
+            wheels = search.step(odom.pose, (odom.v, odom.w), points, now)
+            self.look_since = now
+            return MissionCommand() if wheels is None else MissionCommand(wheels=wheels)
+        if locked:
+            left = math.tau - search.total
+            if left < math.radians(8) or not self._circle_inside(nav.ekf.state, search.side):
+                self.circle_done = True
+            else:
+                search.begin_turn(odom.pose, points, now, min(STEP_RAD, left))
+            return MissionCommand()
+        # A tag in view needs a few still pictures; without one, turn on sooner.
+        seen = bool(nav.visible_tag_ids(now))
+        search.seen = search.seen or seen
+        if now - self.look_since > (6. if seen else 1.5):
+            search.begin_turn(odom.pose, points, now)
+        return MissionCommand()
+
+    def _circle_inside(self, pose, side):
+        """Once the position is known, never finish the turn across the arena edge."""
+        x, y, radius = turn_circle(self.cfg, side, self.pivot)
+        centre = pose[0] + x*math.cos(pose[2]) - y*math.sin(pose[2]), pose[1] + x*math.sin(pose[2]) + y*math.cos(pose[2])
+        return all(radius <= c <= size - radius for c, size in
+                   zip(centre, (self.cfg['arena_width_m'], self.cfg['arena_height_m'])))
 
     def _return(self, nav, pose, now):
         if math.dist(pose[:2], self.home[:2]) > self.cfg['goal_tolerance_m'] and self.arrived_at is None:
@@ -389,7 +451,9 @@ class DigMission:
             self.spot = self.berm
         else:
             self.rounds += 1
-            self._new_leg('excavation' if self.rounds < self.round_limit else 'start', now)
+            self.longest_round = max(self.longest_round, now - self.round_began)
+            self.round_began = now
+            self._new_leg('excavation' if self._another_round(now) else 'start', now)
         self.route = None
         nav.save_map()
         self.state = f'TRAVEL_{self.leg.upper()}'

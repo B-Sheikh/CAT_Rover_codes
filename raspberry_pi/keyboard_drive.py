@@ -83,6 +83,7 @@ class KeyboardControl:
         self.owner = None
         self.sequences = {}
         self.keys = set()
+        self.pilot = None           # drives while armed and no key is held (calibration only)
         self.armed = False
         self.ready = False
         self.last_input = 0.
@@ -240,6 +241,12 @@ class KeyboardControl:
                             left, right = mix(self.keys, self.effort, self.turn_effort)
                             if self.keys_forward_only:
                                 left, right = forward_mix(self.keys, (left, right))
+                    if self.pilot:
+                        # Self-driving calibration. Any held key takes over; losing the page disarms.
+                        if self.keys or self.implements_armed or now < self.zero_until + 2.:
+                            self.pilot.pause()
+                        else:
+                            left, right = self.pilot.step(now)
                     if self.implements_armed:
                         if not self.implements_ready:
                             left = right = 0  # neutral excavator arming handshake

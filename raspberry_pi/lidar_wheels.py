@@ -30,6 +30,7 @@ def lidar_motion_config(cfg):
 class LidarWheels:
     def __init__(self, cfg, still=DRIVING_STILL, *, pushed=False):
         self.still_m, self.still_rad = still
+        self.anchored = False
         self.pushed = pushed  # moved by hand, so motor power says nothing
         self.cfg = dict(cfg, lidar_tracking_max_gap_s=SEARCH_S)
         self.restart()
@@ -37,6 +38,7 @@ class LidarWheels:
     def restart(self):
         from lidar_navigation import LidarOdometry
         self.odom = LidarOdometry(self.cfg)
+        self.odom.anchored = self.anchored
         self.held = self.odom.pose
         self.travel = [0., 0.]
         self.sample = None

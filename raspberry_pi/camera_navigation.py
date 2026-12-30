@@ -272,6 +272,7 @@ class CameraNavigation:
         if not self.localization.locked:
             if now - self.started_at > self.localization.lock_timeout:
                 raise RuntimeError('No stable AprilTag lock in the surveyed start area')
+            self.scan = scan
             return 'WAIT_TAG_LOCK'
         if self.saved is not None and self.saved.pending:
             landmarks = self.saved.examine(self.ekf, scan)

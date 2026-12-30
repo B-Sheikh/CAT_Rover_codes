@@ -403,7 +403,8 @@ class RoverControl:
 
     def _forward(self, pwm):
         """Last guard: never ask for reverse while it is configured as unavailable."""
-        return tuple(max(0, value) for value in pwm) if self.cfg['forward_only'] else tuple(pwm)
+        allowed = not self.cfg['forward_only'] or self.camera_active and getattr(self.camera_mission, 'may_reverse', False)
+        return tuple(pwm) if allowed else tuple(max(0, value) for value in pwm)
 
     def _fresh(self, snapshot, now):
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
@@ -899,7 +900,7 @@ class RoverControl:
                         if (any(command.wheels) or not self.cfg['lidar_odometry']) and (
                                 time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']):
                             raise RuntimeError('LiDAR scan expired while computing the mission command')
-                        if self.cfg['open_space_mode']:
+                        if self.cfg['open_space_mode'] and self.camera_nav.localization.locked:
                             from virtual_boundary import check_boundary
                             fence = (tuple(self.camera_nav.ekf.state[:3]), self.cfg, self.camera_nav.ekf.position_std)
                             try:
@@ -1074,6 +1075,8 @@ class RoverControl:
                           'mode_name': ('STOP', 'MANUAL', 'AUTO', 'KEYBOARD')[pkt.mode],
                           'telemetry_fresh': True, 'error': '', 'wheel_pwm': list(pwm) if self.drive.ready_at is not None and now >= self.drive.ready_at else [0, 0]}
             else:
+                calibration = self.calibration
+                self.keyboard.pilot = (calibration.drive if calibration and not calibration.done.is_set() else None)
                 status = self.keyboard.tick(link, pkt, now)
                 if self.calibration and pkt is not None and status.get('telemetry_fresh'):
                     self.calibration.telemetry(pkt, status['wheel_pwm'], now)
@@ -1123,9 +1126,12 @@ class RoverControl:
         old = self.calibration.thread if self.calibration else None
         if (old and old.is_alive()) or (self.closing and self.closing.is_alive()):
             raise ValueError('The LiDAR is still shutting down. Try again in a few seconds.')
+        from config import load_config
+        if data.get('drive') is True and not (load_config(self.config_path)['lidar_odometry'] and (
+                self.keyboard.keyboard_reverse or not self.keyboard.forward_only)):
+            raise ValueError('Driving by itself needs LiDAR position tracking and working reverse')
         from camera_autocal import AutoCalibration
         from competition_arena import apply_tag_survey
-        from config import load_config
         cfg = apply_tag_survey(dict(load_config(self.config_path), **self.ports), data.get('arena_survey'))
         camera = self._open_preview()
         if camera is None:
@@ -1141,6 +1147,12 @@ class RoverControl:
             lidar = Lidar(cfg)
         self.calibration = AutoCalibration(cfg, self.config_path, camera, lidar=lidar)
         self.kept_stops = None
+        if data.get('drive') is True:
+            from tag_search import CalibrationDrive
+            self.calibration.drive = CalibrationDrive(self.calibration, cfg)
+            motion = self.calibration.motion
+            motion.pushed, motion.anchored = False, True    # it moves only when the motors have power
+            motion.restart()
 
     def _calibration_status(self, now):
         if self.calibration is None or self.calibration.done.is_set() and not self.calibration.result:

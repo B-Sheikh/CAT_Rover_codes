@@ -37,6 +37,8 @@ def cast_room(origin, headings, obstacles, reach=6.):
 
 
 class WheelOnlyWorld(landmarks.ObstacleWorld):
+    allow_reverse = False       # autonomy never reverses; the operator and the calibration may
+
     def __init__(self, case, **kwargs):
         target = patch.object(landmarks, 'cast', cast_room)
         target.start()
@@ -56,7 +58,8 @@ class WheelOnlyWorld(landmarks.ObstacleWorld):
         begin = time.perf_counter()
         status = super().step()
         self.slowest = max(self.slowest, time.perf_counter() - begin)
-        if min(self.wheels.pwm) < 0:
+        if min(self.wheels.pwm) < 0 and not (
+                self.allow_reverse or getattr(self.control.camera_mission, 'may_reverse', False)):
             raise AssertionError(f'Reverse commanded: {self.wheels.pwm}')
         return status
 

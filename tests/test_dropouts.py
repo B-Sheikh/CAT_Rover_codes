@@ -98,7 +98,7 @@ class ResumeTests(unittest.TestCase):
     def test_restart_continues_with_the_recorded_stops(self):
         world = Drive(self)
         first = self.begin(world)
-        first.recorder.stops = [{'tags': {'0': corners(i)[0].tolist()}, 'leg': None} for i in range(7)]
+        first.recorder.stops = [{'tags': {'0': corners(10 * i)[0].tolist()}, 'leg': None} for i in range(7)]
         world.step()
         # The process dies here: nothing is closed or cancelled.
         log = StopLog(world.path)

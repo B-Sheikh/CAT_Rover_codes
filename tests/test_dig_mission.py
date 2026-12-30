@@ -68,6 +68,7 @@ def scan_past_body(raw, cfg, start, stamps, *, thin=np.random.default_rng(8)):
 class DigWorld(WheelOnlyWorld):
     """The drawing's arena, both boards, sand picked up and dropped by the bucket."""
     reach = .6
+    keyboard_reverse = True     # as on the rover
 
     def __init__(self, case, settings=None, obstacles=OBSTACLES, start=(1.4, 4.1, 0.), saved=None, **kwargs):
         super().__init__(case, obstacles=obstacles, start=start, deaf=False, **kwargs)
@@ -76,6 +77,7 @@ class DigWorld(WheelOnlyWorld):
         blocked.start()
         case.addCleanup(blocked.stop)
         raw.update(lidar_self_mask_enabled=True, lidar_frame_masks=[BODY_MASK], lidar_min_points=80, lidar_max_m=8.)
+        raw['keyboard_reverse'] = self.keyboard_reverse
         raw['dig_mission'] = dict({'rounds': 1, 'craters': CRATERS}, **(settings or {}))
         self.path.write_text(json.dumps(raw))
         self.cfg = load_config(self.path)
@@ -313,7 +315,7 @@ class DigFailureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'excavator ESP32'):
             world.start()
         for bad, message in (({'dig_xy': [6., 3.]}, 'excavation zone'), ({'berm_xy': [1.9, 4.1]}, 'berm target'),
-                             ({'dig_xy': [8.4, 2.8]}, 'too close to the crater'), ({'rounds': 0}, 'Rounds'),
+                             ({'dig_xy': [8.4, 2.8]}, 'too close to the crater'), ({'rounds': -1}, 'Rounds'),
                              ({'lower_s': 40}, 'Lower time'), ({'reach_m': .1}, 'Bucket distance'), ({'x': 1}, 'Unknown')):
             with self.assertRaisesRegex(ValueError, message):
                 validate_dig_settings(world.cfg, bad)

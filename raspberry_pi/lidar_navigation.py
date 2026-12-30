@@ -24,6 +24,9 @@ SEARCH = [(.08, 0.), (.16, 0.), (.08, .12), (.08, -.12), (0., .12), (0., -.12), 
 # Share of a revolution that must lie on known landmarks: below STRONG other headings are
 # tried as well, below WEAK the map is not used for this revolution.
 STRONG, WEAK = .85, .5
+# How far (m, rad) a revolution may lie from the prediction. Between parallel walls little
+# fixes the position along them: a parked rover must not creep there scan by scan.
+MOVING, PARKED = (.05, .05), (.012, .02)
 # Places to look after losing track: metres it rolled ahead, radians it turned.
 ROLLED_ON = [(ahead, turn) for ahead in (.1, .2, .3, 0., -.1) for turn in (0., .15, -.15, .3, -.3)]
 
@@ -53,6 +56,8 @@ class LidarOdometry:
         self.cfg = cfg
         self.pose = (0., 0., 0.)
         self.v = self.w = 0.
+        self.anchored = False       # calibration only: hold the position harder while parked
+        self.moving = True          # the motors had power within the last half second
         self.motions = ()           # measured by the last two revolutions
         self.previous = None
         self.reference_scan = None
@@ -76,23 +81,23 @@ class LidarOdometry:
         y = travel * np.sin(turn / 2) + si * points[:, 0] + co * points[:, 1]
         return replace(scan, points=tuple(zip(x.tolist(), y.tolist())), return_times=())
 
-    def track_landmarks(self, scan, prediction):
+    def track_landmarks(self, scan, prediction, freedom=MOVING):
         """Pose against where each static landmark was first seen, or None if unsure.
 
         Turning faster or slower than predicted can settle on a slightly turned pose that
         only part of the scan supports, and get worse every revolution. So when support is
         weak, start from a few other headings too and keep what most returns agree on."""
-        best = self._landmark_fix(scan, prediction)
+        best = self._landmark_fix(scan, prediction, freedom)
         if best is None or best[1]['overlap'] < STRONG:
             x, y, yaw = prediction
             for turn in (.07, -.07, .14, -.14):
-                other = self._landmark_fix(scan, (x, y, wrap(yaw + turn)))
+                other = self._landmark_fix(scan, (x, y, wrap(yaw + turn)), freedom)
                 if other and (best is None or other[1]['overlap'] > best[1]['overlap'] + .05):
                     best = other
         return best if best and best[1]['overlap'] >= WEAK else None
 
-    def _landmark_fix(self, scan, prediction):
-        spread = np.diag((.05**2, .05**2, .05**2))
+    def _landmark_fix(self, scan, prediction, freedom):
+        spread = np.diag((freedom[0]**2, freedom[0]**2, freedom[1]**2))
         match = self.landmarks.match(scan.points, prediction, spread)
         if match is None:
             return None
@@ -183,7 +188,8 @@ class LidarOdometry:
         far away, and further off every time. `steady`: always use the mean speed of two
         revolutions; steadier, but too late for a caller that controls the wheels with it."""
         measured = self.v, self.w
-        if now - powered_at > .5:
+        self.moving = now - powered_at <= .5
+        if not self.moving:
             # Braked for longer than it can coast. A wrong speed would distort this
             # scan, which gives the next wrong speed, and so on while parked.
             self.v = self.w = 0.
@@ -246,7 +252,7 @@ class LidarOdometry:
                           wrap(old[2] + self.w * dt))
             # Keep a fixed scan reference while near the same location. Chaining
             # every noisy revolution into the next makes stationary error drift.
-            tracked = self.track_landmarks(scan, prediction)
+            tracked = self.track_landmarks(scan, prediction, PARKED if self.anchored and not self.moving else MOVING)
             if tracked is not None:
                 pose, match = tracked
             else:
