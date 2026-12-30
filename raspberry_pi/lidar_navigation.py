@@ -65,6 +65,7 @@ class LidarOdometry:
         self.match = None
         self.recovery_samples=[]
         self.recovery_tries=0
+        self.unfixed = 0.           # metres since the landmarks last fixed the position in every direction
         self.tries=0                # revolutions missed in a row
         self.recovery_stamp=None
         self.landmarks = StaticMap()
@@ -224,15 +225,16 @@ class LidarOdometry:
                 failure = failure or exc
                 self.v, self.w = motion
         self.tries += 1
-        if self.tries >= 3 and self.landmarks.count < 6 and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
-            # Still parked with no map yet: one poor first scan must not be the reference.
-            kept = self.previous, self.reference_scan
+        if self.tries >= 3 and not self.motions and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
+            # Still parked and nothing has matched it yet: one poor first scan must not be the reference.
+            kept = self.previous, self.reference_scan, self.landmarks
             self.previous = self.reference_scan = None
+            self.landmarks = StaticMap()
             self.v = self.w = 0.
             try:
                 return self.update(scan, now)
             except ScanTrackingError:
-                self.previous, self.reference_scan = kept
+                self.previous, self.reference_scan, self.landmarks = kept
         raise failure
 
     def update(self, scan, now):
@@ -280,6 +282,7 @@ class LidarOdometry:
             self.w = yaw / dt
             self.motions = (*self.motions[-1:], (self.v, self.w)) if dt < .25 else ((self.v, self.w),)
             self.pose, self.match = pose, match
+            self.unfixed = 0. if tracked is not None else self.unfixed + distance
             self.remember(scan, pose, tracked is not None)
         else:
             # Test observability before allowing the first nonzero command.

@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'raspberry_pi')]
-from lidar import Scan, convert_scan
+from lidar import Scan, StrayFilter, convert_scan
 from static_map import StaticMap, wrap
 from test_open_space_navigation import World
 
@@ -35,6 +35,7 @@ class ObstacleWorld(World):
     def __init__(self, case, obstacles=OBSTACLES, wheel_scale=1.06, gyro_bias=.004, **kwargs):
         self.obstacles, self.wheel_scale, self.gyro_bias = obstacles, wheel_scale, gyro_bias
         self.history, self.noise, self.next_scan = [], np.random.default_rng(5), 0.
+        self.steady = StrayFilter()
         self.clearance, self.errors = math.inf, []
         super().__init__(case, **kwargs)
 
@@ -63,7 +64,7 @@ class ObstacleWorld(World):
             raw = [(15, math.degrees(b) * self.cfg['lidar_angle_sign'], r * 1000 if math.isfinite(r) else 0.)
                    for b, r in zip(beam, ranges)]
             keep = [i for i, item in enumerate(raw) if item[2] > 0]
-            self.current = convert_scan([raw[i] for i in keep], self.cfg, start, [stamps[i] for i in keep])
+            self.current = self.steady(convert_scan([raw[i] for i in keep], self.cfg, start, [stamps[i] for i in keep]))
         self.lidar.get.return_value = self.current
 
     def step(self):

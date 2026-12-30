@@ -136,6 +136,8 @@ def load_config(path):
     defaults.update(supplied)
     if defaults['forward_only'] is True:
         defaults['navigation_allow_reverse'] = False
+    from practice_arena import overlay
+    defaults = overlay(defaults)
     validate(defaults)
     return defaults
 

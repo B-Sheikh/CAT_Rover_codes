@@ -59,10 +59,10 @@ class ArenaObstacleMapper:
         self.cross_soft=True
         return changed
 
-    def leave_work_spot(self,point,*,hole):
+    def leave_work_spot(self,point,*,hole,mark=True):
         """Remember a new hole or pile; the rover may still turn beside it to leave."""
         marks=self.holes if hole else self.piles
-        if all(math.dist(point,p)>.20 for p in marks):marks.append(tuple(point))
+        if mark and all(math.dist(point,p)>.20 for p in marks):marks.append(tuple(point))
         self.leaving=tuple(point);self.work_spot=None
 
     def _apply_keepouts(self,pose):

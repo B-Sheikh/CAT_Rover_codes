@@ -3,7 +3,7 @@ import math
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 class LidarLost(RuntimeError):
@@ -46,6 +46,31 @@ def convert_scan(raw, cfg, now, return_times=()):
     return Scan(tuple(points), now, gap, tuple(frame_points), tuple(stamps))
 
 
+class StrayFilter:
+    """Drop a single close return that the scans just before did not show at that place.
+
+    The mounted LiDAR throws one point about half a metre to its left in one revolution of
+    five. A real object gives several returns, or the same one revolution after revolution."""
+    CLOSE_M, SAME_M = 1., .12
+
+    def __init__(self):
+        self.earlier = ()
+
+    def __call__(self, scan):
+        points = scan.points
+        near = lambda p, others: any(math.dist(p, q) < self.SAME_M for q in others)
+        drop = {i for i, p in enumerate(points) if math.hypot(*p) < self.CLOSE_M
+                and not near(p, points[:i] + points[i+1:])
+                and not (len(self.earlier) == 2 and all(near(p, old) for old in self.earlier))}
+        self.earlier = (*self.earlier[-1:], points)
+        if not drop:
+            return scan
+        keep = [i for i in range(len(points)) if i not in drop]
+        stamps = scan.return_times
+        return replace(scan, points=tuple(points[i] for i in keep),
+                       return_times=tuple(stamps[i] for i in keep) if len(stamps) == len(points) else stamps)
+
+
 def scan_usable(scan, cfg, now):
     return (scan is not None and 0 <= now-scan.received <= cfg['lidar_max_age_s']
             and len(scan.points) >= cfg['lidar_min_points'])
@@ -82,6 +107,7 @@ class Lidar:
             # measurements so open ground still produces a fresh empty Scan.
             raw, stamps = [], []
             started=None
+            steady=StrayFilter()
             # This spelling is the actual API in the pinned rplidar==0.9.2.
             for new_scan,quality,degrees,mm in device.iter_measurments(max_buf_meas=0):
                 if self.done.is_set():
@@ -92,7 +118,7 @@ class Lidar:
                         raise RuntimeError('LiDAR serial backlog; processing cannot keep up')
                     now=time.monotonic()
                     if started is not None:
-                        scan=convert_scan(raw, self.cfg, started, stamps)
+                        scan=steady(convert_scan(raw, self.cfg, started, stamps))
                         with self.lock:
                             self.latest=scan
                     # Include queued serial time in the acquisition-age estimate.

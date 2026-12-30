@@ -155,7 +155,7 @@ class World:
         self.camera.get.return_value = (stamp, None)
         nav = self.control.camera_nav
         if nav:
-            nearest = min(math.dist(pose[:2], (t['x_rulebook'], 5 - t['y_rulebook']))
+            nearest = min(math.dist(pose[:2], (t['x_rulebook'], self.cfg['arena_height_m'] - t['y_rulebook']))
                           for t in self.cfg['assumed_samples']['tag_map'])
             nav.tags = nav.tagger.detect(render(pose, self.cfg, self.ticks), stamp) if nearest < 4.2 else []
             nav.last_detection = stamp

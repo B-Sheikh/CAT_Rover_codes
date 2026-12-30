@@ -113,7 +113,7 @@ class DigWorld(WheelOnlyWorld):
 
     def bucket_at(self):
         x, y, yaw = self.pose
-        return x + self.reach*math.cos(yaw), 5 - (y + self.reach*math.sin(yaw))
+        return x + self.reach*math.cos(yaw), self.cfg['arena_height_m'] - (y + self.reach*math.sin(yaw))
 
     def sense(self):
         super().sense()
@@ -141,8 +141,8 @@ class DigWorld(WheelOnlyWorld):
             self.heaps.append(self.bucket_at())
         status = super().step()
         x, y, yaw = self.pose
-        for cx, cy, size in CRATERS:
-            dx, dy = cx - x, (5 - cy) - y
+        for cx, cy, size in self.cfg['dig_mission']['craters']:
+            dx, dy = cx - x, (self.cfg['arena_height_m'] - cy) - y
             bx, by = math.cos(yaw)*dx + math.sin(yaw)*dy, -math.sin(yaw)*dx + math.cos(yaw)*dy
             gap = math.hypot(max(0., abs(bx) - self.cfg['body_length_m']/2), max(0., abs(by) - self.cfg['body_width_m']/2))
             self.crater_gap = min(self.crater_gap, gap - size/2)

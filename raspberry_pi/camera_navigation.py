@@ -180,7 +180,7 @@ class CameraNavigation:
             # Role 2 is not needed: the LiDAR measures travel and turning.
             packet = self.motion.update(packet, scan, now)
             if packet is None:
-                if now - self.started_at > 30. and not self.localization.locked:
+                if now - self.started_at > 30. and not self.motion.started:
                     raise RuntimeError(f'LiDAR cannot track position here: {self.motion.problem}. '
                                        'It needs walls or large objects within its range')
                 return 'WAIT_SCAN_MATCH'

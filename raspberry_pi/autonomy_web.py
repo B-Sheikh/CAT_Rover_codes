@@ -353,7 +353,7 @@ class RoverControl:
         self.view_cfg=None
         self.view_wanted_at=self.view_failed_at=-math.inf
         self.kept_stops=None         # calibration stops left on disk by an earlier attempt
-        self.map_path=Path(config_path).with_name('saved_map.json')
+        self.practice = False
         self.camera_setup=self._camera_setup()
 
     def set_ports(self, ports, found):
@@ -410,11 +410,17 @@ class RoverControl:
         return (snapshot.get('ready') and 0 <= now-snapshot.get('computed', 0) <= self.cfg['lidar_max_age_s']
                 and 0 <= now-snapshot.get('scan_received', 0) <= self.cfg['lidar_max_age_s'])
 
+    @property
+    def map_path(self):
+        from practice_arena import map_name
+        return Path(self.config_path).with_name(map_name(self.practice))
+
     def _camera_setup(self):
         from config import load_config,camera_navigation_blockers
         from competition_arena import reference_setup, validate_zones
         try:
             cfg = dict(load_config(self.config_path), **self.ports)
+            self.practice = cfg['corridor_practice']['active']
             validate_zones(cfg)
             blockers=camera_navigation_blockers(cfg, route_only=True)
             survey = reference_setup(cfg)
@@ -428,6 +434,7 @@ class RoverControl:
                     'blockers': blockers,
                     'work_points_rulebook': zone_tour_points_rulebook(cfg),
                     'dig': cfg['dig_mission'],
+                    'practice': cfg['corridor_practice'],
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -507,6 +514,15 @@ class RoverControl:
                     raise ValueError('Stop the mission before clearing the saved map')
                 self.map_path.unlink(missing_ok=True)
                 self.camera_setup = self._camera_setup()
+                return
+            if op == 'camera_arena':
+                if (self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested or self.camera_nav
+                        or self.calibration and not self.calibration.done.is_set()):
+                    raise ValueError('Stop and disarm before changing the arena')
+                from practice_arena import choose
+                choose(self.config_path, data.get('practice') is True, data.get('length_m'), data.get('width_m'))
+                self.camera_setup = self._camera_setup()
+                self.arena_map = None
                 return
             if op == 'camera_calibrate_stop':
                 if self.calibration:

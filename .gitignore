@@ -23,5 +23,6 @@ debug_frames/
 .vscode/
 raspberry_pi/camera_calibration.json*
 raspberry_pi/saved_map.json
+raspberry_pi/saved_map_corridor.json
 raspberry_pi/*.partial
 raspberry_pi/calibration_stops*.json

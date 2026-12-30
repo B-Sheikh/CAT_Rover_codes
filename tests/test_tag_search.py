@@ -13,6 +13,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'raspberry_pi')]
 import test_static_landmarks as landmarks
 from camera_autocal import StopLog, solve
 from config import load_config
+from lidar import Scan, StrayFilter
 from tag_search import TagSearch, front_room, turn_room
 from test_camera_autocal import Drive
 from test_dig_mission import BODY_MASK, DigWorld, scan_past_body
@@ -29,19 +30,26 @@ class SelfDrive(WheelOnlyWorld, Drive):
 class SelfDrivingCalibrationTests(unittest.TestCase):
     check_calibration = wheel_board.WheelBoardOnlyTests.check_calibration
 
+    room = staticmethod(cast_room)
+    obstacles = {}
+
+    def configure(self, world, raw):
+        world.path.write_text(json.dumps(raw))
+
     def world(self, pose, seed=3):
         for target in (patch.object(landmarks, 'convert_scan', scan_past_body),
                        patch.dict(scan_past_body.__kwdefaults__, thin=np.random.default_rng(seed))):
             target.start()
             self.addCleanup(target.stop)
-        world = SelfDrive(self)
-        reach = patch.object(landmarks, 'cast', lambda *args: cast_room(*args, reach=8.))
+        world = SelfDrive(self, **self.obstacles)
+        reach = patch.object(landmarks, 'cast', lambda *args: self.room(*args, reach=8.))
         reach.start()
         self.addCleanup(reach.stop)
         raw = json.loads(world.path.read_text())
         raw.update(lidar_self_mask_enabled=True, lidar_frame_masks=[BODY_MASK], lidar_min_points=80, lidar_max_m=8.)
-        world.path.write_text(json.dumps(raw))
+        self.configure(world, raw)
         world.cfg = load_config(world.path)
+        world.control.camera_setup = world.control._camera_setup()
         world.control.keyboard.keyboard_reverse = True
         world.pose = pose
         world.frames.clear()
@@ -130,6 +138,20 @@ class RecordedStopTests(unittest.TestCase):
         leg = {k: [1] * 4 for k in ('path', 'net', 'ahead', 'side', 'driven')}
         log.save(cfg, [{'tags': {'0': square(s)}, 'leg': dict(leg, turn=0.)} for s in (0, .4, .2, 30, 30.5)])
         self.assertEqual([s['tags']['0'][0][0] for s in log.load(cfg)], [100, 130])
+
+
+class StrayPointTests(unittest.TestCase):
+    def test_single_flicker_is_dropped_but_a_thin_post_is_kept(self):
+        wall = tuple((2., y / 20) for y in range(20))
+        scan = lambda extra, t: Scan(wall + extra, t, 0., (), (t,) * (20 + len(extra)))
+        steady = StrayFilter()
+        shown = [len(steady(scan(((0., .5),) if i % 4 == 0 else (), i)).points) for i in range(12)]
+        self.assertEqual(shown, [20] * 12)
+        steady = StrayFilter()
+        shown = [steady(scan(((.5 - .02 * i, 0.),), i)) for i in range(5)]     # approaching one thin post
+        self.assertEqual([len(s.points) for s in shown], [20, 20, 21, 21, 21])
+        self.assertEqual(len(shown[0].return_times), 20)
+        self.assertEqual(len(StrayFilter()(scan(((.5, 0.), (.5, .03)), 0)).points), 22, 'two returns are an object')
 
 
 class RoomTests(unittest.TestCase):

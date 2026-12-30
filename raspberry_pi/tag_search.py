@@ -11,6 +11,7 @@ import numpy as np
 PIVOT_MPS, SWING_MPS, STRAIGHT_MPS = .06, .14, .10
 STEP_RAD = math.radians(35)     # the camera sees about 59 degrees
 ROOM_M = .06
+STRAY_SCANS = 3
 LOOK_S = 3.                     # a picture must be judged within this time after stopping
 AIM_RAD = math.radians(18)      # tag this far off the picture's middle, alternating sides
 MOVE_M = .30
@@ -38,6 +39,7 @@ class Mover:
     def begin(self, kind, amount, pose, now):
         self.job, self.origin, self.began = (kind, amount), pose, now
         self.previous, self.turned = pose[2], 0.
+        self.seen, self.close = None, 0
 
     def step(self, pose, motion, points, now):
         """Wheel speeds in m/s, or None once the move is finished."""
@@ -47,7 +49,12 @@ class Mover:
         self.previous = pose[2]
         if kind == 'turn':
             done, lead = self.turned * side, max(0., motion[1] * side) * .2
-            if not turn_room(points, self.cfg, side, self.pivot):
+            # The LiDAR throws single stray points: only what several scans in a row show is
+            # real. The rover turns under 4 cm in that time, less than the room kept free.
+            if points is not self.seen:
+                self.seen = points
+                self.close = 0 if turn_room(points, self.cfg, side, self.pivot) else self.close + 1
+            if self.close >= STRAY_SCANS:
                 raise RuntimeError('Something is too close to turn. Leave at least 0.6 m free around the rover')
         else:
             dx, dy = pose[0] - self.origin[0], pose[1] - self.origin[1]
@@ -88,7 +95,10 @@ class TagSearch:
             raise RuntimeError('No AprilTag was found in a full turn. Check that the tags are upright, lit, '
                                'at camera height and within 3 m')
         if not self.side:
-            self.side = next((s for s in (1, -1) if turn_room(points, self.cfg, s, self.mover.pivot)), 1)
+            # Start toward the side where the LiDAR sees more, to keep track of the turn.
+            seen = sum(1 if y > 0 else -1 for _, y in points)
+            sides = (-1, 1) if seen < -.25 * len(points) else (1, -1)
+            self.side = next((s for s in sides if turn_room(points, self.cfg, s, self.mover.pivot)), sides[0])
         self.mover.begin('turn', self.side * amount, pose, now)
 
     def step(self, pose, motion, points, now):

@@ -27,6 +27,7 @@ HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
 HOME_RESERVE_S = 35.
+UNFIXED_M = .25             # corridor: distance driven without anything fixing the position along it
 
 
 def validate_dig_settings(cfg, settings):
@@ -70,9 +71,16 @@ def save_dig_settings(path, settings):
     """Remember the entered values in the Pi configuration."""
     path = Path(path)
     raw = json.loads(path.read_text())
-    if raw.get('dig_mission') == settings:
+    if (raw.get('corridor_practice') or {}).get('active'):
+        # Practice spots must not replace the competition ones; the rest is about the rover.
+        raw['corridor_practice'].update({k: settings[k] for k in ('dig_xy', 'berm_xy')})
+        kept = raw.get('dig_mission') or {}
+        settings = {k: v for k, v in settings.items() if k not in ('dig_xy', 'berm_xy', 'craters')}
+        raw['dig_mission'] = dict(kept, **settings)
+    elif raw.get('dig_mission') == settings:
         return
-    raw['dig_mission'] = settings
+    else:
+        raw['dig_mission'] = settings
     partial = path.with_suffix('.partial')
     partial.write_text(json.dumps(raw, indent=2) + '\n')
     os.replace(partial, path)
@@ -261,6 +269,9 @@ class DigMission:
         if packet.implements_armed or packet.boom_output_pwm or packet.bucket_output_pwm:
             self.state = 'WAIT_EXCAVATOR_DISARM'
             return MissionCommand()
+        if self.cfg['corridor_practice']['active'] and nav.motion is not None and nav.motion.odom.unfixed > UNFIXED_M:
+            raise RuntimeError('Between bare walls the LiDAR cannot tell how far the rover has driven. '
+                               'Put a few large boxes along the sides and start again')
         limit = self.cfg['zone_tour_position_std_limit_m']
         if nav.ekf.position_std > limit:
             raise RuntimeError(f'Mission stopped: position uncertainty exceeded {limit:g} m')
@@ -445,7 +456,8 @@ class DigMission:
         self.drops.append((self.leg, internal_to_rulebook(*bucket, self.cfg['arena_height_m'])))
         nav.hold_map = False
         nav.navigator.follower.reset(now)
-        nav.navigator.mapper.leave_work_spot(bucket, hole=self.leg == 'excavation' and self.dig)
+        nav.navigator.mapper.leave_work_spot(bucket, hole=self.leg == 'excavation' and self.dig,
+                                             mark=not self.cfg['corridor_practice']['active'])  # a floor keeps no holes or piles
         if self.leg == 'excavation':
             self._new_leg('dump', now)
             self.spot = self.berm

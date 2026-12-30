@@ -141,6 +141,14 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <button id="map-clear" type="button">Clear saved map</button>
 <form id="camera-setup">
 <p id="camera-setup-message"></p>
+<fieldset id="arena-choice">
+  <legend>Arena</legend>
+  <label>Course <select id="arena-practice"><option value="no">Competition arena</option><option value="yes">Corridor practice (smaller)</option></select></label>
+  <span id="arena-size"><label>Clear length (m) <input id="arena-length" type="number" min="5.5" max="9" step="0.1"></label>
+  <label>Clear width (m) <input id="arena-width" type="number" min="2.6" max="5" step="0.05"></label></span>
+  <button id="arena-apply" type="button">Use this course</button>
+  <p id="arena-help">Look along the corridor from the start line. X is metres forward from that line, Y is metres from the left side to the right. Stand tag 0 at the left side facing across the corridor and tag 1 on the start line facing along it. Leave a few large boxes along the sides so the LiDAR can tell how far the rover has driven.</p>
+</fieldset>
 <fieldset id="dig-settings">
   <legend>Mission</legend>
   <label>Run <select name="mission"><option value="dig">Dig and drop</option><option value="rehearsal">Rehearsal: drive only, boom and bucket off</option></select></label>
@@ -372,7 +380,7 @@ document.getElementById('autonomous-tab').onclick=()=>switchTab('autonomous');
 document.getElementById('camera-tab').onclick=()=>switchTab('camera');
 function renderCameraMission(mission){
   const setup=mission.setup||{};
-  const key=JSON.stringify(setup.tag_ids||[]);
+  const key=JSON.stringify([setup.tag_ids||[],setup.practice,setup.arena_m]);
   document.getElementById('camera-state').textContent=mission.stop_pending
     ? 'Waiting for the ESP32 to confirm STOP' : mission.state.replaceAll('_',' ');
   const total=Math.ceil(mission.remaining_s??0);
@@ -409,7 +417,13 @@ function renderCameraMission(mission){
     tags.replaceChildren();
     cameraOffsetsReady=setup.tag_ids?.length===2&&setup.tag_ids.includes(0)&&setup.tag_ids.includes(1)&&Boolean(setup.survey);
     document.getElementById('camera-survey').hidden=!cameraOffsetsReady;
-    const survey=setup.survey||{};
+    const survey=setup.survey||{},practice=setup.practice;
+    document.getElementById('arena-choice').hidden=!practice;
+    if(practice){
+      document.getElementById('arena-practice').value=practice.active?'yes':'no';
+      document.getElementById('arena-length').value=practice.length_m;document.getElementById('arena-width').value=practice.width_m;
+      showArenaChoice();
+    }
     document.getElementById('camera-survey-note').textContent=setup.test_mode
       ? 'This profile is marked TEST GEOMETRY. Its arena and tag values are not commissioned measurements; do not confirm it for physical motion.'
       : 'Use measured arena boundaries and actual tag centres for this setup.';
@@ -453,6 +467,7 @@ function renderCameraMission(mission){
     status?.error&&status.error!=='Disarmed. Check wiring, then click Arm with all keys released.'?status.error:
     'Click Arm telerobotic driving. Arm the excavator separately before I/K/J/L.';
   for(const input of document.querySelectorAll('#camera-setup input,#camera-setup select,#camera-setup textarea'))input.disabled=busy;
+  document.getElementById('arena-apply').disabled=busy||Boolean(mission.calibration?.active);
   document.getElementById('map-clear').disabled=busy||!mission.map_saved;
   document.getElementById('map-notice').textContent=mission.map_notice||(mission.map_saved?'A map from an earlier run is saved. It is checked against the LiDAR at the next start.':'No saved map yet. The first run makes one.');
   if(cameraHandoff&&mission.stop_confirmed_at!=null&&mission.stop_confirmed_at>=cameraHandoff.after&&!mission.stop_pending
@@ -466,6 +481,21 @@ function renderCameraMission(mission){
     document.querySelector('#arm').click();
   }
 }
+function showArenaChoice(){
+  const yes=document.getElementById('arena-practice').value==='yes';
+  document.getElementById('arena-size').hidden=document.getElementById('arena-help').hidden=!yes;
+}
+document.getElementById('arena-practice').onchange=showArenaChoice;
+document.getElementById('arena-apply').onclick=async()=>{
+  const error=document.getElementById('camera-error'),practice=document.getElementById('arena-practice').value==='yes';
+  error.textContent='';
+  try{
+    await post('camera_arena',practice?{practice,length_m:document.getElementById('arena-length').valueAsNumber,width_m:document.getElementById('arena-width').valueAsNumber}:{practice});
+    // The boxes describe the other course: tick them again for this one.
+    document.getElementById('dig-ready').checked=false;document.querySelector('[name=survey-verified]').checked=false;
+    await refresh();
+  }catch(e){error.textContent=e.message}
+};
 function digFields(dig){
   if(!dig)return {};
   return {'dig-rounds':dig.rounds,'dig-x':dig.dig_xy[0],'dig-y':dig.dig_xy[1],'berm-x':dig.berm_xy[0],'berm-y':dig.berm_xy[1],
