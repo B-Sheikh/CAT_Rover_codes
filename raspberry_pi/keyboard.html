@@ -32,10 +32,11 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid 
 .held{background:var(--cat);color:#12110f;border-color:var(--cat);transform:translateY(2px)}
 .muted,.map-help{color:var(--soft);font-size:14px}
 #error,#auto-error,#camera-error,#controller-status{color:#ffb3a8;min-height:1.5em}#controller-status:empty{display:none}
-input,select{font:inherit;padding:9px;border:1px solid var(--line);border-radius:7px;background:#12110f;color:var(--text)}input{width:110px}
+input,select,textarea{font:inherit;padding:9px;border:1px solid var(--line);border-radius:7px;background:#12110f;color:var(--text)}input{width:110px}
 label{display:inline-block;margin:6px 8px 6px 0}pre{white-space:pre-wrap;font-size:13px;overflow-wrap:anywhere}
 summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:collapse}th,td{padding:4px 8px;text-align:left}
 .auto-actions{display:flex;flex-wrap:wrap;align-items:center}#auto-state,#camera-state{font-size:21px;font-weight:600}
+#arena-map{display:block;width:100%;max-width:900px;height:auto;background:#1c1a17;border-radius:10px}fieldset{border:1px solid var(--line);border-radius:10px;margin:12px 0}
 #lidar-map{display:block;width:100%;max-width:720px;height:auto;background:#26384a;border-radius:10px;cursor:crosshair;touch-action:manipulation}
 .legend span{display:inline-block;margin-right:16px;font-size:14px}
 #camera-feed{display:block;width:100%;max-height:60vh;object-fit:contain;background:#000;border-radius:10px}
@@ -105,13 +106,36 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <details><summary>Navigation details</summary><pre id="auto-details"></pre></details>
 </section>
 <section id="camera-panel" role="tabpanel" aria-labelledby="camera-tab" hidden>
-<h2>AprilTag zone tour</h2>
+<h2>Dig-and-drop mission</h2>
 <p id="camera-state" aria-live="polite">Waiting for rover status</p>
 <p id="camera-progress"></p>
 <p id="camera-visible-tags" role="status" aria-live="polite">Waiting for AprilTag detections</p>
 <img id="camera-feed" alt="Live rover camera feed" hidden>
+<canvas id="arena-map" width="900" height="500" aria-label="Arena map with obstacles seen by the LiDAR, craters, dig spot, drop spot and rover"></canvas>
+<p class="legend"><span>■ rover</span><span style="color:#ffb3a8">■ seen by LiDAR</span><span style="color:#c9a0ff">● crater (entered)</span><span style="color:#ffcd11">✕ dig / drop spot</span><span style="color:#b98b5a">● dug hole / pile</span></p>
+<p id="map-notice" role="status"></p>
+<button id="map-clear" type="button">Clear saved map</button>
 <form id="camera-setup">
 <p id="camera-setup-message"></p>
+<fieldset id="dig-settings">
+  <legend>Mission</legend>
+  <label>Run <select name="mission"><option value="rehearsal">Rehearsal: drive only, boom and bucket off</option><option value="dig">Dig and drop</option></select></label>
+  <label>Rounds <input name="dig-rounds" type="number" min="1" max="50" step="1" required></label>
+  <p>X is metres to the right and Y metres down from the top-left (start) corner, as on the competition drawing.</p>
+  <label>Dig spot X <input name="dig-x" type="number" step="any" min="0" required></label>
+  <label>Y <input name="dig-y" type="number" step="any" min="0" required></label><br>
+  <label>Berm centre (drop spot) X <input name="berm-x" type="number" step="any" min="0" required></label>
+  <label>Y <input name="berm-y" type="number" step="any" min="0" required></label><br>
+  <label>Bucket distance ahead of the LiDAR centre (m) <input name="dig-reach" type="number" step="any" min="0" required></label>
+  <p>Seconds each key would be held. Test them by hand first: K must lower the boom, J close the bucket, I raise the boom, L open the bucket. There are no position sensors.</p>
+  <label>Lower (K) <input name="dig-lower" type="number" step="any" min="0.1" max="15" required></label>
+  <label>Close (J) <input name="dig-close" type="number" step="any" min="0.1" max="15" required></label>
+  <label>Raise (I) <input name="dig-raise" type="number" step="any" min="0.1" max="15" required></label>
+  <label>Open (L) <input name="dig-open" type="number" step="any" min="0.1" max="15" required></label><br>
+  <label style="display:block">Craters, one per line: X, Y, diameter in metres. The LiDAR cannot see holes, so only the ones listed here are avoided.<br>
+  <textarea name="dig-craters" rows="4" cols="28" spellcheck="false"></textarea></label>
+  <label><input id="dig-ready" type="checkbox" style="width:auto"> The boom is raised, the bucket is open, the area is clear and someone is at the motor power cutoff</label>
+</fieldset>
 <details open id="camera-survey">
   <summary>Arena and AprilTag survey</summary>
   <p id="camera-arena"></p>
@@ -125,7 +149,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 </details>
 <div class="auto-actions">
   <label>Time limit (seconds) <input id="camera-duration" name="duration" type="number" min="0.1" step="any" required></label>
-  <button id="camera-start" type="submit" disabled>Start zone tour</button>
+  <button id="camera-start" type="submit" disabled>Start mission</button>
 </div>
 </form>
 <details id="camera-calibration">
@@ -315,7 +339,7 @@ function renderCameraMission(mission){
   const timer=mission.remaining_s==null?'':` · ${Math.floor(total/60)}:${String(total%60).padStart(2,'0')} remaining`;
   const route=mission.route_progress;
   document.getElementById('camera-progress').textContent=setup.route_only
-    ? route?`Route leg ${route.leg_number}/${route.leg_count}: ${route.leg.replaceAll('_',' ')}${timer}`:`Route: start → excavation → dump → start${timer}`
+    ? route?`${mission.round_limit?`Rounds done ${mission.rounds}/${mission.round_limit} · `:''}now: ${route.leg.replaceAll('_',' ')}${timer}`:`Route: start → excavation → dump → start${timer}`
     : `Completed rounds: ${mission.round_limit==null?mission.rounds:`${mission.rounds} / ${mission.round_limit}`}${timer}`;
   const visible=mission.visible_tag_ids||[];
   const expected=setup.tag_ids||[0,1];
@@ -324,12 +348,11 @@ function renderCameraMission(mission){
     ? `AprilTags detected: ${visible.join(', ')}${missing.length?` · waiting for: ${missing.join(', ')}`:''}`
     : `Waiting for surveyed start-corner AprilTags ${expected.join(' and ')}`;
   document.getElementById('camera-setup-message').textContent=setup.error||
-    (setup.blockers?.length?`AprilTag zone tour blocked: ${setup.blockers.join('; ')}`:'');
+    (setup.blockers?.length?`Mission blocked: ${setup.blockers.join('; ')}`:'');
   const zones=setup.zones;
   if(zones&&setup.arena_m){
-    const points=setup.work_points_rulebook||{excavation:[8,2.5],dump:[1,4]};
     document.getElementById('camera-mission-plan').textContent=
-      `Mission: localize from start-corner AprilTags ${expected.join(' and ')}, visit excavation (${points.excavation.join(', ')} m), visit dump (${points.dump.join(', ')} m), then return to the tag-localized start pose. No boom or bucket commands are sent.`;
+      `Mission: localize from start-corner AprilTags ${expected.join(' and ')}, drive to the dig spot, lower the boom, close the bucket, raise the boom, drive to the berm, open the bucket, repeat for each round, then return to the start.`;
     document.getElementById('camera-arena').textContent=
       `${setup.open_space?'Virtual boundary (open ground, no walls needed)':'Configured boundary'} ${setup.arena_m.join(' × ')} m${setup.test_mode?' · TEST GEOMETRY':''}. `+
       `Excavation zone X ${zones.excavation_x_min}–${setup.arena_m[0]} m. Dump zone X ${zones.construction.x_min}–${zones.construction.x_max} m, Y ${zones.construction.y_min}–${zones.construction.y_max} m.`;
@@ -351,7 +374,7 @@ function renderCameraMission(mission){
       ? 'This profile is marked TEST GEOMETRY. Its arena and tag values are not commissioned measurements; do not confirm it for physical motion.'
       : 'Use measured arena boundaries and actual tag centres for this setup.';
     for(const [field,value] of Object.entries({
-      'tag-size':survey.tag_size_m,
+      'tag-size':survey.tag_size_m,...digFields(setup.dig),
     }))form.elements.namedItem(field).value=value??'';
     for(const id of setup.tag_ids||[]){
       const tag=survey.tags?.[id];
@@ -368,6 +391,7 @@ function renderCameraMission(mission){
       }
     }
   }
+  drawArena(mission);
   renderCalibration(mission.calibration);
   const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff);
   document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy||Boolean(mission.calibration?.active);
@@ -386,7 +410,9 @@ function renderCameraMission(mission){
     localArmed?'Arming keyboard control…':
     status?.error&&status.error!=='Disarmed. Check wiring, then click Arm with all keys released.'?status.error:
     'Click Arm telerobotic driving. Arm the excavator separately before I/K/J/L.';
-  for(const input of document.querySelectorAll('#camera-setup input'))input.disabled=busy;
+  for(const input of document.querySelectorAll('#camera-setup input,#camera-setup select,#camera-setup textarea'))input.disabled=busy;
+  document.getElementById('map-clear').disabled=busy||!mission.map_saved;
+  document.getElementById('map-notice').textContent=mission.map_notice||(mission.map_saved?'A map from an earlier run is saved. It is checked against the LiDAR at the next start.':'No saved map yet. The first run makes one.');
   if(cameraHandoff&&mission.stop_confirmed_at!=null&&mission.stop_confirmed_at>=cameraHandoff.after&&!mission.stop_pending
       &&status.telemetry_fresh&&status.mode_name==='STOP'){
     cameraHandoff=null;
@@ -398,6 +424,58 @@ function renderCameraMission(mission){
     document.querySelector('#arm').click();
   }
 }
+function digFields(dig){
+  if(!dig)return {};
+  return {'dig-rounds':dig.rounds,'dig-x':dig.dig_xy[0],'dig-y':dig.dig_xy[1],'berm-x':dig.berm_xy[0],'berm-y':dig.berm_xy[1],
+    'dig-reach':dig.reach_m,'dig-lower':dig.lower_s,'dig-close':dig.close_s,'dig-raise':dig.raise_s,'dig-open':dig.open_s,
+    'dig-craters':dig.craters.map(c=>c.join(', ')).join('\n')};
+}
+function digSettings(){
+  const form=document.getElementById('camera-setup');
+  const n=name=>form.elements.namedItem(name).valueAsNumber;
+  const craters=form.elements.namedItem('dig-craters').value.split('\n').filter(line=>line.trim()).map(line=>{
+    const values=line.split(/[,\s]+/).filter(Boolean).map(Number);
+    if(values.length!==3||values.some(v=>!Number.isFinite(v)))throw Error(`Crater line "${line}" needs X, Y and diameter`);
+    return values;
+  });
+  return {rounds:n('dig-rounds'),dig_xy:[n('dig-x'),n('dig-y')],berm_xy:[n('berm-x'),n('berm-y')],reach_m:n('dig-reach'),
+    lower_s:n('dig-lower'),close_s:n('dig-close'),raise_s:n('dig-raise'),open_s:n('dig-open'),craters};
+}
+function drawArena(mission){
+  const setup=mission.setup||{},canvas=document.getElementById('arena-map'),c=canvas.getContext('2d');
+  canvas.hidden=!setup.arena_m;
+  if(canvas.hidden)return;
+  const [w,h]=setup.arena_m,k=canvas.width/w,z=setup.zones,dig=setup.dig,map=mission.arena_map;
+  canvas.height=Math.round(h*k);
+  const rect=(x0,y0,x1,y1,colour)=>{c.fillStyle=colour;c.fillRect(x0*k,y0*k,(x1-x0)*k,(y1-y0)*k)};
+  const disc=(x,y,r,colour)=>{c.fillStyle=colour;c.beginPath();c.arc(x*k,y*k,r*k,0,7);c.fill()};
+  const cross=(x,y,label)=>{c.strokeStyle=c.fillStyle='#ffcd11';c.lineWidth=3;c.beginPath();c.moveTo(x*k-8,y*k-8);c.lineTo(x*k+8,y*k+8);c.moveTo(x*k+8,y*k-8);c.lineTo(x*k-8,y*k+8);c.stroke();c.font='14px sans-serif';c.fillText(label,x*k+12,y*k+5)};
+  c.clearRect(0,0,canvas.width,canvas.height);
+  rect(z.start.x_min,z.start.y_min,z.start.x_max,z.start.y_max,'#22382a');
+  rect(z.construction.x_min,z.construction.y_min,z.construction.x_max,z.construction.y_max,'#3b3320');
+  rect(z.excavation_x_min,0,w,h,'#243040');
+  if(dig){
+    c.strokeStyle='#ffcd11';c.lineWidth=1.5;c.strokeRect((dig.berm_xy[0]-.625)*k,(dig.berm_xy[1]-.45)*k,1.25*k,.9*k);
+    for(const [x,y,size] of dig.craters)disc(x,y,size/2,'#c9a0ff88');
+  }
+  if(map){
+    for(const [x,y] of map.obstacles)rect(x-.05,y-.05,x+.05,y+.05,'#ffb3a8');
+    for(const [x,y] of [...map.holes,...map.piles])disc(x,y,.12,'#b98b5a');
+    if(mission.active&&map.path.length>1){c.strokeStyle='#8fd3ff';c.lineWidth=2;c.beginPath();map.path.forEach(([x,y],i)=>i?c.lineTo(x*k,y*k):c.moveTo(x*k,y*k));c.stroke()}
+  }
+  if(dig){cross(...dig.dig_xy,'dig');cross(...dig.berm_xy,'drop')}
+  if(mission.pose_rulebook){
+    const [x,y,yaw]=mission.pose_rulebook,[l,b]=setup.body_m;
+    c.save();c.translate(x*k,y*k);c.rotate(yaw);c.fillStyle='#f4f1ea';c.fillRect(-l/2*k,-b/2*k,l*k,b*k);
+    c.fillStyle='#ffcd11';c.fillRect(l/2*k-6,-b/2*k,6,b*k);c.restore();
+  }
+}
+document.getElementById('map-clear').onclick=async()=>{
+  const error=document.getElementById('camera-error');error.textContent='';
+  if(!confirm('Delete the saved LiDAR map? The next run maps the arena again.'))return;
+  await new Promise(done=>setTimeout(done,400)); // the dialog held up the page clock
+  try{await post('camera_map_clear');await refresh()}catch(e){error.textContent=e.message}
+};
 function tagSurvey(){
   const form=document.getElementById('camera-setup');
   const tags={};
@@ -445,7 +523,10 @@ document.getElementById('camera-setup').onsubmit=async event=>{
   const arena_survey=tagSurvey();
   const error=document.getElementById('camera-error');
   cameraStarting=true;error.textContent='';renderCameraMission(status.camera_navigation);
-  try{await post('camera_start',{arena_survey,duration_s});await refresh()}
+  try{
+    const mission=form.elements.namedItem('mission').value;
+    if(!document.getElementById('dig-ready').checked)throw Error('Tick the boom, bucket and power cutoff check first.');
+    await post('camera_start',{arena_survey,duration_s,mission,settings:digSettings()});await refresh()}
   catch(e){error.textContent=e.message}
   finally{cameraStarting=false;renderCameraMission(status.camera_navigation)}
 };

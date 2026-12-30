@@ -88,12 +88,12 @@ class FootprintGrid(Grid):
         ex=abs(co)*hx+abs(si)*hy;ey=abs(si)*hx+abs(co)*hy
         return not bool(((abs(bx)<=hl+margin+ex)&(abs(by)<=hw+margin+ey)).any())
 
-    def poses_clear(self, poses):
+    def poses_clear(self, poses, extra_m=0.):
         """`pose_clear` for every row of (x, y, yaw), computed together."""
         poses = np.asarray(poses, float).reshape(-1, 3)
         q = self.res/math.sqrt(2)
         hl, hw = self.cfg['body_length_m']/2, self.cfg['body_width_m']/2
-        margin = self.cfg['margin_m']
+        margin = self.cfg['margin_m']+extra_m
         radius = math.hypot(hl+margin, hw+margin)+q
         x, y, co, si = poses[:, 0], poses[:, 1], np.cos(poses[:, 2]), np.sin(poses[:, 2])
         lo = self.cell(x.min()-radius, y.min()-radius)

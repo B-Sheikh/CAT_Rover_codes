@@ -14,6 +14,7 @@ from arena_frame import internal_to_rulebook, rulebook_to_internal
 from camera_mission import MissionCommand
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
 from excavation_cycle import ExcavationCycle
+from forward_route import ForwardRoute
 from virtual_boundary import footprint_margin
 
 # The dashboard keys: K lowers the boom, J closes the bucket, I raises, L opens.
@@ -94,7 +95,8 @@ class DigMission:
         self.finished = False
         self.state = 'WAIT_TAG_LOCK'
         self.home = None
-        self.leg, self.leaving = 'excavation', False
+        self.leg = 'excavation'
+        self.route = None
         self.spot = self.dig_spot
         self.drops = []             # where the bucket really was, for the operator and tests
         self._new_leg('excavation', now)
@@ -122,6 +124,8 @@ class DigMission:
         self.closing = False        # on the straight run to the work spot
         self.rejected = []          # approach directions that turned out to be blocked
         self.candidates = None
+        self.exit_check = None      # search for a way back out of the work spot
+        self.exit_proven = False
         self.misses = 0
         self.cycle = None
         self.worked_at = None
@@ -179,6 +183,11 @@ class DigMission:
             if max(navigator._swing_room(stop, side, leave*side % math.tau, seen) for side in (1, -1)) >= room:
                 return direction
         return None
+
+    def _check_exit(self, nav):
+        """Without reverse, never drive in before a complete way out has been found."""
+        after = self.berm if self.leg == 'excavation' else self.dig_spot if self.rounds + 1 < self.round_limit else self.home
+        self.exit_check = ForwardRoute(nav.navigator).plan(self._run_poses(self.approach)[0], after, extra_m=.03, progress_m=1.2)
 
     def _choose(self, nav, pose, now):
         """Work through candidate places a few per cycle, to keep the motor watchdog fed."""
@@ -265,15 +274,30 @@ class DigMission:
             if self.approach is None:
                 self.state = f'{name}_CHOOSING_APPROACH'
                 return MissionCommand()
+            self._check_exit(nav)
+        if self.exit_check is not None:
+            self.state = f'{name}_CHECKING_WAY_OUT'
+            try:
+                next(self.exit_check)
+                return MissionCommand()
+            except StopIteration as done:
+                self.exit_check, self.exit_proven = None, bool(done.value)
+            if not self.exit_proven:
+                self.rejected.append(self.approach)
+                self.approach, self.closing = None, False
+                return MissionCommand()
         if not self.closing:
             stage = self._run_poses(self.approach)[-1][:2]
             if not self._run_clear(nav, self.approach):
                 self.approach = None      # the LiDAR has since seen something there
                 self.state = f'{name}_CHOOSING_APPROACH'
                 return MissionCommand()
-            if math.dist(pose[:2], stage) > .20:
-                return self._go(nav, pose, stage, now, f'TRAVEL_{name}')
+            if (math.dist(pose[:2], stage) > .25
+                    or abs(math.remainder(pose[2] - self.approach, math.tau)) > math.radians(20)):
+                return self._go(nav, pose, stage, now, f'TRAVEL_{name}', yaw=self.approach)
+            # The LiDAR has now seen the place from close by: look again before driving in.
             self.closing = True
+            self._check_exit(nav)
             self._restart_progress(now)
         remaining = math.dist(pose[:2], self.spot) - self.reach
         if remaining <= .04:
@@ -284,29 +308,22 @@ class DigMission:
         slow = max(.5, min(1., remaining / .3))
         return MissionCommand(wheels=tuple(v * slow for v in command.wheels))
 
-    def _go(self, nav, pose, goal, now, label, *, run_in=False):
+    def _go(self, nav, pose, goal, now, label, *, yaw=None, run_in=False):
         distance = math.dist(pose[:2], goal)
         if distance < self.best_distance - .04:
             self.best_distance, self.last_progress = distance, now
-        if self.leaving:
-            # First turn away from the last work spot, on the side that was checked for room.
-            wheels = nav.navigator.turn_out(nav.ekf, goal, *nav.measured_motion)
-            if wheels is not None:
-                self.state = f'{label}_TURN_OUT'
-                self.last_progress = now
-                return MissionCommand(wheels=wheels)
-            self.leaving = False
-            nav.navigator.follower.reset(now)
         if run_in:
             wheels, detail = nav.navigator.run_in(nav.ekf, goal, now, *nav.measured_motion)
         else:
-            wheels, detail = nav.navigator.step(nav.ekf, nav.scan, goal, now, *nav.measured_motion)
+            if self.route is None:
+                self.route = ForwardRoute(nav.navigator)
+            wheels, detail = self.route.step(nav.ekf, goal, yaw, now, *nav.measured_motion)
         self.state = f'{label}_{detail}'
         if any(wheels) or detail == 'PLANNING':
             self.stuck_since = None if any(wheels) else self.stuck_since
         elif self.stuck_since is None:
             self.stuck_since = now
-        if (self.stuck_since is not None and now - self.stuck_since > 2.
+        if (self.stuck_since is not None and now - self.stuck_since > 3.
                 and nav.navigator.mapper.allow_crossing_soft()):
             self.stuck_since = now
         late = now - self.last_progress > self.cfg['no_progress_timeout_s']
@@ -365,7 +382,7 @@ class DigMission:
         else:
             self.rounds += 1
             self._new_leg('excavation' if self.rounds < self.round_limit else 'start', now)
-        self.leaving = True
+        self.route = None
         nav.save_map()
         self.state = f'TRAVEL_{self.leg.upper()}'
         return MissionCommand()

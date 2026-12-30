@@ -4,6 +4,7 @@ import math
 from dataclasses import replace
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -186,6 +187,35 @@ class DigMissionTests(unittest.TestCase):
 
 
 class DigFailureTests(unittest.TestCase):
+    def test_lidar_sees_rocks_in_every_direction(self):
+        # Rocks all around, checked in every beam direction, standing and driving.
+        start = (4.5, 2.5, .3)
+        ring = [(start[0] + 1.3*math.cos(a), start[1] + 1.3*math.sin(a), .12)
+                for a in np.arange(12) / 12 * math.tau]
+        world = DigWorld(self, dict(craters=[]), obstacles=ring)
+        world.start()
+        nav = world.control.camera_nav
+        while nav.state and not nav.localization.locked:
+            world.step()
+        mapper = nav.navigator.mapper
+        for v in (0., .25):
+            scan = world.current
+            begin = scan.received
+            ekf = SimpleNamespace(stamp=begin, state=(*start, 0.), position_std=.03,
+                                  trajectory=lambda: ((begin-.14, begin), ((start[0]-.14*v, *start[1:]), start)))
+            beams = np.arange(240) / 240 * math.tau
+            ranges = landmarks.cast(start[:2], beams + start[2], ring)
+            hit = np.isfinite(ranges)
+            scan = replace(scan, points=tuple(zip(ranges[hit]*np.cos(beams[hit]), ranges[hit]*np.sin(beams[hit]))),
+                           return_times=tuple(begin + beams[hit]/math.tau*.18), received=begin + .001*v)
+            mapper.grid.occupied[:] = False
+            mapper.last_scan_received = None
+            mapper.update(ekf, scan)
+            for x, y, _ in ring:
+                cx, cy = mapper.grid.cell(x, y)
+                self.assertTrue(mapper.grid.occupied[cy-2:cy+3, cx-2:cx+3].any(), f'Rock at {x:.1f}, {y:.1f} not seen')
+            self.assertGreater(len(mapper.latest_scan.points), .95 * hit.sum())
+
     def until(self, world, condition, seconds=200):
         for _ in range(round(seconds / .05)):
             world.step()

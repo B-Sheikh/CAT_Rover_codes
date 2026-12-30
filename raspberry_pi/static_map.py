@@ -259,7 +259,7 @@ class LidarDriftCorrector:
         points = np.asarray(scan.points, float)
         stamps = (np.asarray(scan.return_times, float) if len(scan.return_times) == len(points)
                   else np.full(len(points), scan.received))
-        keep = (stamps <= ekf.stamp + .12) & (stamps >= ekf.events[0][0])
+        keep = (stamps <= ekf.stamp + .30) & (stamps >= ekf.events[0][0])
         if keep.sum() < 6:
             return False
         points, stamps = points[keep], stamps[keep]

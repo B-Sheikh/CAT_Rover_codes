@@ -111,8 +111,9 @@ class ArenaObstacleMapper:
         poses = self._pose_lookup(ekf)
         for i,point in enumerate(scan.points):
             stamp=return_times[i] if len(return_times)==len(scan.points) else scan.received
-            # A revolution can finish just after the most recent encoder update.
-            if stamp > ekf.stamp + .10:
+            # LiDAR motion is stamped at the start of the revolution, so its returns run up
+            # to a whole turn (0.2 s) later. Dropping those blinds one side of the rover.
+            if stamp > ekf.stamp + .30:
                 continue
             stamp = round(stamp * 100) / 100
             if stamp not in pose_cache:
@@ -311,12 +312,6 @@ class CompetitionNavigator:
         try:check_boundary(pose,left,right,(0.,0.),self.cfg,getattr(ekf,'position_std',0.))
         except RuntimeError:return False
         return True
-
-    def turn_out(self,pose,goal,measured_v=0.,measured_w=0.):
-        """Turn toward `goal` on the side with room; None once facing it or blocked."""
-        current=tuple(pose.state[:3]);self.path=[current[:2],tuple(goal)];self.last_plan=-math.inf
-        self.follower.commit(0.,0.,self.cfg)
-        return self._turn(pose,current,measured_v,measured_w)
 
     def run_in(self,pose,goal,now,measured_v=0.,measured_w=0.):
         """Drive straight at a point the rover will stop short of, so nothing is planned onto it."""

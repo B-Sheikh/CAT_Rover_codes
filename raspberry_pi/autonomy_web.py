@@ -328,6 +328,7 @@ class RoverControl:
         self.camera_speed=None
         self.camera_notice=''
         self.map_notice=''
+        self.arena_map=None
         self.calibration=None
         self.map_path=Path(config_path).with_name('saved_map.json')
         self.camera_setup=self._camera_setup()
@@ -399,10 +400,10 @@ class RoverControl:
                     'zones': cfg['arena_zones_rulebook'],
                     'open_space': cfg['open_space_mode'],
                     'test_mode': cfg.get('camera_test_mode', False),
-                    'route_only': True,
+                    'route_only': True, 'body_m': [cfg['body_length_m'], cfg['body_width_m']],
                     'blockers': blockers,
                     'work_points_rulebook': zone_tour_points_rulebook(cfg),
-                    'dig': cfg['dig_mission'], 'map_saved': self.map_path.exists(),
+                    'dig': cfg['dig_mission'],
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -1044,6 +1045,7 @@ class RoverControl:
         if hasattr(nav, 'save_map'):
             nav.save_map()
             self.map_notice = nav.map_message
+            self.arena_map = self._arena_map(nav)
         if self.preview_camera is None and hasattr(nav, 'detach_camera'):
             self.preview_camera = nav.detach_camera()
             self.preview_tags = (0., [])
@@ -1054,6 +1056,27 @@ class RoverControl:
                 thread.join(timeout=5.)
         self.closing = threading.Thread(target=close, daemon=True)
         self.closing.start()
+
+    @staticmethod
+    def _pose_rulebook(nav):
+        if not (nav and nav.localization.locked):
+            return None
+        x, y, yaw = (float(v) for v in nav.ekf.state[:3])
+        return [x, nav.cfg['arena_height_m'] - y, -yaw]
+
+    @staticmethod
+    def _arena_map(nav):
+        """What the LiDAR has seen, in the drawing's X right, Y down metres."""
+        import numpy as np
+        mapper, height = nav.navigator.mapper, nav.cfg['arena_height_m']
+        if mapper.arena_cells is None:
+            return None
+        seen = mapper.grid.occupied & mapper.arena_cells
+        if mapper.keepout is not None:
+            seen &= ~mapper.keepout[1]
+        flip = lambda points: [[round(float(x), 2), round(height - float(y), 2)] for x, y in points]
+        return {'obstacles': flip(mapper.grid.world((x, y)) for y, x in np.argwhere(seen)[:600]),
+                'holes': flip(mapper.holes), 'piles': flip(mapper.piles), 'path': flip(nav.navigator.path)}
 
     def _camera_status(self, now):
         calibration = self._calibration_status(now)
@@ -1073,6 +1096,10 @@ class RoverControl:
                 'goal': mission.goal if mission else None,
                 'pose': tuple(nav.ekf.state[:3]) if nav and nav.localization.locked else None,
                 'pose_std_m': nav.ekf.position_std if nav and nav.localization.locked else None,
+                'map_saved': self.map_path.exists(),
+                'map_notice': nav.map_message if nav and hasattr(nav, 'map_message') else self.map_notice,
+                'arena_map': self._arena_map(nav) if nav and hasattr(nav, 'map_message') else self.arena_map,
+                'pose_rulebook': self._pose_rulebook(nav),
                 'tag_locked': bool(nav and nav.localization.locked),
                 'visible_tag_ids': visible_ids,
                 'preview_error': camera.error if camera else self.preview_error,
