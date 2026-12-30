@@ -670,6 +670,7 @@ function renderAutonomy(a){
       g.fillText('Live scanner view · navigation not ready',20,34);
       g.fillStyle='#8bddb4';for(const q of scan_preview)g.fillRect(size/2-q[1]*scale-2,size/2-q[0]*scale-2,4,4);
       g.fillStyle='#87939f';g.fillRect(size/2-(a.body_width_m||.5)*scale/2,size/2-(a.body_length_m||.6)*scale/2,(a.body_width_m||.5)*scale,(a.body_length_m||.6)*scale);
+      for(const [x0,y0,x1,y1] of a.body_mask||[])g.fillRect(size/2-y1*scale,size/2-x1*scale,(y1-y0)*scale,(x1-x0)*scale);
       for(const q of a.frame_points||[])g.fillRect(size/2-q[1]*scale-2,size/2-q[0]*scale-2,4,4);
       g.fillStyle='#ee8e40';g.beginPath();g.arc(size/2,size/2,7,0,2*Math.PI);g.fill();
       g.fillText('Rover forward ↑',20,size-16);
@@ -691,7 +692,7 @@ function renderAutonomy(a){
   g.strokeStyle='#429dff';g.lineWidth=2;g.setLineDash([5,5]);g.beginPath();(a.travelled_path||[]).forEach((q,i)=>{const z=xy(q);i?g.lineTo(...z):g.moveTo(...z)});g.stroke();g.setLineDash([]);
   g.strokeStyle='#208461';g.lineWidth=3;g.beginPath();(a.path||[]).forEach((q,i)=>{const z=xy(q);i?g.lineTo(...z):g.moveTo(...z)});g.stroke();
   if(goal){const z=xy(goal);g.strokeStyle='#1674df';g.lineWidth=3;g.beginPath();g.arc(...z,9,0,2*Math.PI);g.moveTo(z[0]-15,z[1]);g.lineTo(z[0]+15,z[1]);g.moveTo(z[0],z[1]-15);g.lineTo(z[0],z[1]+15);g.stroke()}
-  if(p){const z=xy(p),metres=k/map.resolution;g.save();g.translate(...z);g.rotate(-p[2]);g.fillStyle='#87939f';g.fillRect(-(a.body_length_m||.6)*metres/2,-(a.body_width_m||.5)*metres/2,(a.body_length_m||.6)*metres,(a.body_width_m||.5)*metres);g.restore();g.fillStyle='#ee8e40';g.beginPath();g.arc(...z,7,0,2*Math.PI);g.fill();g.strokeStyle='#ee8e40';g.lineWidth=4;g.beginPath();g.moveTo(...z);g.lineTo(z[0]+24*Math.cos(p[2]),z[1]-24*Math.sin(p[2]));g.stroke()}
+  if(p){const z=xy(p),metres=k/map.resolution;g.save();g.translate(...z);g.rotate(-p[2]);g.fillStyle='#87939f';g.fillRect(-(a.body_length_m||.6)*metres/2,-(a.body_width_m||.5)*metres/2,(a.body_length_m||.6)*metres,(a.body_width_m||.5)*metres);for(const [x0,y0,x1,y1] of a.body_mask||[])g.fillRect(x0*metres,-y1*metres,(x1-x0)*metres,(y1-y0)*metres);g.restore();g.fillStyle='#ee8e40';g.beginPath();g.arc(...z,7,0,2*Math.PI);g.fill();g.strokeStyle='#ee8e40';g.lineWidth=4;g.beginPath();g.moveTo(...z);g.lineTo(z[0]+24*Math.cos(p[2]),z[1]-24*Math.sin(p[2]));g.stroke()}
   if(p){
     g.strokeStyle='#ff534d';g.lineWidth=3;
     for(const hit of a.footprint_obstacles||[]){

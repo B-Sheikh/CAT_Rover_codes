@@ -19,7 +19,8 @@ def scan_diagnostics(scan, cfg, now):
               'maximum_age_s': cfg['lidar_max_age_s'],
               'coverage_check_enabled': False,
               'frame_points': scan.frame_points if scan else (),
-              'body_length_m': cfg['body_length_m'], 'body_width_m': cfg['body_width_m']}
+              'body_length_m': cfg['body_length_m'], 'body_width_m': cfg['body_width_m'],
+              'body_mask': cfg['lidar_frame_masks'] if cfg['lidar_self_mask_enabled'] else []}
     if scan:
         result['scan_preview'] = scan.points[::max(1, math.ceil(len(scan.points)/720))]
         result['preview_range_m'] = cfg['lidar_max_m']
@@ -34,6 +35,7 @@ def planning_view(cfg, map_id, revision=0):
             'pose':(0.,0.,0.),'goal':None,'reachable':False,'goal_reachable':False,
             'path':[],'pwm':(0,0),'complete':False,'map_version':f'{map_id}:planning',
             'body_length_m':cfg['body_length_m'],'body_width_m':cfg['body_width_m'],
+            'body_mask':cfg['lidar_frame_masks'] if cfg['lidar_self_mask_enabled'] else [],
             'map':{'n':n,'origin':-n*cfg['grid_resolution_m']/2,
                    'resolution':cfg['grid_resolution_m'],'cells':[0]*(n*n),'allowed':[0]*(n*n)}}
 

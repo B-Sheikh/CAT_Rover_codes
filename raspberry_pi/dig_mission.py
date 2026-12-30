@@ -197,7 +197,14 @@ class DigMission:
             self.approach = next((a for a in (self._choose_approach(nav, pose, room) for room in EXIT_ROOM_M)
                                   if a is not None), None)
             if self.approach is None and now - self.last_progress > self.cfg['navigation_route_wait_timeout_s']:
-                raise RuntimeError('No clear approach to the drop spot')
+                if not self.rejected or self.misses >= 4:
+                    raise RuntimeError('No clear approach to the drop spot')
+                # A direction may have failed from where the rover stood then. Look again
+                # from here; every retry counts as a miss, so this ends.
+                self.misses += 1
+                self.rejected = []
+                nav.navigator.mapper.allow_crossing_soft()
+                self._restart_progress(now)
             return
         if self.candidates is None:
             self.candidates = [(room, spot) for spots in [self._dig_spots(nav)] for room in EXIT_ROOM_M for spot in spots]

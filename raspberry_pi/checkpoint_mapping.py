@@ -30,8 +30,11 @@ def match_scan(previous, current, previous_pose, predicted_pose):
         moved=transform(source,p)
         distances=((moved[:,None,:]-target[None,:,:])**2).sum(axis=2)
         idx=distances.argmin(axis=1);errors=np.sqrt(distances[np.arange(len(source)),idx])
-        good=(errors<0.20)&valid[idx]
-        if good.sum()<60 or good.mean()<0.65:
+        near=errors<0.20
+        good=near&valid[idx]
+        # Far returns stand too wide apart to give a surface direction. They still show
+        # that both scans see the same place, so overlap and direction count separately.
+        if good.sum()<45 or near.mean()<0.65:
             raise RuntimeError('Low scan overlap; correction rejected')
         # Trim within surface-normal groups. Global trimming can discard every
         # end-wall return in a narrow corridor because the long side walls have
@@ -42,11 +45,11 @@ def match_scan(previous, current, previous_pose, predicted_pose):
             subset=good & (groups==group)
             cutoff=np.quantile(errors[subset],0.85)
             keep |= subset & (errors<=cutoff)
-        return moved[keep],target[idx[keep]],normals[idx[keep]],errors,idx,good
+        return moved[keep],target[idx[keep]],normals[idx[keep]],errors,idx,good,near
     converged=False
     recent=[]
     for _ in range(35):
-        a,b,n,_,_,_=pairs(pose)
+        a,b,n,_,_,_,_=pairs(pose)
         local=a-pose[:2]
         jacobian=np.column_stack((n[:,0],n[:,1],-n[:,0]*local[:,1]+n[:,1]*local[:,0]))
         eigen=np.linalg.eigvalsh(jacobian.T@jacobian/len(a))
@@ -69,7 +72,7 @@ def match_scan(previous, current, previous_pose, predicted_pose):
                 pose[:2]=cluster[:,:2].mean(axis=0)
                 pose[2]=wrap(cluster[0,2]+angles.mean())
                 converged=True;break
-    _,_,_,errors,idx,good=pairs(pose)
+    _,_,_,errors,idx,good,near=pairs(pose)
     rmse=float(np.sqrt(np.mean(errors[good]**2)))
     correction=math.dist(pose[:2],predicted_pose[:2])
     yaw=abs(wrap(pose[2]-predicted_pose[2]))
@@ -77,7 +80,7 @@ def match_scan(previous, current, previous_pose, predicted_pose):
         raise RuntimeError(f'Scan correction rejected: converged={converged}, residual={rmse:.3f}m, '
                            f'correction={correction:.3f}m, yaw={math.degrees(yaw):.1f}deg, '
                            f'unique_pairs={len(set(idx[good]))/good.sum():.2f}')
-    return tuple(pose),{'rmse_m':rmse,'overlap':float(good.mean()),'translation_correction_m':correction,'yaw_correction_rad':yaw}
+    return tuple(pose),{'rmse_m':rmse,'overlap':float(near.mean()),'translation_correction_m':correction,'yaw_correction_rad':yaw}
 
 
 def save_checkpoint(directory, number, grid, pose, predicted, scan, path, match):

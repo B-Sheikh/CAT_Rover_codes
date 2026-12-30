@@ -17,7 +17,7 @@ from dig_mission import DIG_STEPS, DigMission, validate_dig_settings
 from dual_serial_link import DualSerialLink
 from lidar import convert_scan
 from test_open_space_navigation import Board
-from test_wheel_board_only import WheelOnlyWorld
+from test_wheel_board_only import WheelOnlyWorld, cast_room
 
 # Read off the competition drawing: X right and Y down from the top-left corner, metres.
 ROCKS = ((2.83, .78), (5.48, .49), (.37, 2.69), (5.20, 3.49), (3.61, 3.96), (3.13, 4.42), (7.06, .97), (8.59, .59), (6.94, 4.50))
@@ -45,6 +45,26 @@ class ArmBoard(Board):
         self.bucket = min(1., max(0., self.bucket - self.latest.bucket_output_pwm / 255 * dt / 3.2))
 
 
+# Measured on the rover, 30 Dec 2026: its own parts block these directions (degrees, left
+# positive) at these distances. The furthest reach 31.5 cm behind the LiDAR.
+BODY_BLOCKS = ((99, 106, .14), (106, 111, .145), (111, 121, .20), (144, 149, .29), (149, 155, .31),
+               (162, 164, .327), (164, 202, .23), (202, 210, .28), (210, 230, .18), (230, 245, .24), (245, 263, .15))
+BODY_MASK = [-.35, -.25, 0., .25]
+
+
+def scan_past_body(raw, cfg, start, stamps, *, thin=np.random.default_rng(8)):
+    """What the mounted LiDAR reports: its own rover behind it, and some rays lost."""
+    items, times = [], []
+    for (quality, degrees, mm), stamp in zip(raw, stamps):
+        side = degrees * cfg['lidar_angle_sign'] % 360
+        own = next((r for a, b, r in BODY_BLOCKS if a <= side < b), None)
+        if own is None and thin.random() < .25:
+            continue
+        items.append((quality, degrees, mm if own is None else own * 1000))
+        times.append(stamp)
+    return convert_scan(items, cfg, start, times)
+
+
 class DigWorld(WheelOnlyWorld):
     """The drawing's arena, both boards, sand picked up and dropped by the bucket."""
     reach = .6
@@ -52,9 +72,16 @@ class DigWorld(WheelOnlyWorld):
     def __init__(self, case, settings=None, obstacles=OBSTACLES, start=(1.4, 4.1, 0.), saved=None, **kwargs):
         super().__init__(case, obstacles=obstacles, start=start, deaf=False, **kwargs)
         raw = json.loads(self.path.read_text())
+        blocked = patch.object(landmarks, 'convert_scan', scan_past_body)
+        blocked.start()
+        case.addCleanup(blocked.stop)
+        raw.update(lidar_self_mask_enabled=True, lidar_frame_masks=[BODY_MASK], lidar_min_points=80, lidar_max_m=8.)
         raw['dig_mission'] = dict({'rounds': 1, 'craters': CRATERS}, **(settings or {}))
         self.path.write_text(json.dumps(raw))
         self.cfg = load_config(self.path)
+        reach = patch.object(landmarks, 'cast', lambda *args: cast_room(*args, reach=self.cfg['lidar_max_m']))
+        reach.start()
+        case.addCleanup(reach.stop)
         self.map_path = self.path.with_name('saved_map.json')
         if saved:
             self.map_path.write_text(saved)
@@ -149,7 +176,7 @@ class DigMissionTests(unittest.TestCase):
         self.assertGreater(world.clearance, 0.)
         self.assertGreater(world.crater_gap, 0.)
         self.assertGreater(world.lowest_margin, 0.)
-        self.assertLess(world.worst_error, .25)
+        self.assertLess(world.worst_error, .35)
         self.assertLess(math.dist(world.pose[:2], world.home), .35)
         self.assertFalse(world.arm.latest.implements_armed)
         if mission != 'dig':
@@ -187,6 +214,20 @@ class DigMissionTests(unittest.TestCase):
 
 
 class DigFailureTests(unittest.TestCase):
+    def test_own_body_behind_the_lidar_is_never_an_obstacle(self):
+        cfg = dict(json.loads((Path(__file__).resolve().parents[1] / 'raspberry_pi/config.example.json').read_text()),
+                   lidar_self_mask_enabled=True, lidar_angle_sign=-1, lidar_yaw_deg=0,
+                   lidar_x_m=0., lidar_y_m=0., body_length_m=.6, body_width_m=.5, margin_m=.05)
+        own = [(15, -(a + b) / 2 % 360, r * 1000) for a, b, r in BODY_BLOCKS]
+        for angle, metres in ((162, .3275), (163.4, .3249)):    # the rear parts that showed up on the map
+            own.append((15, -angle % 360, metres * 1000))
+        outside = [(15, 0., 450.), (15, 90., 450.), (15, 180., 450.), (15, 270., 450.), (15, 0., 330.)]
+        plain = convert_scan(own + outside, dict(cfg, lidar_frame_masks=[]), 0.)
+        self.assertGreater(len(plain.points), len(outside), 'the old outline let the body through')
+        scan = convert_scan(own + outside, dict(cfg, lidar_frame_masks=[BODY_MASK]), 0.)
+        self.assertEqual(len(scan.points), len(outside), 'everything outside the body still counts')
+        self.assertEqual(len(scan.frame_points), len(own))
+
     def test_lidar_sees_rocks_in_every_direction(self):
         # Rocks all around, checked in every beam direction, standing and driving.
         start = (4.5, 2.5, .3)

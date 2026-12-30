@@ -25,6 +25,14 @@ top-left (start) corner.
 - It cannot see craters. Only the ones typed into the crater list are avoided; the
   rover keeps 8 cm extra around them to allow for position error.
 
+## The rover's own body
+
+`lidar_frame_masks` lists fixed areas `[x0, y0, x1, y1]` in metres from the LiDAR (x forward,
+y left) where the LiDAR sees the rover itself. They are ignored and drawn grey. Measured
+on 30 Dec 2026: `[-0.35, -0.25, 0, 0.25]`. If parts are moved, measure again. The
+body also hides about a third of the view to the rear, so the rover knows
+what is behind it only from what it saw earlier.
+
 ## Saved map
 
 After every dig and drop, and at the end, the LiDAR map is written to

@@ -231,9 +231,9 @@ def validate(c):
                 or any(type(v) not in (int,float) or not math.isfinite(v) for v in rectangle)):
             raise ValueError('Frame masks need finite [x0,y0,x1,y1] coordinates')
         x0,y0,x1,y1=rectangle
-        if not (x0<x1 and y0<y1 and max(abs(x0),abs(x1))<=c['body_length_m']/2+.02
-                and max(abs(y0),abs(y1))<=c['body_width_m']/2+.02):
-            raise ValueError('Frame masks must stay within 2 cm of the configured chassis')
+        if not (x0<x1 and y0<y1 and max(abs(x0),abs(x1))<=c['body_length_m']/2+c['margin_m']+1e-9
+                and max(abs(y0),abs(y1))<=c['body_width_m']/2+c['margin_m']+1e-9):
+            raise ValueError('Frame masks must stay within margin_m of the configured chassis')
     # Firmware AUTO is limited to 0.30 m/s. USB PWM drive is measured and limited on the Pi.
     fastest = 0.30 if c['camera_drive'] == 'firmware_auto' else 0.45
     if not 0 < c['cruise_mps'] <= c['max_wheel_mps'] <= fastest:
