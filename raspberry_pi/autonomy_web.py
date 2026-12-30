@@ -508,7 +508,7 @@ class RoverControl:
                     if not camera_navigation_ready(cfg, route_only=True):
                         reasons=camera_navigation_blockers(cfg, route_only=True)
                         detail='; '.join(reasons) if reasons else 'the measured hardware setup is incomplete'
-                        raise ValueError(f'AprilTag zone tour blocked: {detail}')
+                        raise ValueError(f'Mission blocked: {detail}')
                     kind = data.get('mission', 'tour')
                     if kind not in ('tour', 'dig', 'rehearsal'):
                         raise ValueError('Unknown mission')
@@ -537,7 +537,7 @@ class RoverControl:
                     from camera_navigation import CameraNavigation
                     self.camera_nav = CameraNavigation(cfg, self.map_path)
                 except (OSError, ValueError, ImportError, RuntimeError) as exc:
-                    raise ValueError(f'Cannot start the AprilTag zone tour: {exc}') from exc
+                    raise ValueError(f'Cannot start: {exc}') from exc
                 self.keyboard.disarm('Keyboard standby yielded to the full mission')
                 self.keyboard.startup_pending = False
                 self.cfg = cfg
@@ -1057,12 +1057,11 @@ class RoverControl:
         self.closing = threading.Thread(target=close, daemon=True)
         self.closing.start()
 
-    @staticmethod
-    def _pose_rulebook(nav):
+    def _pose_rulebook(self, nav):
         if not (nav and nav.localization.locked):
             return None
         x, y, yaw = (float(v) for v in nav.ekf.state[:3])
-        return [x, nav.cfg['arena_height_m'] - y, -yaw]
+        return [x, self.cfg['arena_height_m'] - y, -yaw]
 
     @staticmethod
     def _arena_map(nav):

@@ -118,3 +118,5 @@ classic ESP32 or mix the two pin maps.
 ## Open-ground AprilTag navigation
 
 See [docs/OPEN_SPACE_NAVIGATION.md](docs/OPEN_SPACE_NAVIGATION.md) for the 9 x 5 m virtual boundary, tag placement and `scripts/commission.py` measurements.
+
+See [docs/DIG_AND_DROP.md](docs/DIG_AND_DROP.md) for the full mission: dig, carry, drop, rounds and the saved map.

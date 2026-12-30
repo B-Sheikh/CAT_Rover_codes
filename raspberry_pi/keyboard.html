@@ -354,7 +354,7 @@ function renderCameraMission(mission){
     document.getElementById('camera-mission-plan').textContent=
       `Mission: localize from start-corner AprilTags ${expected.join(' and ')}, drive to the dig spot, lower the boom, close the bucket, raise the boom, drive to the berm, open the bucket, repeat for each round, then return to the start.`;
     document.getElementById('camera-arena').textContent=
-      `${setup.open_space?'Virtual boundary (open ground, no walls needed)':'Configured boundary'} ${setup.arena_m.join(' × ')} m${setup.test_mode?' · TEST GEOMETRY':''}. `+
+      `${setup.open_space?'Virtual boundary (the LiDAR also needs walls or large objects within 6 m to track position)':'Configured boundary'} ${setup.arena_m.join(' × ')} m${setup.test_mode?' · TEST GEOMETRY':''}. `+
       `Excavation zone X ${zones.excavation_x_min}–${setup.arena_m[0]} m. Dump zone X ${zones.construction.x_min}–${zones.construction.x_max} m, Y ${zones.construction.y_min}–${zones.construction.y_max} m.`;
   }
   const duration=document.getElementById('camera-duration');
