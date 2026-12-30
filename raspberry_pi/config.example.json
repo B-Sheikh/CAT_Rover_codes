@@ -151,6 +151,17 @@
   "camera_drive_max_pwm": 170,
   "forward_only": false,
   "keyboard_reverse": false,
+  "dig_mission": {
+    "dig_xy": [8.3, 3.6],
+    "berm_xy": [1.36, 4.12],
+    "reach_m": 0.6,
+    "lower_s": 1.0,
+    "close_s": 3.3,
+    "raise_s": 1.0,
+    "open_s": 3.3,
+    "rounds": 1,
+    "craters": []
+  },
   "lidar_odometry": false,
   "encoder_sign": [1, 1, 1, 1],
   "camera_position_std_limit_m": 0.25,

@@ -129,6 +129,8 @@ def load_config(path):
     zones = defaults['arena_zones_rulebook']
     if isinstance(supplied.get('arena_zones_rulebook'), dict):
         supplied['arena_zones_rulebook'] = dict(zones, **supplied['arena_zones_rulebook'])
+    if isinstance(supplied.get('dig_mission'), dict):
+        supplied['dig_mission'] = dict(defaults['dig_mission'], **supplied['dig_mission'])
     if isinstance(supplied.get('assumed_samples'), dict):
         supplied['assumed_samples'] = dict(defaults['assumed_samples'], **supplied['assumed_samples'])
     defaults.update(supplied)
@@ -156,6 +158,8 @@ def validate(c):
         raise ValueError('competition_run_limit_s must be a positive number')
     if not isinstance(c['competition_tag_offsets'], dict) or not isinstance(c['competition_recipe'], dict):
         raise ValueError('Competition offsets and implement recipe must be objects')
+    if not isinstance(c['dig_mission'], dict) or not isinstance(c['dig_mission'].get('craters'), list):
+        raise ValueError('dig_mission must be an object with a crater list')
     if not isinstance(c.get('camera_test_mode', False), bool):
         raise ValueError('camera_test_mode must be boolean')
     if not isinstance(c['open_space_mode'], bool):

@@ -2,6 +2,7 @@
 import heapq
 import math
 import time
+import cv2
 import numpy as np
 from navigation import Grid, ray_cells, wrap
 
@@ -87,6 +88,43 @@ class FootprintGrid(Grid):
         ex=abs(co)*hx+abs(si)*hy;ey=abs(si)*hx+abs(co)*hy
         return not bool(((abs(bx)<=hl+margin+ex)&(abs(by)<=hw+margin+ey)).any())
 
+    def poses_clear(self, poses):
+        """`pose_clear` for every row of (x, y, yaw), computed together."""
+        poses = np.asarray(poses, float).reshape(-1, 3)
+        q = self.res/math.sqrt(2)
+        hl, hw = self.cfg['body_length_m']/2, self.cfg['body_width_m']/2
+        margin = self.cfg['margin_m']
+        radius = math.hypot(hl+margin, hw+margin)+q
+        x, y, co, si = poses[:, 0], poses[:, 1], np.cos(poses[:, 2]), np.sin(poses[:, 2])
+        lo = self.cell(x.min()-radius, y.min()-radius)
+        hi = self.cell(x.max()+radius, y.max()+radius)
+        xx, yy = np.meshgrid(np.arange(lo[0], hi[0]+1), np.arange(lo[1], hi[1]+1))
+        inside = (xx >= 0) & (yy >= 0) & (xx < self.n) & (yy < self.n)
+        cx, cy = xx.clip(0, self.n-1), yy.clip(0, self.n-1)
+        # Only cells that could block matter; usually there are none.
+        matter = ~inside | ~self.free[cy, cx] | self.occupied[cy, cx]
+        result = np.ones(len(poses), bool)
+        if not matter.any():
+            return result
+        xx, yy, cx, cy, inside = (a[matter] for a in (xx, yy, cx, cy, inside))
+        wx = self.origin+(xx+.5)*self.res-x[:, None]
+        wy = self.origin+(yy+.5)*self.res-y[:, None]
+        co, si = co[:, None], si[:, None]
+        bx, by = abs(co*wx+si*wy), abs(-si*wx+co*wy)
+        inner = (bx <= hl+q) & (by <= hw+q)
+        outer = (bx <= hl+margin+q) & (by <= hw+margin+q)
+        occupied = self.occupied[cy, cx] & inside
+        bounds = self.hit_bounds[cy, cx]
+        known = np.isfinite(bounds).all(axis=1)
+        blocked = outer & (~inside | occupied & ~known) | inner & inside & ~self.free[cy, cx]
+        b = np.where(known[:, None], bounds, 0.)
+        cx, cy = (b[:, 0]+b[:, 2])/2-x[:, None], (b[:, 1]+b[:, 3])/2-y[:, None]
+        hx, hy = (b[:, 2]-b[:, 0])/2, (b[:, 3]-b[:, 1])/2
+        near = ((abs(co*cx+si*cy) <= hl+margin+abs(co)*hx+abs(si)*hy)
+                & (abs(-si*cx+co*cy) <= hw+margin+abs(si)*hx+abs(co)*hy))
+        blocked |= outer & occupied & known & near
+        return ~blocked.any(axis=1)
+
     def update(self, pose, scan):
         self.pose = pose
         x, y, yaw = pose
@@ -140,13 +178,40 @@ class FootprintGrid(Grid):
     def allowed_for_masks(self, masks, bounds=None):
         x0,y0,x1,y1 = bounds or (0,0,self.n,self.n)
         blocked = np.zeros((y1-y0,x1-x0), dtype=bool)
-        for source, offsets in ((~self.free,masks[0]),(self.occupied,masks[1])):
-            padding = int(max(abs(offsets[0]).max(),abs(offsets[1]).max()))
-            padded = np.pad(source,padding,constant_values=True)
-            for dx,dy in zip(*offsets):
-                blocked |= padded[padding+y0+dy:padding+y1+dy,
-                                  padding+x0+dx:padding+x1+dx]
+        for source, (dx, dy) in ((~self.free,masks[0]),(self.occupied,masks[1])):
+            size = int(max(abs(dx).max(),abs(dy).max()))
+            kernel = np.zeros((2*size+1,2*size+1),np.uint8)
+            kernel[size+dy,size+dx] = 1
+            padded = np.pad(source,size,constant_values=True).astype(np.uint8)
+            spread = cv2.dilate(padded,kernel)[size:-size,size:-size]
+            blocked |= spread[y0:y1,x0:x1].astype(bool)
         return ~blocked
+
+    def distance_field(self, passable, goal):
+        """Cells of travel from everywhere to `goal`, going around what is not passable."""
+        w = passable.shape[1]+2
+        free = np.pad(passable,1,constant_values=False).ravel().tolist()
+        dist = [math.inf]*len(free)
+        start = (goal[1]+1)*w+goal[0]+1
+        dist[start] = 0.
+        queue = [(0.,start)]
+        pop, push, diagonal = heapq.heappop, heapq.heappush, math.sqrt(2)
+        while queue:
+            d,c = pop(queue)
+            if d > dist[c]:
+                continue
+            d1,d2 = d+1.,d+diagonal
+            for side in (1,-1,w,-w):
+                m = c+side
+                if free[m] and d1 < dist[m]:
+                    dist[m] = d1
+                    push(queue,(d1,m))
+            for a,b in ((1,w),(-1,w),(1,-w),(-1,-w)):
+                m = c+a+b
+                if free[m] and free[c+a] and free[c+b] and d2 < dist[m]:
+                    dist[m] = d2
+                    push(queue,(d2,m))
+        return np.array(dist).reshape(-1,w)[1:-1,1:-1]
 
     def inflate(self):
         self.allowed = self.allowed_for_masks(self.offsets([self.pose[2]]))
@@ -234,11 +299,16 @@ class FootprintGrid(Grid):
         if not roots:
             return straight_prefix('NO_SAFE_START_HEADING')
         root=roots[0][0]
-        deadline=time.monotonic()+budget_s
+        deadline=time.perf_counter()+budget_s
         pad=math.ceil(1./self.res)
         near=(max(0,min(start[0],finish[0])-pad),max(0,min(start[1],finish[1])-pad),
               min(self.n,max(start[0],finish[0])+pad+1),min(self.n,max(start[1],finish[1])+pad+1))
         full=(0,0,self.n,self.n)
+        # Distances that already go around obstacles lead the search straight to the
+        # route. The plain distance explores every dead end and runs out of time.
+        headings={(h,0):self.allowed_for_masks(self.state_masks(h),full) for h in range(8)}
+        field=self.distance_field(np.logical_or.reduce(list(headings.values())),finish)*self.res
+        guided=math.isfinite(field[start[1],start[0]])
         directions=((1,0),(1,1),(0,1),(-1,1),(-1,0),(-1,-1),(0,-1),(1,-1))
         heuristic=lambda state:math.hypot(state[0]-finish[0],state[1]-finish[1])*self.res
         best_node=root
@@ -258,9 +328,13 @@ class FootprintGrid(Grid):
             return straight_prefix(reason)
         # Vectorized clearance maps replace thousands of repeated footprint-array
         # queries. Search near the route first, then widen while budget remains.
-        for bounds in (near,full) if near!=full else (full,):
+        if guided:
+            field=field.tolist()
+            ahead=lambda state:field[state[1]][state[0]]
+        else:ahead=heuristic
+        for bounds in (full,) if guided or near==full else (near,full):
             x0,y0,x1,y1=bounds
-            clearance={}
+            clearance=dict(headings) if bounds==full else {}
             def clear(x,y,h,turn=0):
                 if not x0<=x<x1 or not y0<=y<y1:
                     return False
@@ -270,12 +344,12 @@ class FootprintGrid(Grid):
                 return bool(clearance[key][y-y0,x-x0])
             costs={node:cost for node,cost in roots}
             parents={node:None for node,_ in roots}
-            queue=[(cost+heuristic(node),cost,node) for node,cost in roots]
+            queue=[(cost+ahead(node),cost,node) for node,cost in roots]
             heapq.heapify(queue)
             expanded=0
             while queue:
                 expanded+=1
-                if expanded%32==0 and time.monotonic()>deadline:
+                if expanded%32==0 and time.perf_counter()>deadline:
                     return partial('SEARCH_BUDGET_NO_PROGRESS')
                 _,cost,node=heapq.heappop(queue)
                 if cost!=costs[node]:
@@ -301,8 +375,8 @@ class FootprintGrid(Grid):
                     nc=cost+increment
                     if nc<costs.get(nxt,math.inf):
                         costs[nxt]=nc;parents[nxt]=node
-                        heapq.heappush(queue,(nc+heuristic(nxt),nc,nxt))
-            if time.monotonic()>deadline:
+                        heapq.heappush(queue,(nc+ahead(nxt),nc,nxt))
+            if time.perf_counter()>deadline:
                 break
         return partial()
 
@@ -352,18 +426,20 @@ class FootprintGrid(Grid):
             x, y, yaw = pose
             braking = max(abs(speed)/cfg['braking_mps2'], .12 if yaw_rate else 0.)
             horizon = cfg['reaction_s']+braking
+            poses = []
             for i in range(math.ceil(horizon/.04)+1):
-                if not self.pose_clear((x, y, yaw)):
-                    return False
-                if len(obstacles):
-                    dx, dy = obstacles[:,0]-x, obstacles[:,1]-y
-                    c, s = math.cos(yaw), math.sin(yaw)
-                    if ((abs(c*dx+s*dy) <= hl) & (abs(-s*dx+c*dy) <= hw)).any():
-                        return False
+                poses.append((x, y, yaw))
                 t = i*.04
                 factor = 1. if t <= cfg['reaction_s'] else max(0., 1-(t-cfg['reaction_s'])/max(braking, .001))
                 dv, dw = speed*factor*.04, yaw_rate*factor*.04
                 x += dv*math.cos(yaw+dw/2)
                 y += dv*math.sin(yaw+dw/2)
                 yaw = wrap(yaw+dw)
+            if not self.poses_clear(poses).all():
+                return False
+            if len(obstacles):
+                px, py, a = (v[:, None] for v in np.array(poses).T)
+                dx, dy, c, s = obstacles[:, 0]-px, obstacles[:, 1]-py, np.cos(a), np.sin(a)
+                if ((abs(c*dx+s*dy) <= hl) & (abs(-s*dx+c*dy) <= hw)).any():
+                    return False
         return True

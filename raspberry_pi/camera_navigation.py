@@ -15,7 +15,7 @@ from static_map import LidarDriftCorrector
 
 class CameraNavigation:
     """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
-    def __init__(self, cfg):
+    def __init__(self, cfg, map_path=None):
         from camera_capture import NewestCamera, load_calibration
         from lidar import Lidar
         from arena_frame import rulebook_to_internal
@@ -38,6 +38,13 @@ class CameraNavigation:
         self.navigator = CompetitionNavigator(cfg)
         # A nose-down LiDAR sweeps bare ground, which has no fixed landmarks.
         self.drift = LidarDriftCorrector(cfg) if cfg['lidar_mode'] == 'level' else None
+        self.map_path = map_path if self.drift else None
+        self.saved = None
+        if self.map_path:
+            from saved_map import SavedMapCheck
+            self.saved = SavedMapCheck(self.map_path, cfg)
+        self.hold_map = False       # the boom is moving in front of the LiDAR
+        self.trusted = False        # the newest pose was good enough to save a map from
         self.lidar = Lidar(cfg)
         try:
             self.camera = NewestCamera(device=cfg['camera_device'],
@@ -51,6 +58,7 @@ class CameraNavigation:
         self.tags = []
         self.tag_error = ''
         self.tag_lock = threading.Lock()
+        self.map_lock = threading.Lock()
         self.done = threading.Event()
         self.tag_thread = threading.Thread(target=self._detect_tags, daemon=True)
         self.tag_thread.start()
@@ -114,7 +122,34 @@ class CameraNavigation:
     def jpeg(self):
         return self.camera.get_jpeg()
 
+    @property
+    def map_message(self):
+        return self.saved.message if self.saved else ''
+
+    def save_map(self, *, wait=False):
+        """Write the map without holding up the motor watchdog."""
+        if not self.map_path or not self.trusted or self.drift.map.count < 30:
+            return
+        from saved_map import snapshot, write
+        data = snapshot(self.cfg, self.drift.map, self.navigator.mapper)
+        def work():
+            with self.map_lock:
+                try:
+                    write(self.map_path, data)
+                except OSError as exc:
+                    self.saved.message = f'Map could not be saved: {exc}'
+        if wait:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
     def observe(self, packet, now):
+        self.trusted = False
+        state = self._observe(packet, now)
+        self.trusted = state == 'LOCALIZED_STOPPED' and self.ekf.position_std <= .20
+        return state
+
+    def _observe(self, packet, now):
         from lidar import scan_usable
 
         frame = self.camera.get()
@@ -230,13 +265,21 @@ class CameraNavigation:
             if now - self.started_at > self.localization.lock_timeout:
                 raise RuntimeError('No stable AprilTag lock in the surveyed start area')
             return 'WAIT_TAG_LOCK'
-        if self.drift is not None:
+        if self.saved is not None and self.saved.pending:
+            landmarks = self.saved.examine(self.ekf, scan)
+            if landmarks is not None:
+                self.drift.map = landmarks
+                self.navigator.mapper.restore(*(self.saved.data[k] for k in ('obstacles', 'holes', 'piles')))
+            elif self.saved.pending:
+                return 'CHECKING_SAVED_MAP'
+        if self.drift is not None and not self.hold_map:
             self.drift.update(self.ekf, scan)
         limit = self.cfg['camera_position_std_limit_m']
         if self.ekf.position_std > limit:
             raise RuntimeError(f'Fused pose uncertainty exceeded {limit:g} m')
         self.scan = scan
-        self.navigator.mapper.update(self.ekf, scan)
+        if not self.hold_map:
+            self.navigator.mapper.update(self.ekf, scan)
         return 'LOCALIZED_STOPPED'
 
     def detach_camera(self):

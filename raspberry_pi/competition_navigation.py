@@ -21,6 +21,9 @@ class ArenaObstacleMapper:
         self.last_scan_received=None
         self.open_space=bool(cfg.get('open_space_mode'));self.last_hit={};self.hit_scans=defaultdict(int)
         self.arena_cells = None
+        # Places the LiDAR cannot show: craters are below its level beam.
+        self.craters=[(x,cfg['arena_height_m']-y,size/2) for x,y,size in cfg['dig_mission']['craters']]
+        self.holes=[];self.piles=[];self.work_spot=self.leaving=None;self.keepout=None;self.cross_soft=False
         if cfg.get('competition_mode'):
             # Rulebook start zone is known empty at run start; all other cells stay unknown.
             from arena_frame import rulebook_to_internal
@@ -41,7 +44,60 @@ class ArenaObstacleMapper:
             if self.open_space:
                 # Operator-cleared open ground: free until the LiDAR sees something.
                 self.grid.free[:] = self.arena_cells
+            self._apply_keepouts((-9.,-9.,0.))
             self.grid.inflate()
+
+    SOFT_M=.18       # radius kept clear around earlier dig holes and the pile
+    PILE_M=.35       # LiDAR returns this close to the pile are sand, not an obstacle
+
+    def set_work_spot(self,spot):self.work_spot=tuple(spot);self.cross_soft=False
+
+    def allow_crossing_soft(self):
+        """Boxed in by its own shallow holes or pile: crossing one beats standing still."""
+        changed=not self.cross_soft and bool(self.holes or self.piles)
+        self.cross_soft=True
+        return changed
+
+    def leave_work_spot(self,point,*,hole):
+        """Remember a new hole or pile; the rover may still turn beside it to leave."""
+        marks=self.holes if hole else self.piles
+        if all(math.dist(point,p)>.20 for p in marks):marks.append(tuple(point))
+        self.leaving=tuple(point);self.work_spot=None
+
+    def _apply_keepouts(self,pose):
+        """Mark craters, old holes and the pile as occupied, whatever rays pass over them."""
+        if self.leaving and math.dist(pose[:2],self.leaving)>1.2:self.leaving=None
+        open_marks=[p for p in (self.work_spot,self.leaving) if p]
+        areas=self.craters+[(*p,self.SOFT_M) for p in (() if self.cross_soft else self.holes+self.piles)
+                            if all(math.dist(p,q)>.35 for q in open_marks)]
+        key=tuple(areas)
+        if self.keepout is None or self.keepout[0]!=key:
+            import numpy as np
+            grid=self.grid;edge=grid.origin+np.arange(grid.n)*grid.res;mid=edge+grid.res/2
+            mask=np.zeros_like(grid.occupied)
+            for x,y,radius in areas:
+                mask|=np.hypot(mid[None,:]-x,mid[:,None]-y)<=radius+.02
+            if self.keepout is not None:
+                # A place no longer kept clear is open again until the LiDAR says otherwise.
+                old=self.keepout[1]&~mask
+                grid.occupied[old]=False;grid.hit_bounds[old]=math.nan
+            rows,cols=np.nonzero(mask)
+            bounds=np.stack((edge[cols],edge[rows],edge[cols]+grid.res,edge[rows]+grid.res),1)
+            self.keepout=key,mask,rows,cols,bounds
+        _,_,rows,cols,bounds=self.keepout
+        self.grid.occupied[rows,cols]=True
+        self.grid.hit_bounds[rows,cols]=bounds
+
+    def restore(self,obstacles,holes,piles):
+        """Start from a saved map. Rays that pass through a moved object clear it again."""
+        for cx,cy,*bounds in obstacles:
+            if self.grid.inside((cx,cy)) and self.arena_cells[cy,cx]:
+                self.grid.occupied[cy,cx]=True
+                self.grid.hit_bounds[cy,cx]=bounds
+                self.hit_scans[(cx,cy)]=max(3,self.hit_scans[(cx,cy)])
+        self.holes=list(holes);self.piles=list(piles)
+        self._apply_keepouts(self.grid.pose)
+        self.grid.inflate()
 
     def update(self,ekf,scan):
         if scan.received==self.last_scan_received:return []
@@ -72,6 +128,7 @@ class ArenaObstacleMapper:
             px, py = mount_x + forward, point[1]
             wx = x + co * px - si * py
             wy = y + si * px + co * py
+            if any(math.dist((wx,wy),p)<self.PILE_M for p in self.piles):continue
             if self.open_space:
                 # There are no walls. Keep every return for the live collision check,
                 # including people and tag stands beside the virtual boundary.
@@ -171,6 +228,7 @@ class ArenaObstacleMapper:
                 self.grid.occupied[~self.arena_cells]=True
                 self.grid.free[~self.arena_cells]=False
                 self.grid.free[self.arena_cells]=True
+                self._apply_keepouts(latest)
                 self.grid.inflate()
                 scan=replace(scan,points=scan.points+tuple(
                     (co*(wx-latest[0])+si*(wy-latest[1]),-si*(wx-latest[0])+co*(wy-latest[1])) for wx,wy,_ in outside))
@@ -254,6 +312,18 @@ class CompetitionNavigator:
         except RuntimeError:return False
         return True
 
+    def turn_out(self,pose,goal,measured_v=0.,measured_w=0.):
+        """Turn toward `goal` on the side with room; None once facing it or blocked."""
+        current=tuple(pose.state[:3]);self.path=[current[:2],tuple(goal)];self.last_plan=-math.inf
+        self.follower.commit(0.,0.,self.cfg)
+        return self._turn(pose,current,measured_v,measured_w)
+
+    def run_in(self,pose,goal,now,measured_v=0.,measured_w=0.):
+        """Drive straight at a point the rover will stop short of, so nothing is planned onto it."""
+        current=tuple(pose.state[:3]);self.goal=tuple(goal);self.path=[current[:2],tuple(goal)]
+        self.last_plan=-math.inf
+        return self._follow(pose,current,now,measured_v,measured_w)
+
     def step(self,pose,scan,goal,now,measured_v=0.,measured_w=0.):
         self.mapper.update(pose, scan)
         new_goal=tuple(goal)
@@ -290,6 +360,9 @@ class CompetitionNavigator:
                 return speeds, 'SWING_CLEAR' if any(speeds) else 'NO_SAFE_PATH'
             self.follower.commit(*speeds, self.cfg)
             return speeds, 'SCAN_TOWARD_GOAL' if state == 'ALIGN' else 'NO_SAFE_PATH'
+        return self._follow(pose,current,now,measured_v,measured_w)
+
+    def _follow(self,pose,current,now,measured_v,measured_w):
         left,right=self.follower.command(current,self.path,self.cfg,now,math.dist(current[:2],self.goal[:2]))
         swing=self._turn(pose,current,measured_v,measured_w)
         if swing is not None:
@@ -348,14 +421,20 @@ class CompetitionNavigator:
                     return wheels
         return None
 
-    def _seen(self,pose):
+    def _seen_near(self,spot):return self._seen(self.mapper.grid.pose,spot)
+
+    def _seen(self,pose,around=None):
         """Current returns and confirmed static obstacles, in arena coordinates."""
         import numpy as np
         x,y,yaw=pose;co,si=math.cos(yaw),math.sin(yaw)
         scan=self.mapper.latest_scan
         points=[(x+co*px-si*py,y+si*px+co*py) for px,py in (scan.points if scan else ())]
-        points+=[self.mapper.grid.world(c) for c,n in self.mapper.hit_scans.items() if n>=3]
+        points+=[self.mapper.grid.world(c) for c,n in self.mapper.hit_scans.items()
+                 if n>=3 and self.mapper.grid.occupied[c[1],c[0]]]
+        if self.mapper.keepout:
+            points+=[self.mapper.grid.world(c) for c in zip(self.mapper.keepout[3],self.mapper.keepout[2])]
         points=np.array(points,float).reshape(-1,2)
+        x,y=around or (x,y)
         return points[np.hypot(points[:,0]-x,points[:,1]-y)<2.]
 
     def _gap(self,pose,seen):

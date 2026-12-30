@@ -1,0 +1,371 @@
+"""Full task: start at the tags, dig, carry to the berm, drop, repeat, return.
+
+Every leg is driven in the tag-anchored arena frame. At both work spots the rover
+stops with the bucket, not its own centre, over the spot. The boom and bucket have
+no position or load sensors: each step is a direction held for a set time.
+"""
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+from arena_frame import internal_to_rulebook, rulebook_to_internal
+from camera_mission import MissionCommand
+from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
+from excavation_cycle import ExcavationCycle
+from virtual_boundary import footprint_margin
+
+# The dashboard keys: K lowers the boom, J closes the bucket, I raises, L opens.
+DIG_STEPS = (('lower', 'k'), ('close', 'j'), ('raise', 'i'))
+DROP_STEPS = (('open', 'l'),)
+RUN_UP_M = .70          # straight run toward a work spot before the bucket reaches it
+BUCKET_TOLERANCE_M = .22
+HOLE_SPACING_M = .55
+EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
+MAX_CRATERS = 20
+
+
+def validate_dig_settings(cfg, settings):
+    """Return checked settings, or raise with the value the operator must fix."""
+    keys = set(cfg['dig_mission'])
+    if not isinstance(settings, dict) or set(settings) - keys:
+        raise ValueError('Unknown dig-and-drop setting')
+    s = dict(cfg['dig_mission'], **settings)
+    if not numbers((s['reach_m'],), 1) or not cfg['body_length_m'] / 2 <= s['reach_m'] <= 1.5:
+        raise ValueError(f'Bucket distance must be {cfg["body_length_m"]/2:g}..1.5 m, measured from the LiDAR centre')
+    for name in ('lower_s', 'close_s', 'raise_s', 'open_s'):
+        if not numbers((s[name],), 1) or not .1 <= s[name] <= 15:
+            raise ValueError(f'{name[:-2].capitalize()} time must be 0.1..15 seconds')
+    if type(s['rounds']) is not int or not 1 <= s['rounds'] <= 50:
+        raise ValueError('Rounds must be a whole number from 1 to 50')
+    width, height = cfg['arena_width_m'], cfg['arena_height_m']
+    # The rover drives straight at each spot, so it must fit there itself.
+    room = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + cfg['margin_m']
+    zones = cfg['arena_zones_rulebook']
+    if not numbers(s['dig_xy'], 2) or not (zones['excavation_x_min'] + .15 <= s['dig_xy'][0] <= width - room
+                                           and room <= s['dig_xy'][1] <= height - room):
+        raise ValueError(f'The dig spot must be inside the excavation zone and {room:.2f} m from the arena edge')
+    x, y = s['berm_xy'] if numbers(s['berm_xy'], 2) else (math.nan, math.nan)
+    dx, dy = BERM_WIDTH_M / 2, BERM_DEPTH_M / 2
+    if not all(inside_rect(p, zones['construction']) for p in ((x-dx, y-dy), (x+dx, y+dy))):
+        raise ValueError('The 1.25 x 0.90 m berm target around the drop spot must fit in the construction zone')
+    craters = s['craters']
+    if not isinstance(craters, list) or len(craters) > MAX_CRATERS:
+        raise ValueError(f'Enter at most {MAX_CRATERS} craters')
+    for crater in craters:
+        if not numbers(crater, 3) or not (0 <= crater[0] <= width and 0 <= crater[1] <= height and 0 < crater[2] <= 2):
+            raise ValueError('Each crater needs X, Y and a diameter in metres, inside the arena')
+        for name, spot in (('dig', s['dig_xy']), ('drop', s['berm_xy'])):
+            if math.dist(spot, crater[:2]) < crater[2] / 2 + .30:
+                raise ValueError(f'The {name} spot is too close to the crater at ({crater[0]:g}, {crater[1]:g})')
+    s['craters'] = [list(map(float, c)) for c in craters]
+    return s
+
+
+def save_dig_settings(path, settings):
+    """Remember the entered values in the Pi configuration."""
+    path = Path(path)
+    raw = json.loads(path.read_text())
+    if raw.get('dig_mission') == settings:
+        return
+    raw['dig_mission'] = settings
+    partial = path.with_suffix('.partial')
+    partial.write_text(json.dumps(raw, indent=2) + '\n')
+    os.replace(partial, path)
+
+
+class DigMission:
+    """`dig=False` rehearses the same drive without boom or bucket commands."""
+
+    def __init__(self, cfg, now, *, duration_s=None, dig=True):
+        self.cfg, self.dig = cfg, dig
+        self.settings = validate_dig_settings(cfg, cfg['dig_mission'])
+        maximum = cfg['competition_run_limit_s']
+        self.duration_s = maximum if duration_s is None else duration_s
+        if not numbers((self.duration_s,), 1) or not 0 < self.duration_s <= maximum:
+            raise ValueError(f'Enter a time limit greater than zero and at most {maximum:g} seconds')
+        self.deadline = now + self.duration_s
+        self.reach = self.settings['reach_m']
+        self.berm = self._internal(self.settings['berm_xy'])
+        self.dig_spot = self._internal(self.settings['dig_xy'])
+        self.round_limit = self.settings['rounds']
+        self.rounds = 0
+        self.finished = False
+        self.state = 'WAIT_TAG_LOCK'
+        self.home = None
+        self.leg, self.leaving = 'excavation', False
+        self.spot = self.dig_spot
+        self.drops = []             # where the bucket really was, for the operator and tests
+        self._new_leg('excavation', now)
+
+    def _internal(self, point):
+        return rulebook_to_internal(*point, self.cfg['arena_height_m'])
+
+    @property
+    def goal(self):
+        if self.leg == 'start':
+            return self.home[:2]
+        return self.spot
+
+    @property
+    def route_progress(self):
+        legs = ('excavation', 'dump', 'start')
+        return {'leg': self.leg, 'leg_number': legs.index(self.leg) + 1, 'leg_count': 3, 'complete': self.finished}
+
+    def bucket(self, pose):
+        return pose[0] + self.reach * math.cos(pose[2]), pose[1] + self.reach * math.sin(pose[2])
+
+    def _new_leg(self, leg, now):
+        self.leg = leg
+        self.approach = None
+        self.closing = False        # on the straight run to the work spot
+        self.rejected = []          # approach directions that turned out to be blocked
+        self.candidates = None
+        self.misses = 0
+        self.cycle = None
+        self.worked_at = None
+        self._restart_progress(now)
+
+    def _restart_progress(self, now):
+        self.best_distance, self.last_progress = math.inf, now
+        self.still_since = self.stuck_since = self.arrived_at = None
+
+    # ---- choosing where to stand ----
+
+    def _dig_spots(self, nav):
+        """The configured spot first, then ever further places not dug yet."""
+        width, height = self.cfg['arena_width_m'], self.cfg['arena_height_m']
+        room = math.hypot(self.cfg['body_length_m'], self.cfg['body_width_m']) / 2 + self.cfg['margin_m']
+        left = self.cfg['arena_zones_rulebook']['excavation_x_min'] + .15
+        steps = range(-24, 25)
+        spots = [(self.dig_spot[0] + i*.15, self.dig_spot[1] + j*.15) for i in steps for j in steps]
+        holes = nav.navigator.mapper.holes
+        spots = [p for p in spots if left <= p[0] <= width - room and room <= p[1] <= height - room
+                 and all(math.dist(p, hole) >= HOLE_SPACING_M for hole in holes)]
+        return sorted(spots, key=lambda p: math.dist(p, self.dig_spot))
+
+    @staticmethod
+    def _clear_ground(grid, spot, radius):
+        lo, hi = grid.cell(spot[0]-radius, spot[1]-radius), grid.cell(spot[0]+radius, spot[1]+radius)
+        return not grid.occupied[max(0, lo[1]):hi[1]+1, max(0, lo[0]):hi[0]+1].any()
+
+    def _run_poses(self, direction):
+        co, si = math.cos(direction), math.sin(direction)
+        return [(self.spot[0] - back*co, self.spot[1] - back*si, direction)
+                for back in (self.reach + RUN_UP_M * i / 7 for i in range(8))]
+
+    def _run_clear(self, nav, direction):
+        return bool(nav.navigator.mapper.grid.poses_clear(self._run_poses(direction)).all())
+
+    def _choose_approach(self, nav, pose, room):
+        """Direction from which to drive at the spot and still have room to turn and leave."""
+        navigator, options = nav.navigator, []
+        after = self.berm if self.leg == 'excavation' else self.dig_spot
+        for i in range(24):
+            direction = math.remainder(i * math.tau / 24, math.tau)
+            poses = self._run_poses(direction)
+            if (direction in self.rejected or min(footprint_margin(p, self.cfg) for p in poses) < .10
+                    or not self._run_clear(nav, direction)):
+                continue
+            stage = poses[-1]
+            travel = math.atan2(stage[1]-pose[1], stage[0]-pose[0]) if math.dist(stage[:2], pose[:2]) > .2 else pose[2]
+            turn = abs(math.remainder(direction - travel, math.tau))
+            options.append((math.dist(stage[:2], pose[:2]) + .8*turn, direction))
+        seen = navigator._seen_near(self.spot)
+        for _, direction in sorted(options):
+            stop = self._run_poses(direction)[0]
+            leave = math.remainder(math.atan2(after[1]-stop[1], after[0]-stop[0]) - direction, math.tau)
+            if max(navigator._swing_room(stop, side, leave*side % math.tau, seen) for side in (1, -1)) >= room:
+                return direction
+        return None
+
+    def _choose(self, nav, pose, now):
+        """Work through candidate places a few per cycle, to keep the motor watchdog fed."""
+        if self.leg == 'dump':
+            nav.navigator.mapper.set_work_spot(self.spot)
+            self.approach = next((a for a in (self._choose_approach(nav, pose, room) for room in EXIT_ROOM_M)
+                                  if a is not None), None)
+            if self.approach is None and now - self.last_progress > self.cfg['navigation_route_wait_timeout_s']:
+                raise RuntimeError('No clear approach to the drop spot')
+            return
+        if self.candidates is None:
+            self.candidates = [(room, spot) for spots in [self._dig_spots(nav)] for room in EXIT_ROOM_M for spot in spots]
+        begin = time.perf_counter()
+        while self.candidates and time.perf_counter() - begin < .03:
+            room, self.spot = self.candidates[0]
+            if self._clear_ground(nav.navigator.mapper.grid, self.spot, .30):
+                self.approach = self._choose_approach(nav, pose, room)
+                if self.approach is not None:
+                    nav.navigator.mapper.set_work_spot(self.spot)
+                    return
+            self.candidates.pop(0)
+            self.rejected = []
+        if not self.candidates:
+            raise RuntimeError('No clear, undug place with room to turn is left in the excavation zone')
+
+    # ---- control ----
+
+    def tick(self, nav, packet, now, *, drive_ready):
+        if self.finished:
+            return MissionCommand()
+        if now >= self.deadline:
+            self.finished, self.state = True, 'TIME_LIMIT_REACHED'
+            return MissionCommand()
+        nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
+        observed = nav.observe(packet, now)
+        if self.cycle is not None:
+            return self._work(nav, packet, now)
+        self.state = observed
+        if observed != 'LOCALIZED_STOPPED':
+            return MissionCommand()
+        pose = tuple(nav.ekf.state[:3])
+        if self.home is None:
+            self.home, self.last_progress = pose, now
+        if not drive_ready:
+            self.state = 'ARMING'
+            return MissionCommand()
+        if self.dig and not packet.implements_enabled:
+            raise RuntimeError('The excavator ESP32 is not accepting commands')
+        if packet.implements_armed or packet.boom_output_pwm or packet.bucket_output_pwm:
+            self.state = 'WAIT_EXCAVATOR_DISARM'
+            return MissionCommand()
+        limit = self.cfg['zone_tour_position_std_limit_m']
+        if nav.ekf.position_std > limit:
+            raise RuntimeError(f'Mission stopped: position uncertainty exceeded {limit:g} m')
+        if self.leg == 'start':
+            return self._return(nav, pose, now)
+        return self._drive_to_spot(nav, pose, now)
+
+    def _return(self, nav, pose, now):
+        if math.dist(pose[:2], self.home[:2]) > self.cfg['goal_tolerance_m'] and self.arrived_at is None:
+            return self._go(nav, pose, self.home[:2], now, 'RETURN_START')
+        self.arrived_at = self.arrived_at or now
+        self.state = 'START_SETTLING'
+        if self._settled(nav, now):
+            self.finished, self.state = True, 'MISSION_COMPLETE'
+        return MissionCommand()
+
+    def _drive_to_spot(self, nav, pose, now):
+        name = 'EXCAVATION' if self.leg == 'excavation' else 'DUMP'
+        if self.arrived_at is not None:
+            self.state = f'{name}_SETTLING'
+            if not self._settled(nav, now):
+                return MissionCommand()
+            if math.dist(self.bucket(pose), self.spot) <= BUCKET_TOLERANCE_M:
+                self.stop_pose = pose
+                self.worked_at = now
+                steps = DIG_STEPS if self.leg == 'excavation' else DROP_STEPS
+                self.cycle = ExcavationCycle([(step, key, self.settings[f'{step}_s']) for step, key in steps])
+                self.state = f'{name}_ARM_EXCAVATOR'
+                return MissionCommand(implements=self.dig)
+            self._missed(now, 'the bucket did not line up')
+        if self.approach is None:
+            self._choose(nav, pose, now)
+            if self.approach is None:
+                self.state = f'{name}_CHOOSING_APPROACH'
+                return MissionCommand()
+        if not self.closing:
+            stage = self._run_poses(self.approach)[-1][:2]
+            if not self._run_clear(nav, self.approach):
+                self.approach = None      # the LiDAR has since seen something there
+                self.state = f'{name}_CHOOSING_APPROACH'
+                return MissionCommand()
+            if math.dist(pose[:2], stage) > .20:
+                return self._go(nav, pose, stage, now, f'TRAVEL_{name}')
+            self.closing = True
+            self._restart_progress(now)
+        remaining = math.dist(pose[:2], self.spot) - self.reach
+        if remaining <= .04:
+            self.arrived_at = now
+            self.state = f'{name}_SETTLING'
+            return MissionCommand()
+        command = self._go(nav, pose, self.spot, now, f'APPROACH_{name}', run_in=True)
+        slow = max(.5, min(1., remaining / .3))
+        return MissionCommand(wheels=tuple(v * slow for v in command.wheels))
+
+    def _go(self, nav, pose, goal, now, label, *, run_in=False):
+        distance = math.dist(pose[:2], goal)
+        if distance < self.best_distance - .04:
+            self.best_distance, self.last_progress = distance, now
+        if self.leaving:
+            # First turn away from the last work spot, on the side that was checked for room.
+            wheels = nav.navigator.turn_out(nav.ekf, goal, *nav.measured_motion)
+            if wheels is not None:
+                self.state = f'{label}_TURN_OUT'
+                self.last_progress = now
+                return MissionCommand(wheels=wheels)
+            self.leaving = False
+            nav.navigator.follower.reset(now)
+        if run_in:
+            wheels, detail = nav.navigator.run_in(nav.ekf, goal, now, *nav.measured_motion)
+        else:
+            wheels, detail = nav.navigator.step(nav.ekf, nav.scan, goal, now, *nav.measured_motion)
+        self.state = f'{label}_{detail}'
+        if any(wheels) or detail == 'PLANNING':
+            self.stuck_since = None if any(wheels) else self.stuck_since
+        elif self.stuck_since is None:
+            self.stuck_since = now
+        if (self.stuck_since is not None and now - self.stuck_since > 2.
+                and nav.navigator.mapper.allow_crossing_soft()):
+            self.stuck_since = now
+        late = now - self.last_progress > self.cfg['no_progress_timeout_s']
+        if late or self.stuck_since is not None and now - self.stuck_since > 5.:
+            if self.leg == 'start':
+                if late:
+                    raise RuntimeError('No progress toward the start within the configured timeout')
+            else:
+                self._missed(now, 'the way there is blocked')
+                return MissionCommand()
+        return MissionCommand(wheels=wheels)
+
+    def _missed(self, now, why):
+        """Drive around and try another direction, a few times only."""
+        self.misses += 1
+        if self.misses > 4:
+            raise RuntimeError(f'Could not reach the {"dig" if self.leg == "excavation" else "drop"} spot: {why}')
+        if self.approach is not None:
+            self.rejected.append(self.approach)
+        self.approach, self.closing = None, False
+        self._restart_progress(now)
+
+    def _settled(self, nav, now):
+        if now - self.arrived_at > self.cfg['navigation_route_wait_timeout_s']:
+            raise RuntimeError('The rover did not come to rest')
+        if not nav.stationary:
+            self.still_since = None
+            return False
+        self.still_since = self.still_since or now
+        return now - self.still_since >= .4
+
+    def _work(self, nav, packet, now):
+        """Run the timed boom and bucket steps with the wheels held at zero."""
+        name = 'EXCAVATION' if self.leg == 'excavation' else 'DUMP'
+        if packet.wheel_output_pwm and any(packet.wheel_output_pwm):
+            raise RuntimeError('Wheel outputs must be zero while the boom or bucket moves')
+        if math.dist(nav.ekf.state[:2], self.stop_pose[:2]) > .30:
+            raise RuntimeError('The rover was pushed out of place while the boom or bucket moved')
+        if self.dig:
+            (boom, bucket), done = self.cycle.tick(packet, now)
+            self.state = f'{name}_{self.cycle.state}'
+            if not done:
+                return MissionCommand(boom=boom, bucket=bucket, implements=True)
+        else:
+            self.state = f'{name}_REHEARSAL_STOP'
+            if now - self.worked_at < 1.:
+                return MissionCommand()
+        bucket = self.bucket(self.stop_pose)
+        self.drops.append((self.leg, internal_to_rulebook(*bucket, self.cfg['arena_height_m'])))
+        nav.hold_map = False
+        nav.navigator.follower.reset(now)
+        nav.navigator.mapper.leave_work_spot(bucket, hole=self.leg == 'excavation' and self.dig)
+        if self.leg == 'excavation':
+            self._new_leg('dump', now)
+            self.spot = self.berm
+        else:
+            self.rounds += 1
+            self._new_leg('excavation' if self.rounds < self.round_limit else 'start', now)
+        self.leaving = True
+        nav.save_map()
+        self.state = f'TRAVEL_{self.leg.upper()}'
+        return MissionCommand()

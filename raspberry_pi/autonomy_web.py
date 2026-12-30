@@ -327,7 +327,9 @@ class RoverControl:
         self.camera_drive_ready=False
         self.camera_speed=None
         self.camera_notice=''
+        self.map_notice=''
         self.calibration=None
+        self.map_path=Path(config_path).with_name('saved_map.json')
         self.camera_setup=self._camera_setup()
 
     def set_ports(self, ports, found):
@@ -400,6 +402,7 @@ class RoverControl:
                     'route_only': True,
                     'blockers': blockers,
                     'work_points_rulebook': zone_tour_points_rulebook(cfg),
+                    'dig': cfg['dig_mission'], 'map_saved': self.map_path.exists(),
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -471,6 +474,12 @@ class RoverControl:
                 self.stop_sent_at = None
                 self.stop_confirmed_at = None
                 return
+            if op == 'camera_map_clear':
+                if self.camera_active or self.camera_stop_requested or self.camera_nav:
+                    raise ValueError('Stop the mission before clearing the saved map')
+                self.map_path.unlink(missing_ok=True)
+                self.camera_setup = self._camera_setup()
+                return
             if op == 'camera_calibrate_stop':
                 if self.calibration:
                     self.calibration.close()
@@ -499,7 +508,22 @@ class RoverControl:
                         reasons=camera_navigation_blockers(cfg, route_only=True)
                         detail='; '.join(reasons) if reasons else 'the measured hardware setup is incomplete'
                         raise ValueError(f'AprilTag zone tour blocked: {detail}')
-                    mission = ZoneTourMission(cfg, now, duration_s=data.get('duration_s'))
+                    kind = data.get('mission', 'tour')
+                    if kind not in ('tour', 'dig', 'rehearsal'):
+                        raise ValueError('Unknown mission')
+                    if kind == 'tour':
+                        mission = ZoneTourMission(cfg, now, duration_s=data.get('duration_s'))
+                    else:
+                        from dig_mission import DigMission, save_dig_settings, validate_dig_settings
+                        if cfg['camera_drive'] != 'usb_pwm' or not cfg['open_space_mode']:
+                            raise ValueError('Dig and drop needs camera_drive usb_pwm and open_space_mode')
+                        settings = validate_dig_settings(cfg, data.get('settings', cfg['dig_mission']))
+                        cfg = dict(cfg, dig_mission=settings)
+                        if kind == 'dig' and not self.packet.implements_enabled:
+                            raise ValueError('The excavator ESP32 is not connected or not accepting commands. '
+                                             'Connect it, or run the rehearsal without digging')
+                        mission = DigMission(cfg, now, duration_s=data.get('duration_s'), dig=kind == 'dig')
+                        save_dig_settings(self.config_path, settings)
                     from wheel_speed import WheelSpeedPwm
                     self.camera_speed = (WheelSpeedPwm(cfg, 'LiDAR scans' if cfg['lidar_odometry'] else 'encoders')
                                          if cfg['camera_drive'] == 'usb_pwm' else None)
@@ -510,7 +534,7 @@ class RoverControl:
                         self.preview_camera.close()
                         self.preview_camera = None
                     from camera_navigation import CameraNavigation
-                    self.camera_nav = CameraNavigation(cfg)
+                    self.camera_nav = CameraNavigation(cfg, self.map_path)
                 except (OSError, ValueError, ImportError, RuntimeError) as exc:
                     raise ValueError(f'Cannot start the AprilTag zone tour: {exc}') from exc
                 self.keyboard.disarm('Keyboard standby yielded to the full mission')
@@ -788,7 +812,8 @@ class RoverControl:
                             # K frames use the operator-verified forward/steering polarity
                             # and need neither a radio nor calibrated firmware AUTO.
                             link.send_keyboard(pkt, *self._forward(self.camera_speed.step(
-                                command.wheels, self.camera_nav.measured_motion, now)))
+                                command.wheels, self.camera_nav.measured_motion, now)),
+                                command.boom, command.bucket, command.implements)
                         else:
                             link.send_competition(pkt, *command.wheels, boom=command.boom,
                                                   bucket=command.bucket, implements=command.implements)
@@ -1016,6 +1041,9 @@ class RoverControl:
         nav, self.camera_nav = self.camera_nav, None
         if nav is None:
             return
+        if hasattr(nav, 'save_map'):
+            nav.save_map()
+            self.map_notice = nav.map_message
         if self.preview_camera is None and hasattr(nav, 'detach_camera'):
             self.preview_camera = nav.detach_camera()
             self.preview_tags = (0., [])
