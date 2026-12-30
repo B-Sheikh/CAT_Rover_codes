@@ -5,8 +5,10 @@ from pathlib import Path
 import secrets
 import threading
 import time
+from types import SimpleNamespace
 
 from keyboard_drive import INPUT_TIMEOUT
+from sensor_panel import SensorReadings
 
 
 def scan_diagnostics(scan, cfg, now):
@@ -346,6 +348,10 @@ class RoverControl:
         self.map_notice=''
         self.arena_map=None
         self.calibration=None
+        self.sensors=SensorReadings()
+        self.view=None               # LiDAR opened only to show it during telerobotic driving
+        self.view_cfg=None
+        self.view_wanted_at=self.view_failed_at=-math.inf
         self.kept_stops=None         # calibration stops left on disk by an earlier attempt
         self.map_path=Path(config_path).with_name('saved_map.json')
         self.camera_setup=self._camera_setup()
@@ -467,12 +473,15 @@ class RoverControl:
             if session not in self.sequences and len(self.sequences) >= 128:
                 raise ValueError('Too many browser sessions; restart application')
             self.sequences[session] = seq
+            if op in ('camera_start', 'auto_map', 'camera_calibrate') and self.view:
+                self.view_wanted_at = -math.inf
+                self._release_view()
             if op in ('camera_start', 'auto_map') and self.closing and self.closing.is_alive():
-                raise ValueError('The LiDAR is still shutting down after the last mission. Try again in a few seconds.')
+                raise ValueError('The LiDAR is still shutting down after its last use. Try again in a few seconds.')
             if op == 'rescan':
                 if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
                     raise ValueError('Stop and disarm before rescanning USB')
-                if not self.worker and not (self.closing and self.closing.is_alive()):
+                if not self.worker and not self.view and not (self.closing and self.closing.is_alive()):
                     from usb_roles import forget_lidar
                     forget_lidar()
                 self.rescan = True
@@ -740,7 +749,72 @@ class RoverControl:
             self.route_wait_since=None
             self.route_wait_reason=''
 
+    def want_lidar_view(self):
+        """The page asks again with every camera picture while telerobotic control is shown."""
+        self.view_wanted_at = time.monotonic()
+
+    def _update_view(self, now):
+        if self.view is not None:
+            if now-self.view_wanted_at > 3. or self.view.error:
+                self.view_failed_at = now if self.view.error else -math.inf
+                self._release_view()
+            return
+        calibrating = self.calibration and (not self.calibration.done.is_set()
+                                            or self.calibration.thread and self.calibration.thread.is_alive())
+        if (now-self.view_wanted_at > 1. or now-self.view_failed_at < 4. or self.worker or self.camera_nav
+                or self.camera_active or calibrating or self.rescan or self.closing and self.closing.is_alive()):
+            return
+        from config import load_config
+        from lidar import Lidar
+        self.view_failed_at = now   # wait before the next try if opening raises
+        self.view_cfg = dict(load_config(self.config_path), **self.ports)
+        self.view = Lidar(self.view_cfg)
+
+    def _release_view(self):
+        view, self.view = self.view, None
+        def close():
+            view.close()
+            view.thread.join(timeout=5.)
+        self.closing = threading.Thread(target=close, daemon=True)
+        self.closing.start()
+
+    def _sensor_status(self, pkt, now):
+        """Never raises: a display problem must not stop or endanger the rover."""
+        try:
+            self._update_view(now)
+            cfg, scan, source = self.cfg, None, None
+            nav, calibration = self.camera_nav, self.calibration
+            try:
+                if nav:
+                    source, scan = 'mission', nav.lidar.get()
+                elif self.worker:
+                    shown = self.worker.get()
+                    source = 'map'
+                    if shown.get('latest_scan_received') is not None:
+                        scan = SimpleNamespace(received=shown['latest_scan_received'], points=shown.get('scan_preview', ()))
+                elif calibration and not calibration.done.is_set() and calibration.lidar:
+                    source, cfg, scan = 'calibration', calibration.cfg, calibration.lidar.get()
+                elif self.view:
+                    source, cfg, scan = 'view', self.view_cfg, self.view.get()
+                elif now-self.view_wanted_at < 3. and now-self.view_failed_at < 6.:
+                    source = 'lost'
+            except RuntimeError:
+                source = 'lost'
+            sign = (cfg or {}).get('assumed_samples', {}).get('imu_yaw_sign', 1)
+            result = self.sensors.read(pkt, max(now, time.monotonic()), cfg=cfg, source=source, yaw_sign=sign,
+                                       scan_stamp=scan.received if scan else None, points=scan.points if scan else None)
+            result['lidar_busy'] = bool(self.view or self.closing and self.closing.is_alive())
+            return result
+        except Exception as exc:
+            return {'error': str(exc)}
+
     def tick(self, link, pkt, now):
+        with self.lock:
+            status = self._tick(link, pkt, now)
+            status['sensors'] = self._sensor_status(pkt, now)
+            return status
+
+    def _tick(self, link, pkt, now):
         with self.lock:
             from protocol import delta32
             self.packet = pkt
@@ -1219,6 +1293,8 @@ class RoverControl:
     def close(self):
         if self.calibration:
             self.calibration.close()
+        if self.view:
+            self._release_view()
         if self.closing:
             self.closing.join(timeout=3.)
         if self.camera_nav:

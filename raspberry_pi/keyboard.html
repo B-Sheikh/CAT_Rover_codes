@@ -40,6 +40,15 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 #lidar-map{display:block;width:100%;max-width:720px;height:auto;background:#26384a;border-radius:10px;cursor:crosshair;touch-action:manipulation}
 .legend span{display:inline-block;margin-right:16px;font-size:14px}
 #camera-feed{display:block;width:100%;max-height:60vh;object-fit:contain;background:#000;border-radius:10px}
+.camera-row{display:grid;grid-template-columns:minmax(0,1fr) 270px;gap:14px;align-items:start;margin:10px 0}
+#camera-none{display:grid;place-items:center;min-height:260px;margin:0;background:#000;border-radius:10px;color:var(--soft)}
+#camera-feed:not([hidden])+#camera-none{display:none}
+#sensors{background:#171512;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.4}
+#sensors h3{display:flex;justify-content:space-between;margin:0;font-size:15px}#sensors h4{margin:9px 0 2px;font-size:12px;color:var(--cat);border-top:1px solid var(--line);padding-top:7px}
+#sensors dl{display:grid;grid-template-columns:auto 1fr;gap:0 10px;margin:0}#sensors dt{color:var(--soft)}
+#sensors dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}#sensors dd.off{color:var(--bad)}
+#sensors button{padding:1px 8px;margin:0;font-size:12px}#sensor-live[data-ok="1"]{color:var(--ok)}#sensor-live{color:var(--bad);font-size:12px}
+@media(max-width:760px){.camera-row{grid-template-columns:1fr}}
 #camera-panel.teleop #camera-setup{display:none}#camera-telerobotic{border-top:1px solid var(--line);margin-top:20px;padding-top:12px}
 @media(max-width:600px){.tabs button{padding:10px 8px;flex:1}#devices{grid-template-columns:1fr 1fr}}
 [hidden]{display:none!important}
@@ -110,7 +119,22 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <p id="camera-state" aria-live="polite">Waiting for rover status</p>
 <p id="camera-progress"></p>
 <p id="camera-visible-tags" role="status" aria-live="polite">Waiting for AprilTag detections</p>
-<img id="camera-feed" alt="Live rover camera feed" hidden>
+<div class="camera-row">
+<div><img id="camera-feed" alt="Live rover camera feed" hidden><p id="camera-none">No camera picture</p></div>
+<aside id="sensors" aria-label="Live sensor readings">
+  <h3>Sensors <span id="sensor-live">No data</span></h3>
+  <h4>IMU (gyro)</h4>
+  <dl><dt>Turning speed</dt><dd id="s-rate"></dd><dt>Turned <button id="s-zero" type="button">Zero</button></dt><dd id="s-turned"></dd><dt>Offset removed</dt><dd id="s-offset"></dd></dl>
+  <h4>LiDAR: free space around rover</h4>
+  <dl><dt>Front</dt><dd id="s-front"></dd><dt>Left</dt><dd id="s-left"></dd><dt>Right</dt><dd id="s-right"></dd><dt>Back (partly hidden)</dt><dd id="s-back"></dd><dt>Nearest object</dt><dd id="s-nearest"></dd><dt>Points · age</dt><dd id="s-points"></dd></dl>
+  <h4>Position</h4>
+  <dl><dt>X, Y</dt><dd id="s-xy"></dd><dt>Heading</dt><dd id="s-heading"></dd><dt>Tags seen</dt><dd id="s-tags"></dd></dl>
+  <h4>Wheels: power · counts/s · total</h4>
+  <dl id="s-wheels"></dl>
+  <h4>Excavator power</h4>
+  <dl><dt>Boom</dt><dd id="s-boom"></dd><dt>Bucket</dt><dd id="s-bucket"></dd></dl>
+</aside>
+</div>
 <canvas id="arena-map" width="900" height="500" aria-label="Arena map with obstacles seen by the LiDAR, craters, dig spot, drop spot and rover"></canvas>
 <p class="legend"><span>■ rover</span><span style="color:#ffb3a8">■ seen by LiDAR</span><span style="color:#c9a0ff">● crater (entered)</span><span style="color:#ffcd11">✕ dig / drop spot</span><span style="color:#b98b5a">● dug hole / pile</span></p>
 <p id="map-notice" role="status"></p>
@@ -393,6 +417,7 @@ function renderCameraMission(mission){
     }
   }
   drawArena(mission);
+  renderSensors();
   renderCalibration(mission.calibration);
   const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff);
   document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy||Boolean(mission.calibration?.active);
@@ -486,6 +511,30 @@ function tagSurvey(){
   }
   return {tags,tag_size_m:number('tag-size'),verified:form.elements.namedItem('survey-verified').checked};
 }
+let turnedZero=0;
+function renderSensors(){
+  const s=status?.sensors||{},imu=s.imu||{},lidar=s.lidar||{},mission=status?.camera_navigation||{};
+  const put=(id,text,off=false)=>{const e=document.getElementById(id);e.textContent=text;e.classList.toggle('off',off)};
+  const live=document.getElementById('sensor-live');
+  live.dataset.ok=s.fresh?'1':'0';live.textContent=s.fresh?'● Live':'● No ESP32 data';
+  const signed=(v,unit,digits=1)=>v==null?'–':`${v>0?'+':''}${v.toFixed(digits)}${unit}`;
+  put('s-rate',imu.ok?signed(imu.yaw_rate_dps,' °/s'):'No gyro data',!imu.ok);
+  put('s-turned',imu.ok?signed(imu.turned_deg-turnedZero,'°'):'–');
+  put('s-offset',imu.ok?signed(imu.offset_dps,' °/s',2):'–');
+  for(const side of ['front','left','right','back','nearest'])put('s-'+side,!lidar.ok?'–':lidar[side]==null?'nothing seen':`${lidar[side].toFixed(2)} m`,lidar.ok&&lidar[side]!=null&&lidar[side]<.2);
+  put('s-points',lidar.ok?`${lidar.points} · ${lidar.age_ms} ms`:lidar.source==='lost'?'LiDAR lost':lidar.source?'Starting…':'Off',lidar.source==='lost');
+  const p=mission.pose_rulebook;
+  put('s-xy',p?`${p[0].toFixed(2)}, ${p[1].toFixed(2)} m`:'Only during a mission');
+  put('s-heading',p?`${(p[2]*180/Math.PI).toFixed(0)}°`:'–');
+  put('s-tags',mission.visible_tag_ids?.length?mission.visible_tag_ids.join(', '):'none');
+  const wheels=document.getElementById('s-wheels');
+  wheels.replaceChildren(...['Front left','Rear left','Front right','Rear right'].flatMap((name,i)=>{
+    const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=name;
+    dd.textContent=s.fresh?`${s.wheel_pwm?.[i]??'–'} · ${s.encoder_rate[i]} · ${s.encoders[i]}`:'–';return [dt,dd]}));
+  put('s-boom',s.fresh?`${s.boom_pwm??'–'}${s.limits&1?' · at limit':''}`:'–');
+  put('s-bucket',s.fresh?`${s.bucket_pwm??'–'}${s.limits&2?' · at limit':''}`:'–');
+}
+document.getElementById('s-zero').onclick=event=>{turnedZero=status?.sensors?.imu?.turned_deg??0;renderSensors();event.currentTarget.blur()};
 function renderCalibration(calibration){
   const active=Boolean(calibration?.active);
   document.getElementById('calibration-start').hidden=active;
@@ -514,10 +563,14 @@ document.getElementById('calibration-start').onclick=async()=>{
     error.textContent='Confirm the calibration checklist first.';return;
   }
   try{
+    lidarHandover=true;  // the calibration needs the LiDAR that the sensor panel is showing
+    for(let i=0;i<40&&status?.sensors?.lidar_busy;i++){error.textContent='Preparing the LiDAR…';await new Promise(done=>setTimeout(done,200))}
+    error.textContent='';
     await post('camera_calibrate',{arena_survey:tagSurvey()});
     if(!cameraTeleop)document.getElementById('camera-teleop').onclick();
     await refresh();
   }catch(e){error.textContent=e.message}
+  finally{lidarHandover=false}
 };
 document.getElementById('calibration-clear').onclick=async()=>{
   if(!confirm('Discard the recorded calibration stops?'))return;
@@ -577,12 +630,13 @@ document.getElementById('camera-teleop').onclick=async()=>{
 document.getElementById('camera-arm').onclick=()=>document.querySelector('#arm').click();
 document.getElementById('camera-aux').onclick=()=>document.querySelector('#aux').click();
 document.getElementById('camera-keyboard-stop').onclick=()=>stop('Telerobotic stop requested. Release keys before re-arming.');
+let lidarHandover=false;
 async function cameraLoop(){
   const img=document.getElementById('camera-feed');
   let previous;
   try{
     if(activeTab!=='camera')return;
-    const r=await fetch('/camera.jpg',{headers:{'X-Rover-Token':token},cache:'no-store'});
+    const r=await fetch('/camera.jpg'+(cameraTeleop&&!lidarHandover?'?lidar=1':''),{headers:{'X-Rover-Token':token},cache:'no-store'});
     if(!r.ok)throw Error();
     const url=URL.createObjectURL(await r.blob());
     previous=img.dataset.url;img.src=url;img.dataset.url=url;img.hidden=false;

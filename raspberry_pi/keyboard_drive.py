@@ -421,6 +421,7 @@ def main():
         stack.callback(control.close)
         dashboard = Dashboard(args.port, page_name='keyboard.html', input_handler=control.accept,
                               image_provider=control.camera_image)
+        dashboard.lidar_wanted = control.want_lidar_view
         stack.callback(dashboard.close)
         print(f'Keyboard: http://127.0.0.1:{args.port} | wheel USB: {connection_config["controller_port"]}' +
               (f" | excavator USB: {connection_config['excavator_port']}" if connection_config['controller_layout']=='dual' else ''), flush=True)

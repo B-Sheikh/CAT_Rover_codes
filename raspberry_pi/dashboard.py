@@ -15,6 +15,7 @@ class Dashboard:
         self.status={'state':'STARTING'}
         self.lock=threading.Lock()
         self.image_provider=image_provider
+        self.lidar_wanted=None  # called when the page shows live LiDAR values with the camera
         token=secrets.token_urlsafe(32)
         server_id=secrets.token_hex(8)
         page=(Path(__file__).with_name(page_name).read_text(encoding='utf-8')
@@ -47,6 +48,7 @@ class Dashboard:
                 elif urlsplit(self.path).path=='/camera.jpg' and owner.image_provider is not None:
                     if self.headers.get('X-Rover-Token')!=token:
                         self.reply(403,b'{}');return
+                    if owner.lidar_wanted and 'lidar=1' in urlsplit(self.path).query:owner.lidar_wanted()
                     image=owner.image_provider()
                     if image is None:self.reply(503,b'{}')
                     else:self.reply(200,image,'image/jpeg')

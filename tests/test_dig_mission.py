@@ -270,6 +270,10 @@ class DigFailureTests(unittest.TestCase):
         world = DigWorld(self)
         world.start()
         self.until(world, lambda: world.pose[0] > 5.)
+        shown = world.step()['sensors']     # the panel next to the camera
+        self.assertEqual((shown.get('error'), shown['fresh'], shown['lidar']['source'], shown['lidar']['ok']),
+                         (None, True, 'mission', True))
+        self.assertTrue(any(shown['wheel_pwm']))
         world.lidar.get.side_effect = LidarLost('LiDAR failed: unplugged')
         for _ in range(4):
             super(DigWorld, world).step()
