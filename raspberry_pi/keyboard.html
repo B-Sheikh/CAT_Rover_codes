@@ -185,7 +185,20 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 </div>
 </form>
 <details id="camera-calibration">
-  <summary>Camera calibration</summary>
+  <summary>Camera setup (once, before the competition)</summary>
+  <fieldset id="one-picture">
+  <legend>One-picture setup: no driving, a few seconds</legend>
+  <p>Stand one tag upright in front of the camera, 100 to 150 cm away, facing it squarely and exactly on the rover's middle line. Measure in centimetres:</p>
+  <label>Camera faces <select id="one-faces"><option value="front">the front of the rover</option><option value="rear">the rear of the rover</option></select></label>
+  <label>Lens to tag <input id="one-distance" type="number" min="60" max="300" step="0.5"></label>
+  <label>Tag centre above the floor <input id="one-tag" type="number" min="3" max="120" step="0.5"></label><br>
+  <label>Lens above the floor <input id="one-z" type="number" min="3" max="120" step="0.5"></label>
+  <label>Lens ahead of the LiDAR centre (minus if behind) <input id="one-x" type="number" min="-60" max="60" step="0.5"></label>
+  <label>Lens left of the middle line (minus if right) <input id="one-y" type="number" min="-50" max="50" step="0.5" value="0"></label>
+  <button id="one-save" type="button">Save from this picture</button>
+  <p id="one-state"></p><p id="one-error" role="alert"></p>
+  </fieldset>
+  <p>More accurate, but slower (the rover drives):</p>
   <ol>
     <li>Place the rover 1.5–2.5 m from the tags, with at least one tag in the camera picture. Leave clear floor around it.</li>
     <li>Check the tag values above, tick "I measured the arena boundaries and AprilTag positions", then press <b>Calibrate camera</b>. This also arms the keyboard; it never moves the rover by itself.</li>
@@ -220,7 +233,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 const token='__TOKEN__', serverId='__SERVER_ID__', session=crypto.randomUUID(), held=new Set();
 let seq=0, stamp=null, localArmed=false, inFlight=false, pollBusy=false, status=null, startupClaimed=false;
 let activeTab='keyboard', autoBusy=false, autoBeatBusy=false, autoClientError='';
-let cameraSetupKey='', cameraStarting=false, cameraOffsetsReady=false, cameraHandoff=null, cameraTeleop=false, calibrationDriving=false, plannedMission=null;
+let cameraSetupKey='', cameraStarting=false, cameraOffsetsReady=false, cameraHandoff=null, cameraTeleop=false, calibrationDriving=false;
 let cachedMap=null,cachedMapId=null,cachedMapVersion='',paintedMapVersion=null;
 const gridCanvas=document.createElement('canvas'),gridContext=gridCanvas.getContext('2d');
 let lastSend=0;
@@ -229,7 +242,7 @@ const notice=document.querySelector('#error');
 function paint(){for(const k of ['w','a','s','d','q','e','i','k','j','l'])document.getElementById(k).classList.toggle('held',held.has(k))}
 async function post(op,extra={}){
   if(stamp===null&&op!=='camera_stop')throw Error('Waiting for connection');
-  const timeout=op==='camera_start'||op==='camera_calibrate'?7500:op==='camera_stop'||op==='camera_teleop'?750:450;
+  const timeout=['camera_start','camera_calibrate','camera_one_picture'].includes(op)?7500:op==='camera_stop'||op==='camera_teleop'?750:450;
   const controller=new AbortController(), timer=setTimeout(()=>controller.abort(),timeout);
   try{
     const r=await fetch('/input',{method:'POST',headers:{'Content-Type':'application/json','X-Rover-Token':token},body:JSON.stringify({op,session,seq:++seq,stamp,keys:op==='stop'?[]:[...held],...extra}),signal:controller.signal});
@@ -243,16 +256,11 @@ function clearLocalDrive(){
   generation++;localArmed=false;armPending=false;seenArmed=false;held.clear();paint();
 }
 function stop(reason='Stopped. Release keys and click Arm to drive again.'){
-  const planned=plannedMission;plannedMission=null;
   clearLocalDrive();
   autoClientError='';document.querySelector('#auto-error').textContent=reason;
   notice.textContent=reason;
   // Stop may overtake a state request. Server sequence checks reject the older input.
   post('stop').catch(()=>{});
-  if(planned){
-    document.getElementById('camera-error').textContent='Stopped. The mission will not start. Press Start to begin again.';
-    post('camera_calibrate_stop').catch(()=>{});
-  }
 }
 async function sendState(){
   if(inFlight||!localArmed||auxPending)return;
@@ -400,7 +408,7 @@ function renderCameraMission(mission){
   const zones=setup.zones;
   if(zones&&setup.arena_m){
     document.getElementById('camera-mission-plan').textContent=
-      `Mission: turn a full 360° and fix the position from AprilTags ${expected.join(' and ')}, drive to the dig spot, lower the boom, close the bucket, raise the boom, drive to the berm, open the bucket, repeat for each round, then return to the start. If the camera is not calibrated yet, Start first calibrates it by making short moves (2–3 minutes; keep this page in front), then runs the mission.`;
+      `Mission: turn a full 360° and fix the position from AprilTags ${expected.join(' and ')}, drive to the dig spot, lower the boom, close the bucket, raise the boom, drive to the berm, open the bucket, repeat for each round, then return to the start.`;
     document.getElementById('camera-arena').textContent=
       `${setup.open_space?'Virtual boundary (the LiDAR also needs walls or large objects within 6 m to track position)':'Configured boundary'} ${setup.arena_m.join(' × ')} m${setup.test_mode?' · TEST GEOMETRY':''}. `+
       `Excavation zone X ${zones.excavation_x_min}–${setup.arena_m[0]} m. Dump zone X ${zones.construction.x_min}–${zones.construction.x_max} m, Y ${zones.construction.y_min}–${zones.construction.y_max} m.`;
@@ -448,10 +456,9 @@ function renderCameraMission(mission){
   drawArena(mission);
   renderSensors();
   renderCalibration(mission.calibration);
-  followPlan(mission);
-  const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff)||Boolean(plannedMission);
+  const busy=cameraStarting||mission.active||mission.stop_pending||Boolean(cameraHandoff);
   document.getElementById('camera-start').disabled=!cameraOffsetsReady||busy||Boolean(mission.calibration?.active);
-  for(const id of ['calibration-start','calibration-auto'])document.getElementById(id).disabled=!cameraOffsetsReady||busy;
+  for(const id of ['calibration-start','calibration-auto','one-save'])document.getElementById(id).disabled=!cameraOffsetsReady||busy;
   document.getElementById('camera-teleop').disabled=Boolean(cameraHandoff)||cameraTeleop;
   document.getElementById('camera-teleop').textContent=cameraTeleop?'Telerobotic controls active':'Switch to telerobotic control';
   document.getElementById('camera-panel').classList.toggle('teleop',cameraTeleop);
@@ -588,6 +595,8 @@ function renderCalibration(calibration){
   if(active){document.getElementById('camera-calibration').open=true;calibrationDriving=true}
   // Bring the mission form back once calibration is over and the keyboard is disarmed.
   else if(calibrationDriving&&!localArmed&&!armPending&&!cameraHandoff){calibrationDriving=false;cameraTeleop=false}
+  const mount=status.camera_navigation.setup?.camera_mount;
+  document.getElementById('one-state').textContent=mount?`Camera is set up and saved (${Math.round(mount.x_m*100)} cm ahead, ${Math.round(mount.y_m*100)} cm left, ${Math.round(mount.z_m*100)} cm high). Repeat only if the camera or LiDAR was moved.`:'Camera is not set up yet.';
   const line=document.getElementById('calibration-state');
   const kept=!active&&calibration?.kept||0;
   document.getElementById('calibration-clear').hidden=!kept;
@@ -602,12 +611,20 @@ function renderCalibration(calibration){
     ? `Calibration saved. Camera ${Math.round(r.camera_extrinsics.x_m*100)} cm forward, ${Math.round(r.camera_extrinsics.y_m*100)} cm left and ${Math.round(r.camera_extrinsics.z_m*100)} cm above the ground, measured from the rover's turning point, facing ${Math.round(r.camera_facing_deg)}° from forward. Tags usable to ${r.tag_max_range_m} m. Check these against the rover.`
     : `${calibration.message}. Stops: ${calibration.stops} of at least ${calibration.needed}${calibration.resumed?` (${calibration.resumed} from earlier)`:''}.${calibration.hint?` Next: ${calibration.hint}.`:''}${calibration.error?` Problem: ${calibration.error}.`:''}`;
 }
+document.getElementById('one-save').onclick=async()=>{
+  const error=document.getElementById('one-error'),n=id=>document.getElementById(id).valueAsNumber/100;
+  error.textContent='Looking at the tag…';
+  try{
+    await post('camera_one_picture',{arena_survey:tagSurvey(),tag_height_m:n('one-tag'),measured:{x_m:n('one-x'),y_m:n('one-y'),z_m:n('one-z'),distance_m:n('one-distance'),faces:document.getElementById('one-faces').value}});
+    error.textContent='Saved. Start will not calibrate again.';await refresh();
+  }catch(e){error.textContent=e.message}
+};
 document.getElementById('calibration-start').onclick=()=>startCalibration(false);
 document.getElementById('calibration-auto').onclick=()=>startCalibration(true);
-async function startCalibration(drive,checked=false){
+async function startCalibration(drive){
   const error=document.getElementById('camera-error');
   error.textContent='';
-  if(!checked&&!document.getElementById('calibration-verified').checked){
+  if(!document.getElementById('calibration-verified').checked){
     error.textContent='Confirm the calibration checklist first.';return;
   }
   try{
@@ -617,7 +634,7 @@ async function startCalibration(drive,checked=false){
     await post('camera_calibrate',{arena_survey:tagSurvey(),drive});
     if(!cameraTeleop)document.getElementById('camera-teleop').onclick();
     await refresh();
-  }catch(e){error.textContent=e.message;plannedMission=null}
+  }catch(e){error.textContent=e.message}
   finally{lidarHandover=false}
 };
 document.getElementById('calibration-clear').onclick=async()=>{
@@ -641,47 +658,14 @@ document.getElementById('camera-setup').onsubmit=async event=>{
     const mission=form.elements.namedItem('mission').value;
     if(!document.getElementById('dig-ready').checked)throw Error('Tick the boom, bucket and power cutoff check first.');
     const plan={arena_survey,duration_s,mission,settings:digSettings()};
-    const blockers=status.camera_navigation.setup?.blockers||[];
-    if(blockers.length&&blockers.every(b=>/calibrat|measurement_status|camera_mount|tag_max_range|camera_extrinsics/.test(b))){
-      // Not calibrated yet: do that first, then followPlan() starts this mission.
-      if(status.camera_navigation.calibration?.kept)await post('camera_calibrate_clear');
-      plannedMission=plan;await startCalibration(true,true);
-    }else{await post('camera_start',plan);await refresh()}}
+    if(!status.camera_navigation.setup?.camera_mount){
+      document.getElementById('camera-calibration').open=true;document.getElementById('one-picture').scrollIntoView();
+      throw Error('The camera is not set up yet. Do the one-picture setup once; it is saved and Start never asks again.');
+    }
+    await post('camera_start',plan);await refresh()}
   catch(e){error.textContent=e.message}
   finally{cameraStarting=false;renderCameraMission(status.camera_navigation)}
 };
-// One Start click: calibration that drives itself, then the mission. Any stop cancels the rest.
-let planBusy=false;
-async function followPlan(mission){
-  const plan=plannedMission,cal=mission.calibration,error=document.getElementById('camera-error');
-  if(!plan||planBusy||cameraStarting)return;
-  if(cal?.active&&!cal.error){
-    plan.seen=true;error.textContent='Calibrating first. The mission starts by itself afterwards. Space stops everything.';
-    if(localArmed)plan.armed=true;
-    else if(plan.armed)stop('Calibration was interrupted. Press Start again.');
-    return;
-  }
-  if(!plan.seen)return;
-  if(!cal?.result){
-    stop('Calibration stopped.');error.textContent=`The mission did not start: ${cal?.error||'calibration was stopped'}`;return;
-  }
-  planBusy=true;
-  try{
-    if(localArmed||status.armed){clearLocalDrive();await post('stop');return}
-    if(cameraHandoff||mission.stop_pending||status.mode_name!=='STOP'||mission.setup?.blockers?.length&&!plan.waited)
-      {plan.since??=performance.now();if(performance.now()-plan.since>8000)plan.waited=true;return}
-    const {arena_survey,duration_s,settings}=plan;
-    plan.since??=performance.now();
-    try{await post('camera_start',{arena_survey,duration_s,settings,mission:plan.mission});plannedMission=null;error.textContent=''}
-    catch(e){
-      if(/shutting down/.test(e.message)&&performance.now()-plan.since<20000)return;
-      plannedMission=null;error.textContent=e.message;
-    }
-  }catch(e){plannedMission=null;error.textContent=e.message}
-  finally{planBusy=false}
-}
-for(const id of ['camera-stop','camera-teleop','calibration-stop'])
-  document.getElementById(id).addEventListener('click',()=>{plannedMission=null});
 document.getElementById('camera-stop').onclick=async()=>{
   clearLocalDrive();
   cameraHandoff=null;

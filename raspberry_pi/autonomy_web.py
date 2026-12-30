@@ -435,6 +435,7 @@ class RoverControl:
                     'work_points_rulebook': zone_tour_points_rulebook(cfg),
                     'dig': cfg['dig_mission'],
                     'practice': cfg['corridor_practice'],
+                    'camera_mount': cfg['assumed_samples'].get('camera_extrinsics') if cfg['calibration_confirmed'] else None,
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -514,6 +515,9 @@ class RoverControl:
                     raise ValueError('Stop the mission before clearing the saved map')
                 self.map_path.unlink(missing_ok=True)
                 self.camera_setup = self._camera_setup()
+                return
+            if op == 'camera_one_picture':
+                self._one_picture(data)
                 return
             if op == 'camera_arena':
                 if (self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested or self.camera_nav
@@ -1169,6 +1173,44 @@ class RoverControl:
             motion = self.calibration.motion
             motion.pushed, motion.anchored = False, True    # it moves only when the motors have power
             motion.restart()
+
+    def _one_picture(self, data):
+        """Camera setup from a still view of a tag and tape measurements. Nothing moves."""
+        if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested or self.camera_nav:
+            raise ValueError('Stop and disarm first')
+        from apriltag_localizer import AprilTagDecoder
+        from camera_autocal import save_result
+        from competition_arena import apply_tag_survey
+        from config import load_config
+        from one_picture import FRAMES, solve
+        cfg = apply_tag_survey(dict(load_config(self.config_path), **self.ports), data.get('arena_survey'))
+        if not cfg['lidar_odometry']:
+            raise ValueError('The one-picture setup needs LiDAR position tracking')
+        camera = self._open_preview()
+        if camera is None:
+            raise ValueError(f'The webcam did not open: {self.preview_error or "camera is not set to USB"}')
+        tags = {tag['id']: tag for tag in cfg['assumed_samples']['tag_map']}
+        decoder, seen, last, end = AprilTagDecoder(tags), [], None, time.monotonic() + 3.
+        while len(seen) < FRAMES and time.monotonic() < end:
+            frame = camera.get()
+            if frame is None or frame[0] == last:
+                time.sleep(.01)
+                continue
+            last = frame[0]
+            found = decoder.detect(frame[1])
+            if len(found) > 1:
+                raise ValueError('Both tags are in the picture. Leave only the one straight ahead of the camera')
+            seen += found.items()
+        if len(seen) < FRAMES or len({tag_id for tag_id, _ in seen}) != 1:
+            raise ValueError('No steady view of a tag. Put one straight in front of the camera, 1 to 1.5 m away')
+        result = solve([corner for _, corner in seen], cfg['assumed_samples']['tag_size_m'],
+                       data.get('tag_height_m') if type(data.get('tag_height_m')) in (int, float) else tags[seen[0][0]]['z_m'],
+                       data.get('measured') or {})
+        if self.calibration and not self.calibration.done.is_set():
+            self.calibration.close()
+        self.calibration = None
+        save_result(self.config_path, cfg, result)
+        self.camera_setup = self._camera_setup()
 
     def _calibration_status(self, now):
         if self.calibration is None or self.calibration.done.is_set() and not self.calibration.result:
