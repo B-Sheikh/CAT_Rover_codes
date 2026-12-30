@@ -1,7 +1,7 @@
 """USB reader owns timestamps. No reconnect or simulated fallback on failure."""
 import threading
 import time
-from protocol import parse_telemetry, command, frame, keyboard_command
+from protocol import parse_telemetry, command, frame, keyboard_command, pan_servo_command
 
 
 class SerialLink:
@@ -54,6 +54,11 @@ class SerialLink:
     def close(self):
         try:
             if self.latest:
+                if self.latest.controller_role == 2 and self.latest.mode in (2, 3):
+                    try:
+                        self.send_pan_servo(self.latest, 0)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
                 if self.latest.mode == 3:
                     self.send_keyboard(self.latest)
                     self.request_mode(self.latest, 0)
@@ -77,6 +82,12 @@ class SerialLink:
         data = keyboard_command(pkt, self.seq, left, right, boom, bucket, implements)
         if self.ser.write(data) != len(data):
             raise RuntimeError('Incomplete keyboard write')
+
+    def send_pan_servo(self, pkt, pulse_us=0):
+        self.seq = (self.seq + 1) & 0xffffffff
+        data = pan_servo_command(pkt, self.seq, pulse_us)
+        if self.ser.write(data) != len(data):
+            raise RuntimeError('Incomplete pan servo write')
 
 
 def controller_link(config, *, single_factory=SerialLink):

@@ -5,6 +5,7 @@ Local-network prompt suppression applies only to the temporary browser profile.
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'raspberry_pi'))
+from dataclasses import replace
 import json, subprocess, tempfile, threading, time
 from urllib.request import urlopen, Request
 import websocket
@@ -31,12 +32,14 @@ class Link:
         self.aux_events.append((boom,bucket,implements))
         self.aux_armed=implements
 
-control=KeyboardControl(effort=64, boom_effort=32, bucket_effort=70);link=Link();done=threading.Event()
+control=KeyboardControl(effort=64, boom_effort=32, bucket_effort=70,
+                        turn_effort=32, arc_steering=True);link=Link();done=threading.Event()
 class BrowserWorker(FakeWorker):
     def get(self):
         result=super().get()
         result.update(computed=time.monotonic(),scan_received=time.monotonic())
         return result
+show_wheel_diagnostics=[True]
 config_folder=tempfile.TemporaryDirectory()
 config_path=Path(config_folder.name)/'config.json'
 cfg=json.loads((Path(__file__).resolve().parents[1]/'raspberry_pi/config.example.json').read_text())
@@ -48,19 +51,30 @@ base=f'http://127.0.0.1:{server.server.server_port}'
 def loop():
     while not done.is_set():
         now=time.monotonic()
-        pkt=Telemetry(int(now*1000)&0xffffffff,link.epoch,link.mode,0,(0,)*4,(0,)*4,now,True,link.aux_armed,link.limits)
+        wheel_readback=(10,-20,30,-40) if show_wheel_diagnostics[0] else (0,0,0,0)
+        enables=5 if show_wheel_diagnostics[0] else 0
+        pkt=replace(Telemetry(int(now*1000)&0xffffffff,link.epoch,link.mode,0,(0,)*4,(0,)*4,now,True,link.aux_armed,link.limits),
+                    wheel_output_pwm=wheel_readback,front_enable_bits=enables)
         server.publish(supervisor.tick(link,pkt,now))
         done.wait(.02)
 thread=threading.Thread(target=loop);thread.start()
 with tempfile.TemporaryDirectory() as profile:
-    browser=subprocess.Popen([('/usr/lib/chromium/chromium' if Path('/usr/lib/chromium/chromium').exists() else 'chromium'),'--headless','--disable-background-networking','--single-process','--no-zygote','--no-sandbox','--disable-gpu','--disable-dev-shm-usage','--disable-extensions','--no-first-run','--no-proxy-server','--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionCheck','--remote-debugging-port=0','--remote-allow-origins=*','--user-data-dir='+profile,'--log-net-log='+profile+'/netlog.json',base],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    browser=subprocess.Popen(['chromium','--headless=new','--no-first-run','--disable-gpu','--no-proxy-server',
+        '--disable-extensions','--password-store=basic','--disable-features=LocalNetworkAccessChecks,LocalNetworkAccessPermissionCheck',
+        '--remote-debugging-port=0','--remote-allow-origins=*','--user-data-dir='+profile,base],
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     try:
         path=Path(profile)/'DevToolsActivePort'
         for _ in range(100):
             if path.exists():break
             time.sleep(.05)
         port=path.read_text().splitlines()[0]
-        with urlopen(Request(f'http://localhost:{port}/json/new?{base}',method='PUT')) as res:tab=json.load(res)
+        for _ in range(400):
+            with urlopen(f'http://127.0.0.1:{port}/json/list') as res:
+                tab=next((t for t in json.load(res) if t['type']=='page' and t['title'].startswith('CAT Rover')),None)
+            if tab:break
+            time.sleep(.05)
+        else:raise AssertionError('Chromium never opened the dashboard')
         ws=websocket.create_connection(tab['webSocketDebuggerUrl'],timeout=15)
         serial=0
         def call(method,**params):
@@ -87,6 +101,8 @@ with tempfile.TemporaryDirectory() as profile:
             raise AssertionError(desc+' | URL='+str(js('location.href'))+' | '+str(server.status)+' | '+str(js('document.body.innerText')))
         wait(lambda:call('Page.getFrameTree')['frameTree']['frame'].get('url','').startswith(base),'Navigation ready',timeout=30)
         wait(lambda:js('typeof stamp!=="undefined"&&stamp!==null'),'Page JS initialized',timeout=30)
+        wait(lambda:js('document.getElementById("wheel-output-status").textContent.includes("10 / -20 / 30 / -40") && !document.getElementById("wheel-output-status").textContent.includes("OLD WHEEL")'),'Front wheel diagnostics')
+        show_wheel_diagnostics[0]=False
         js('document.getElementById("arm").click()')
         wait(lambda:control.ready,'Armed')
         def key(k,down):
@@ -96,16 +112,24 @@ with tempfile.TemporaryDirectory() as profile:
         time.sleep(.65)
         assert link.events[-1]==(64,64), 'Held W must not depend on key repeat'
         key('d',True)
-        wait(lambda:link.events[-1]==(64,0),'W+D')
+        wait(lambda:link.events[-1]==(64,32),'W+D')
         key('d',False)
         wait(lambda:link.events[-1]==(64,64),'Release D')
         key('w',False)
         wait(lambda:link.events[-1]==(0,0),'Release W')
+        key('s',True)
+        wait(lambda:link.events[-1]==(-64,-64),'S reverse')
+        key('s',False)
+        wait(lambda:link.events[-1]==(0,0),'Release S')
         key('a',True)
-        wait(lambda:link.events[-1]==(-64,64),'A pivot')
+        wait(lambda:link.events[-1]==(32,64),'A arc')
+        key('a',False)
+        wait(lambda:link.events[-1]==(0,0),'Release A')
+        key('d',True)
+        wait(lambda:link.events[-1]==(64,32),'D arc')
         call('Input.dispatchKeyEvent',type='keyDown',key=' ',code='Space',windowsVirtualKeyCode=32)
         wait(lambda:not control.armed,'Space stop')
-        key('a',False)
+        key('d',False)
         js('document.getElementById("arm").click()')
         wait(lambda:control.ready,'Re-arm')
         key('i',True)

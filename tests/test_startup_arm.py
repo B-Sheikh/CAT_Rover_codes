@@ -51,17 +51,17 @@ class StartupArmTests(unittest.TestCase):
         self.send('arm');self.send('state','wj')
         s=self.tick(10.35)
         self.assertFalse(s['startup_armed'])
-        self.assertEqual(self.link.events[-1],('K',255,255,0,255,True))
+        self.assertEqual(self.link.events[-1],('K',200,200,0,255,True))
 
     def test_browser_loss_stops_outputs_then_restores_neutral_readiness(self):
         self.ready();self.send('arm');self.send('state','j')
         self.tick(10.2)
-        s=self.tick(10.5)
+        s=self.tick(10.7)
         self.assertFalse(s['armed'])
         self.assertTrue(self.control.startup_pending)
-        self.tick(10.55,mode=0,ack=False,fault=2)
-        self.tick(10.6,ack=False);self.tick(10.65,ack=False)
-        s=self.tick(10.7)
+        self.tick(10.75,mode=0,ack=False,fault=2)
+        self.tick(10.8,ack=False);self.tick(10.85,ack=False)
+        s=self.tick(10.9)
         self.assertTrue(s['startup_armed'] and s['implements_ready'])
         self.assertEqual(self.link.events[-1],('K',0,0,0,0,True))
 

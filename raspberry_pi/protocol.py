@@ -41,7 +41,11 @@ class Telemetry:
     bucket_output_pwm: int | None = None
     controller_role: int = 0 # 0 legacy single board, 1 wheels, 2 excavator
     wheel_output_pwm: tuple | None = None # FL, RL, FR, RR peripheral settings
-    front_enable_bits: int | None = None # FL R/L bits 0/1, FR R/L bits 2/3
+    front_enable_bits: int | None = None # 5: fronts on a Cytron PWM/DIR board (MDD10A); 0/3/12/15: old BTS7960 firmware
+    imu_yaw_rate_radps: float | None = None
+    imu_valid: bool = False
+    imu_age_ms: int | None = None
+    pan_servo_pulse_us: int | None = None
 
 
 def signed_pwm(value):
@@ -54,7 +58,7 @@ def signed_pwm(value):
 
 def parse_telemetry(raw, now):
     p = unframe(raw)
-    if len(p) not in (13, 16, 18, 19, 24) or p[0] != 'T':
+    if len(p) not in (13, 16, 18, 19, 22, 23, 24) or p[0] != 'T':
         raise ValueError('Unexpected telemetry format')
     n = [uint(s) for s in p[1:16]]
     if n[2] not in (0, 1, 2, 3) or n[3] > 31 or any(v > 2100 for v in n[8:12]):
@@ -74,7 +78,21 @@ def parse_telemetry(raw, now):
     enables = uint(p[23]) if len(p)==24 else None
     if enables is not None and enables > 15:
         raise ValueError('Invalid front enable bits')
-    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs, role, wheels, enables)
+    imu_rate=None;imu_valid=False;imu_age=None;pan_pulse=None
+    if len(p) in (22, 23):
+        if role!=2:
+            raise ValueError('This IMU telemetry extension is assigned to controller role 2')
+        milli=int(p[19])
+        valid=uint(p[20]);imu_age=uint(p[21])
+        if not -100000<=milli<=100000 or valid>1 or imu_age>65535:
+            raise ValueError('Invalid IMU telemetry')
+        imu_rate=milli/1000.;imu_valid=bool(valid)
+        if len(p)==23:
+            pan_pulse=uint(p[22])
+            if pan_pulse!=0 and not 400<=pan_pulse<=2600:
+                raise ValueError('Pan servo pulse out of bounds')
+    return Telemetry(*n[:4], tuple(n[4:8]), tuple(n[8:12]), now, *aux, *outputs,
+                     role, wheels, enables, imu_rate, imu_valid, imu_age, pan_pulse)
 
 
 def delta32(new, old):
@@ -102,3 +120,10 @@ def keyboard_command(packet, seq, left=0, right=0, boom=0, bucket=0, implements=
     if implements:
         payload += f',{boom},{bucket},1'
     return frame(payload)
+
+
+def pan_servo_command(packet, seq, pulse_us=0):
+    """Command the role-2 camera pan servo pulse width in microseconds (0 = disable)."""
+    if type(pulse_us) is not int or (pulse_us != 0 and not 400 <= pulse_us <= 2600):
+        raise ValueError('Pan servo pulse must be 0 or 400..2600 us')
+    return frame(f'P,{packet.epoch},{seq & 0xffffffff},{packet.ms},{pulse_us}')

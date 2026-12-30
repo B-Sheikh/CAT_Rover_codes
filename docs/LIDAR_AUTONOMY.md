@@ -27,6 +27,8 @@ Edit `raspberry_pi/config.json`:
 - Set `controller_port` and `lidar_port` to the two distinct USB by-id paths.
   This adapter supports the existing RPLIDAR standard-scan interface; set
   `lidar_baud` to the baud rate of your scanner.
+  Verify both links resolve to different devices (`readlink -f`); mapping now
+  refuses to open the scanner when its path aliases either ESP32 port.
 - Verify `lidar_angle_sign`, `lidar_yaw_deg` and scanner mounting offsets.
   The robot frame is **+X toward the working keyboard W direction**, +Y left,
   positive yaw counterclockwise. If the scanner is still aligned with the old

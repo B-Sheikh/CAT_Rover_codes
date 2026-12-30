@@ -8,11 +8,14 @@ from test_firmware import STUB
 
 ROOT=Path(__file__).resolve().parents[1]
 STUB=STUB.replace('#define CONFIG_IDF_TARGET_ESP32S3 1','#define CONFIG_IDF_TARGET_ESP32 1')
-# Track pin ownership and enforce zero PWM before either bucket DIR changes.
+STUB=STUB.replace('#define INPUT 0','#define INPUT 0\n#define INPUT_PULLUP 2')
+STUB=STUB.replace('#pragma once','#pragma once\n#include <initializer_list>\n#include <utility>',1) if '#pragma once' in STUB else '#include <initializer_list>\n#include <utility>\n'+STUB
+# Track pin ownership and enforce zero PWM before any wheel or boom DIR changes.
 STUB=STUB.replace('int levels[64]={}', 'bool touched[64]={};int levels[64]={}')
 a=STUB.index('void digitalWrite(');b=STUB.index('void attachInterrupt',a)
 STUB=STUB[:a]+'''void digitalWrite(int p,int v){touched[p]=true;
- if((p==26 || p==32) && levels[p]!=v && attached[25])assert(duties[25]==0 && duties[27]==0);
+ for(auto& pair:{std::pair<int,int>{14,13},{19,18},{22,21},{27,26}})
+  if(p==pair.first && levels[p]!=v && attached[pair.second])assert(duties[pair.second]==0);
  levels[p]=v;if(!v)lowWrites[p]++;}
 void pinMode(int p,int){touched[p]=true;}
 '''+STUB[b:]
@@ -32,37 +35,47 @@ void drive(int l=0,int r=0,int boom=0,int bucket=0,bool aux=false){
  (unsigned long)epoch,(unsigned long)++sequence,(unsigned long)millis(),l,r,boom,bucket,aux);frame(body);
 }
 void enter(){char body[120];snprintf(body,sizeof(body),"R,%lu,%lu,%lu,3",(unsigned long)epoch,(unsigned long)++sequence,(unsigned long)millis());char line[130];snprintf(line,sizeof(line),"%s*%04X\n",body,crc16(body));fakeUsbInput=line;fakeUsbIndex=0;loop();fakeUsbInput=nullptr;assert(mode==3);drive();}
-void advance(){fakeNow+=20;control(fakeNow);}
+void advance(){
+ fakeNow+=20;control(fakeNow);
+#if ROVER_ROLE==2
+ assert(!(duties[BUCKET_RPWM] && duties[BUCKET_LPWM])); // never drive both BTS7960 legs
+ assert(levels[BUCKET_EN]==(duties[BUCKET_RPWM] || duties[BUCKET_LPWM]));
+#endif
+}
+#if ROVER_ROLE==2
+int bucket(){return duties[BUCKET_RPWM]-duties[BUCKET_LPWM];}
+#else
+int bucket(){return 0;}
+#endif
 void zeros(){for(int p=0;p<64;p++)assert(duties[p]==0);}
 int main(){
- setup();assert(outputsReady);zeros();assert(interrupts==(ENCODERS_ENABLED?4:0));
+ setup();assert(outputsReady);zeros();assert(interrupts==(ENCODER_CAPTURE_ENABLED?4:0));
  for(int p=0;p<64;p++)if(touched[p]){
   bool allowed=p==IBUS_RX;for(uint8_t q:OUTPUT_PINS)allowed|=p==q;
-  if(ENCODERS_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
+  if(ENCODER_CAPTURE_ENABLED)for(uint8_t i=0;i<4;i++)allowed|=p==ENC_A[i] || p==ENC_B[i];
   assert(allowed); // catches wheel pins accidentally driven by excavator stop/setup
  }
- if(ENCODERS_ENABLED){
+ if(ENCODER_CAPTURE_ENABLED){
   for(uint8_t i=0;i<4;i++){levels[ENC_A[i]]=1;levels[ENC_B[i]]=1;countWheel(i);assert(ticks[i]==1);}
  }
  enter();
  if(DRIVE_ENABLED){
-  assert(!EXCAVATION_ENABLED && FL_REN==FL_LEN && FR_REN==FR_LEN);
+  assert(!EXCAVATION_ENABLED);
   drive(0,0,10,10,true);assert(!keyboardAuxArmed && !keyboardAux[0]);
   for(int i=0;i<45;i++){drive(255,255);advance();}
-  assert(duties[FL_LPWM]==255 && duties[FR_LPWM]==255 && duties[RL_PWM]==255 && duties[RR_PWM]==255);
-  assert(levels[FL_REN] && levels[FR_REN]);
+  for(int p:{FL_PWM,FR_PWM,RL_PWM,RR_PWM})assert(duties[p]==255);
+  for(int p:{FL_DIR,FR_DIR,RL_DIR,RR_DIR})assert(levels[p]==LOW); // W
   drive(-255,-255);advance();zeros();
   for(int i=0;i<45;i++){drive(-255,-255);advance();}
-  assert(duties[FL_RPWM]==255 && duties[FR_RPWM]==255);
+  for(int p:{FL_PWM,FR_PWM,RL_PWM,RR_PWM})assert(duties[p]==255);
+  for(int p:{FL_DIR,FR_DIR,RL_DIR,RR_DIR})assert(levels[p]==HIGH); // S
   // Hold every direction well past the ramp and reversal interval.
   for(int turn=-1;turn<=1;turn+=2){
    for(int i=0;i<150;i++){drive(turn*255,-turn*255);advance();arbitrate(fakeNow);}
    assert(mode==3 && fault==0);
-   assert(duties[FL_RPWM]==(turn<0?255:0));
-   assert(duties[FL_LPWM]==(turn<0?0:255));
-   assert(duties[FR_RPWM]==(turn>0?255:0));
-   assert(duties[FR_LPWM]==(turn>0?0:255));
-   assert(levels[FL_REN] && levels[FR_REN]);
+   for(int p:{FL_PWM,FR_PWM,RL_PWM,RR_PWM})assert(duties[p]==255);
+   assert(levels[FL_DIR]==(turn<0) && levels[RL_DIR]==(turn<0));
+   assert(levels[FR_DIR]==(turn>0) && levels[RR_DIR]==(turn>0));
   }
   for(int i=0;i<60;i++){drive(200,200);advance();}
   for(int turn=0;turn<2;turn++){
@@ -75,22 +88,42 @@ int main(){
    assert(abs(applied[2])==(turn?200:60));
   }
   drive();advance();zeros();
+ }else if(!EXCAVATION_ENABLED){
+  assert(!DRIVE_ENABLED);
+  auto old=lastSeq;drive(10,10);assert(lastSeq==old);
+  drive(0,0,255,255,true);assert(!keyboardAuxArmed);
+  drive(0,0,0,0,true);assert(!keyboardAuxArmed);
+  for(int i=0;i<25;i++){drive(0,0,255,255,true);advance();}
+  zeros();
  }else{
   assert(EXCAVATION_ENABLED);
   auto old=lastSeq;drive(10,10);assert(lastSeq==old);
   drive(0,0,255,255,true);assert(!keyboardAuxArmed); // nonneutral arm rejected
   drive(0,0,0,0,true);assert(keyboardAuxArmed);
   for(int i=0;i<25;i++){drive(0,0,255,255,true);advance();}
-  assert(duties[BOOM_PWM]==255 && duties[BUCKET_PWM]==255 && duties[BUCKET2_PWM]==255);
-  assert(levels[BUCKET_DIR]==LOW && levels[BUCKET2_DIR]==(BUCKET2_SIGN<0));
+  assert(duties[BOOM_PWM]==255 && bucket()==255*BUCKET_SIGN);
   drive(0,0,-255,-255,true);advance();zeros();
   for(int i=0;i<30;i++){drive(0,0,-255,-255,true);advance();}
-  assert(duties[BOOM_PWM]==255 && duties[BUCKET2_PWM]==255);
-  assert(levels[BUCKET_DIR]==HIGH && levels[BUCKET2_DIR]==(BUCKET2_SIGN>0));
+  assert(duties[BOOM_PWM]==255 && bucket()==-255*BUCKET_SIGN);
+  // Pan servo on role 2 accepts bounded P commands without moving boom/bucket
+  // or refreshing the drive watchdog, and reports pulse width in telemetry.
+  {
+   char pbody[80];
+   uint32_t savedCmd=lastCommand;
+   snprintf(pbody,sizeof(pbody),"P,%lu,%lu,%lu,499",(unsigned long)epoch,(unsigned long)1,(unsigned long)millis());
+   frame(pbody);assert(panServoPulseUs==0 && duties[PAN_SERVO_PIN]==0);
+   snprintf(pbody,sizeof(pbody),"P,%lu,%lu,%lu,1500",(unsigned long)epoch,(unsigned long)2,(unsigned long)millis());
+   frame(pbody);assert(panServoPulseUs==1500 && duties[PAN_SERVO_PIN]>0 && lastCommand==savedCmd);
+   telemetry(fakeNow);fakeNow+=101;telemetry(fakeNow);
+   assert(strstr(tx,",1500*"));
+  }
   drive();advance();zeros();assert(!keyboardAuxArmed);
  }
  fakeNow+=301;arbitrate(fakeNow);assert(mode==0);zeros();
- telemetry(fakeNow);char suffix[12];snprintf(suffix,sizeof(suffix),",%u*",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
+ if(PAN_SERVO_ENABLED)assert(panServoPulseUs==0);
+ telemetry(fakeNow);
+ if(DRIVE_ENABLED)assert(strstr(tx,",1,0,0,0,0,5*")); // role, four stopped wheels, Cytron front marker
+ char suffix[12];snprintf(suffix,sizeof(suffix),",%u,",CONTROLLER_ROLE);if(!DRIVE_ENABLED)assert(strstr(tx,suffix));
  // Decode an actual checksum-protected six-channel iBUS frame.
  fakeIbus[0]=0x20;fakeIbus[1]=0x40;
  uint16_t transmitted[14];for(int i=0;i<14;i++)transmitted[i]=1500;
@@ -105,11 +138,13 @@ int main(){
  channels[2]=1500;arbitrate(fakeNow);assert(mode==1);
  if(DRIVE_ENABLED)channels[1]=2000;else channels[4]=channels[5]=2000;
  for(int i=0;i<40;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
- if(DRIVE_ENABLED)assert(duties[RL_PWM]==RADIO_MAX_PWM);else assert(duties[BUCKET2_PWM]==255);
+ if(DRIVE_ENABLED)assert(duties[RL_PWM]==RADIO_MAX_PWM);
+ else if(EXCAVATION_ENABLED)assert(abs(bucket())==255);
+ else zeros();
  if(EXCAVATION_ENABLED){
   // Radio permits a full 3.3-second bucket movement with fresh frames.
   for(int i=0;i<170;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
-  assert(duties[BOOM_PWM]==255 && duties[BUCKET_PWM]==255 && !auxBlocked[1]);
+  assert(duties[BOOM_PWM]==255 && abs(bucket())==255 && !auxBlocked[1]);
   for(int i=0;i<EXCAVATION_MAX_RUN_MS/20+1;i++){for(int j=0;j<6;j++)channelSeen[j]=micros();arbitrate(fakeNow);advance();}
   assert(auxBlocked[0] && auxBlocked[1]);zeros();
   channels[4]=channels[5]=1500;advance();assert(!auxBlocked[0] && !auxBlocked[1]);
@@ -132,14 +167,16 @@ int main(){
 @unittest.skipUnless(shutil.which('g++'),'g++ required')
 class DualFirmwareTests(unittest.TestCase):
  def test_both_roles_pin_ownership_routing_and_stops(self):
-  for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,-1,False)):
+  for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,1,True),(2,-1,True)):
    with self.subTest(role=role,sign=sign,encoders=enc),tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp);(folder/'driver').mkdir();(folder/'Arduino.h').write_text(STUB)
+    (folder/'Wire.h').write_text('''#pragma once\n#include <stdint.h>\nclass TwoWire { public: void begin(int,int){} void setClock(int){} void setTimeOut(int){} void beginTransmission(uint8_t){} void write(uint8_t){} int endTransmission(bool=true){return 1;} int requestFrom(uint8_t,uint8_t){return 0;} int read(){return 0;} };\nstatic TwoWire Wire;\n''')
     for name in ('esp_task_wdt.h','esp_arduino_version.h','driver/gpio.h','driver/uart.h'):
      (folder/name).write_text('#include <Arduino.h>\n')
     for name in ('Controller.h','DualConfig.h'):
-     content=(ROOT/'esp32/dual_controller'/name).read_text().replace('BUCKET2_SIGN=1;',f'BUCKET2_SIGN={sign};')
-     if enc:content=content.replace('ENCODERS_ENABLED=false','ENCODERS_ENABLED=true')
+     content=(ROOT/'esp32/dual_controller'/name).read_text().replace('BUCKET_SIGN=1;',f'BUCKET_SIGN={sign};')
+     content=content.replace('ENCODERS_ENABLED=true',f'ENCODERS_ENABLED={str(enc).lower()}')
+     if not enc:content=content.replace('MANUAL_ONLY=false','MANUAL_ONLY=true')
      (folder/name).write_text(content)
     (folder/'test.cpp').write_text(f'#define ROVER_ROLE {role}\n'+HARNESS)
     result=subprocess.run(['g++','-std=c++17','-I',tmp,str(folder/'test.cpp'),'-o',str(folder/'check')],capture_output=True,text=True)

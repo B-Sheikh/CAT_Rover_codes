@@ -151,7 +151,23 @@ class FootprintGrid(Grid):
     def inflate(self):
         self.allowed = self.allowed_for_masks(self.offsets([self.pose[2]]))
 
-    def plan(self, pose, goal):
+    ROOMY_M = .08
+
+    def plan_roomy(self, pose, goal, budget_s=.09):
+        """Complete route with extra clearance, or [] when there is none.
+
+        A route at the exact minimum clearance makes the live collision check
+        flip between clear and blocked, so the rover crawls past the obstacle."""
+        cfg, masks = self.cfg, self.masks
+        self.cfg = dict(cfg, margin_m=cfg['margin_m'] + self.ROOMY_M)
+        self.masks = self.__dict__.setdefault('roomy_masks', {})
+        try:
+            path = self.plan(pose, goal, budget_s)
+        finally:
+            self.cfg, self.masks = cfg, masks
+        return path if getattr(self, 'plan_reason', '') in ('DIRECT_ROUTE', 'ROUTE_READY') else []
+
+    def plan(self, pose, goal, budget_s=.12):
         self.plan_reason='SEARCHING'
         start,finish = self.cell(*pose[:2]),self.cell(*goal)
         if not self.inside(finish):
@@ -206,6 +222,7 @@ class FootprintGrid(Grid):
                                for i in range(steps+1)):
                 self.plan_reason='DIRECT_ROUTE'
                 return [tuple(pose[:2]),tuple(goal)]
+        turn_penalty=float(self.cfg.get('navigation_turn_penalty',.15))
         nearest=round(pose[2]/(math.pi/4))%8
         roots=[]
         for heading in (nearest,(nearest-1)%8,(nearest+1)%8):
@@ -214,11 +231,11 @@ class FootprintGrid(Grid):
             delta=wrap(heading*math.pi/4-pose[2])
             steps=max(1,math.ceil(abs(delta)/math.radians(5)))
             if all(self.pose_clear((pose[0],pose[1],pose[2]+delta*i/steps)) for i in range(steps+1)):
-                roots.append(((*start,heading),abs(delta)/(math.pi/4)*.15))
+                roots.append(((*start,heading),abs(delta)/(math.pi/4)*turn_penalty))
         if not roots:
             return straight_prefix('NO_SAFE_START_HEADING')
         root=roots[0][0]
-        deadline=time.monotonic()+.12
+        deadline=time.monotonic()+budget_s
         pad=math.ceil(1./self.res)
         near=(max(0,min(start[0],finish[0])-pad),max(0,min(start[1],finish[1])-pad),
               min(self.n,max(start[0],finish[0])+pad+1),min(self.n,max(start[1],finish[1])+pad+1))
@@ -280,7 +297,7 @@ class FootprintGrid(Grid):
                     if clear(nx,ny,h) and (not dx or not dy or clear(nx,y,h) and clear(x,ny,h)):
                         neighbors.append(((nx,ny,h),1.15*math.hypot(dx,dy)*self.res))
                 for turn in (-1,1):
-                    if clear(x,y,h,turn):neighbors.append(((x,y,(h+turn)%8),.15))
+                    if clear(x,y,h,turn):neighbors.append(((x,y,(h+turn)%8),turn_penalty))
                 for nxt,increment in neighbors:
                     nc=cost+increment
                     if nc<costs.get(nxt,math.inf):

@@ -1,0 +1,323 @@
+"""AprilTag, LiDAR and encoder/gyro fused navigation for the shared dashboard."""
+from collections import deque
+import math
+import threading
+import time
+
+from apriltag_localizer import AprilTagLocalizer
+from clock_sync import ClockOffset
+from competition_navigation import CompetitionNavigator
+from ekf_localization import EncoderGyroEKF
+from localization_manager import LocalizationManager
+from protocol import delta32
+from static_map import LidarDriftCorrector
+
+
+class CameraNavigation:
+    """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
+    def __init__(self, cfg):
+        from camera_capture import NewestCamera, load_calibration
+        from lidar import Lidar
+        from arena_frame import rulebook_to_internal
+
+        self.motion = None
+        if cfg.get('lidar_odometry'):
+            from lidar_wheels import LidarWheels, lidar_motion_config
+            cfg = lidar_motion_config(cfg)
+            self.motion = LidarWheels(cfg)
+        self.cfg = cfg
+        samples = cfg['assumed_samples']
+        calibration_path = samples['camera_calibration_path']
+        calibration=load_calibration(calibration_path,
+            (samples['webcam_width_px'], samples['webcam_height_px']))
+        calibration['arena_height_m']=cfg['arena_height_m']
+        self.pan_servo = None
+        self.pan_status = None
+        self.pan_target_pulse_us = 0
+        self.tag_positions_internal = [
+            rulebook_to_internal(tag['x_rulebook'], tag['y_rulebook'], cfg['arena_height_m'])
+            for tag in samples['tag_map']
+        ]
+        if samples['camera_mount'] == 'pan_servo' and samples.get('pan_servo_enabled'):
+            from pan_servo import PanServoController, resolve_pan_extrinsics
+            extrinsics = resolve_pan_extrinsics(samples)
+            self.pan_servo = PanServoController(cfg, extrinsics=extrinsics)
+            self.pan_target_pulse_us = self.pan_servo.target_pulse_us
+        else:
+            extrinsics = samples['camera_extrinsics']
+        self.tagger = AprilTagLocalizer(
+            calibration,
+            samples['tag_size_m'], samples['tag_map'], samples['camera_mount'],
+            extrinsics, max_range_m=samples['tag_max_range_m'])
+        self.navigator = CompetitionNavigator(cfg)
+        # A nose-down LiDAR sweeps bare ground, which has no fixed landmarks.
+        self.drift = LidarDriftCorrector(cfg) if cfg['lidar_mode'] == 'level' else None
+        self.lidar = Lidar(cfg)
+        try:
+            self.camera = NewestCamera(device=cfg['camera_device'],
+                width=samples['webcam_width_px'], height=samples['webcam_height_px'],
+                fps=samples['webcam_fps'], calibration_path=calibration_path,
+                autofocus=False, exposure=samples['camera_exposure'],
+                latency_s=samples['camera_latency_s'])
+        except Exception:
+            self.lidar.close()
+            raise
+        self.tags = []
+        self.tag_error = ''
+        self.last_detection_preset = None
+        self.tag_lock = threading.Lock()
+        self.done = threading.Event()
+        self.tag_thread = threading.Thread(target=self._detect_tags, daemon=True)
+        self.tag_thread.start()
+        self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
+            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'],
+            gyro_weight=.95, process_noise=(.002, .002, 5e-6, 1e-8))
+        zone = cfg['arena_zones_rulebook']['start']
+        _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
+        _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
+        self.localization = LocalizationManager(self.ekf,
+            start_zone=(zone['x_min'], zone['x_max'], min(ya, yb), max(ya, yb)))
+        self.clock_offset = ClockOffset()
+        self.previous_counts = None
+        self.previous_esp_ms = None
+        self.unwrapped_ms = None
+        self.gyro_samples = []
+        self.gyro_sign = samples.get('imu_yaw_sign', 1)
+        self.measured_motion = (0., 0.)
+        self.stationary = False
+        self.scan = None
+        self.motion_window = deque()
+        self.wheel_metres_per_count = tuple(
+            sign * math.pi * diameter / counts
+            for sign, diameter, counts in zip(cfg['encoder_sign'], cfg['wheel_diameter_m'], cfg['counts_per_rev'])
+        )
+        self.last_stamp = None
+        self.queued_frame = None
+        self.waiting_tags = deque(maxlen=30)
+        self.last_detection = None
+        self.slip_limit = samples['slip_threshold_m']
+        self.started_at=time.monotonic()
+        self.state = 'WAIT_TAG_LOCK'
+        self.closed = False
+        self.camera_detached = False
+
+    def _detect_tags(self):
+        last_stamp = None
+        while not self.done.is_set():
+            frame = self.camera.get()
+            if frame is None or frame[0] == last_stamp:
+                self.done.wait(.01)
+                continue
+            preset = None
+            if self.pan_servo is not None:
+                preset, _ = self.pan_servo.active_view(frame[0])
+                if preset is None:
+                    self.done.wait(.01)
+                    continue
+            last_stamp = frame[0]
+            try:
+                result = self.tagger.detect(frame[1], frame[0], servo_position=preset)
+                with self.tag_lock:
+                    self.last_detection = frame[0]
+                    self.last_detection_preset = preset
+                    self.tags = result
+                    self.tag_error = ''
+            except Exception as exc:
+                with self.tag_lock:
+                    self.last_detection_preset = preset
+                    self.tags = []
+                    self.tag_error = str(exc)
+
+    def request_tag_validation(self, reason='checkpoint_validation'):
+        if self.pan_servo is not None:
+            self.pan_servo.request_validation(reason)
+
+    def visible_tag_ids(self, now):
+        with self.tag_lock:
+            if self.last_detection is None or not 0 <= now - self.last_detection <= .75:
+                return []
+            return sorted(tag['id'] for tag in self.tags)
+
+    def jpeg(self):
+        return self.camera.get_jpeg()
+
+    def observe(self, packet, now):
+        from lidar import scan_usable
+
+        frame = self.camera.get()
+        scan = self.lidar.get()
+        if frame is None and now - self.started_at <= 5.:
+            return 'WAIT_CAMERA'
+        if self.camera.error:
+            raise RuntimeError(f'Camera capture failed: {self.camera.error}')
+        if frame is None or not 0 <= now - frame[0] <= .5:
+            raise RuntimeError('Camera frame is missing or stale')
+        # Open ground returns few or no points. Require a live scanner, not landmarks:
+        # position comes from tags/encoders and the LiDAR only looks for obstacles.
+        scan_live = (scan is not None and 0 <= now - scan.received <= self.cfg['lidar_max_age_s']
+                     if self.cfg['open_space_mode'] else scan_usable(scan, self.cfg, now))
+        if not scan_live:
+            if now - self.started_at <= 5. and not self.localization.locked:
+                return 'WAIT_LIDAR'
+            raise RuntimeError(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
+        if self.motion is not None:
+            # Role 2 is not needed: the LiDAR measures travel and turning.
+            packet = self.motion.update(packet, scan, now)
+            if packet is None:
+                if now - self.started_at > 30. and not self.localization.locked:
+                    raise RuntimeError(f'LiDAR cannot track position here: {self.motion.problem}. '
+                                       'It needs walls or large objects within its range')
+                return 'WAIT_SCAN_MATCH'
+        if (packet is None or not packet.imu_valid or packet.imu_yaw_rate_radps is None
+                or packet.imu_age_ms is None or packet.imu_age_ms > 50):
+            raise RuntimeError('Fresh role-2 MPU-6500 telemetry is required')
+        if not 0 <= now - packet.received <= (self.cfg['lidar_max_age_s'] if self.motion else .20):
+            raise RuntimeError('Wheel encoder telemetry is stale')
+
+        if self.ekf.stamp is None and now-self.started_at > 30.:
+            raise RuntimeError('Could not calibrate gyro bias while stationary')
+        if self.previous_esp_ms != packet.ms:
+            gyro = self.gyro_sign * packet.imu_yaw_rate_radps
+            if self.previous_esp_ms is None:
+                self.unwrapped_ms = packet.ms
+                deltas = (0, 0, 0, 0)
+                dt = 0.
+            else:
+                dt_ms = delta32(packet.ms, self.previous_esp_ms)
+                if not 0 < dt_ms <= (5000 if self.motion else 500):
+                    raise RuntimeError('Encoder telemetry clock gap exceeds 0.5 s')
+                self.unwrapped_ms += dt_ms
+                dt = dt_ms / 1000.
+                deltas = tuple(delta32(a, b) for a, b in zip(packet.counts, self.previous_counts))
+            self.clock_offset.observe_arrival(self.unwrapped_ms, packet.received)
+            stamp = min(packet.received, self.clock_offset.to_pi_time(self.unwrapped_ms))
+            if self.last_stamp is not None:
+                stamp = max(stamp, self.last_stamp + dt / 2)
+            self.previous_esp_ms, self.previous_counts = packet.ms, packet.counts
+
+            distances = [n * scale for n, scale in zip(deltas, self.wheel_metres_per_count)]
+            left, right = sum(distances[:2]) / 2, sum(distances[2:]) / 2
+            moving = max(abs(value) for value in distances) > .002
+            if self.ekf.stamp is None:
+                if packet.mode != 0 or moving:
+                    self.gyro_samples.clear()
+                else:
+                    self.gyro_samples.append(gyro)
+                if len(self.gyro_samples) < 20:
+                    return 'CALIBRATING_IMU'
+                self.ekf.calibrate_gyro_bias(self.gyro_samples, still=True)
+                self.gyro_samples.clear()
+            if dt:
+                self.measured_motion = ((left + right) / (2 * dt),
+                    (right - left) / (self.cfg['track_width_m'] * dt))
+            self.motion_window.append((stamp, moving or abs(gyro - self.ekf.state[3]) > .08))
+            while len(self.motion_window) > 1 and self.motion_window[1][0] <= stamp - .3:
+                self.motion_window.popleft()
+            self.stationary = (stamp - self.motion_window[0][0] >= .25
+                               and not any(motion for _, motion in self.motion_window))
+            # A LiDAR search can span several revolutions; the filter takes short steps.
+            start = self.ekf.stamp
+            steps = 1 if start is None else max(1, math.ceil((stamp - start) / .45))
+            for i in range(1, steps + 1):
+                self.ekf.predict_counts(stamp if i == steps else start + (stamp - start) * i / steps,
+                                        left / steps / self.ekf.wheel_m, right / steps / self.ekf.wheel_m,
+                                        gyro, slip_limit_m=self.slip_limit)
+            self.last_stamp = stamp
+
+        if self.ekf.stamp is None:
+            return 'CALIBRATING_IMU'
+        if self.ekf.slip_detected:
+            if self.pan_servo is not None and self.ekf.slip_m <= 3.0 * self.slip_limit:
+                self.pan_servo.trigger_relocalize('slip_detected', now)
+            else:
+                raise RuntimeError(f'Encoder/gyro slip estimate {self.ekf.slip_m:.3f} m exceeds configured limit')
+
+        if self.pan_servo is not None:
+            self.pan_status = self.pan_servo.update(
+                now,
+                pose=tuple(self.ekf.state[:3]) if self.localization.locked else None,
+                tags_internal=self.tag_positions_internal,
+                locked=self.localization.locked,
+                position_std=self.ekf.position_std,
+                measured_pulse_us=getattr(packet, 'pan_servo_pulse_us', None),
+                last_tag_at=self.localization.last_tag,
+            )
+            self.pan_target_pulse_us = self.pan_status['target_pulse_us']
+
+        with self.tag_lock:
+            detected, preset, observations, error = (
+                self.last_detection, self.last_detection_preset, list(self.tags), self.tag_error)
+        if error:
+            raise RuntimeError(f'AprilTag processing failed: {error}')
+        if detected is not None and detected != self.queued_frame:
+            self.queued_frame = detected
+            self.waiting_tags.append((detected, preset, observations))
+        # Motion samples can trail the camera, by up to a revolution with LiDAR
+        # motion. Hold each sighting until the pose history reaches it.
+        ready = None
+        while self.waiting_tags and self.waiting_tags[0][0] <= self.ekf.stamp:
+            ready = self.waiting_tags.popleft()
+        if ready is not None:
+            if len(ready) == 3:
+                detected, preset, observations = ready
+            else:
+                detected, observations = ready
+                preset = None
+            view_ok = (self.pan_servo is None
+                       or self.pan_servo.is_valid_observation(detected, preset))
+            if view_ok and 0 <= now - detected <= .5 and observations:
+                # Contradictory tag poses cannot establish a lock.
+                best = min(observations, key=lambda obs: obs['distance_m'])
+                agreed = all(math.dist(best['pose'][:2], obs['pose'][:2]) <= .35 for obs in observations)
+                accepted = False
+                if self.localization.locked and 'landmark' in best and agreed:
+                    # Two tags together also fix the heading; use every one seen.
+                    for observation in observations:
+                        accepted = bool(self.localization.observe_tag(observation)) or accepted
+                elif ((self.localization.locked or self.stationary)
+                        and all(math.dist(best['pose'][:2], obs['pose'][:2]) <= .20 for obs in observations)):
+                    accepted = bool(self.localization.observe_tag(best))
+                if accepted and self.pan_servo is not None:
+                    self.pan_servo.note_tag_accepted(
+                        detected, self.ekf.position_std, locked=self.localization.locked)
+        if self.pan_servo is not None and self.pan_status and self.pan_status['sweep_failed']:
+            raise RuntimeError(
+                f'Camera pan sweep failed to relocalize ({self.pan_status["reason"]})')
+        if not self.localization.locked:
+            if self.pan_servo is None and now - self.started_at > self.localization.lock_timeout:
+                raise RuntimeError('No stable AprilTag lock in the surveyed start area')
+            return 'WAIT_TAG_LOCK'
+        if self.pan_servo is not None and self.pan_status and self.pan_status['hold_rover']:
+            self.scan = scan
+            self.navigator.mapper.update(self.ekf, scan)
+            return 'RELOCALIZING_CAMERA'
+        if self.drift is not None:
+            self.drift.update(self.ekf, scan)
+        limit = self.cfg['camera_position_std_limit_m']
+        if self.ekf.position_std > limit:
+            if self.pan_servo is not None:
+                self.pan_servo.trigger_relocalize('high_uncertainty', now)
+                self.scan = scan
+                self.navigator.mapper.update(self.ekf, scan)
+                return 'RELOCALIZING_CAMERA'
+            raise RuntimeError(f'Fused pose uncertainty exceeded {limit:g} m')
+        self.scan = scan
+        self.navigator.mapper.update(self.ekf, scan)
+        return 'LOCALIZED_STOPPED'
+
+    def detach_camera(self):
+        """Keep the open camera for the operator view when this mission closes."""
+        self.camera_detached = True
+        return self.camera
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.done.set()
+        self.tag_thread.join(timeout=1.)
+        for device in (self.lidar,) if self.camera_detached else (self.lidar, self.camera):
+            try:
+                device.close()
+            except Exception:
+                pass

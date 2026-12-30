@@ -10,12 +10,15 @@ from urllib.parse import urlsplit, parse_qs
 
 
 class Dashboard:
-    def __init__(self, port=8080, *, page_name='dashboard.html', input_handler=None):
+    def __init__(self, port=8080, *, page_name='dashboard.html', input_handler=None, image_provider=None):
         self.commands=queue.Queue(maxsize=16)
         self.status={'state':'STARTING'}
         self.lock=threading.Lock()
+        self.image_provider=image_provider
         token=secrets.token_urlsafe(32)
-        page=Path(__file__).with_name(page_name).read_text(encoding='utf-8').replace('__TOKEN__',token)
+        server_id=secrets.token_hex(8)
+        page=(Path(__file__).with_name(page_name).read_text(encoding='utf-8')
+              .replace('__TOKEN__',token).replace('__SERVER_ID__',server_id))
         owner=self
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
@@ -33,7 +36,7 @@ class Dashboard:
                 if self.path=='/':self.reply(200,page.encode(),'text/html; charset=utf-8')
                 elif urlsplit(self.path).path=='/status':
                     with owner.lock:
-                        snapshot=dict(owner.status, server_time=time.monotonic())
+                        snapshot=dict(owner.status, server_time=time.monotonic(), server_id=server_id)
                     requested=parse_qs(urlsplit(self.path).query).get('map_version',[''])[0]
                     autonomy=snapshot.get('autonomy')
                     if requested and autonomy and requested==autonomy.get('map_version'):
@@ -41,6 +44,12 @@ class Dashboard:
                         snapshot['autonomy'].pop('map',None)
                     # Encoding a 240x240 display must not block control publication.
                     self.reply(200,json.dumps(snapshot).encode())
+                elif urlsplit(self.path).path=='/camera.jpg' and owner.image_provider is not None:
+                    if self.headers.get('X-Rover-Token')!=token:
+                        self.reply(403,b'{}');return
+                    image=owner.image_provider()
+                    if image is None:self.reply(503,b'{}')
+                    else:self.reply(200,image,'image/jpeg')
                 else:self.reply(404,b'{}')
             def do_POST(self):
                 # Token is unavailable to cross-origin pages; never enable CORS.
@@ -49,8 +58,12 @@ class Dashboard:
                 if self.path=='/input' and input_handler is not None:
                     try:
                         length=int(self.headers.get('Content-Length','0'))
-                        if not 0<length<=512:raise ValueError('Invalid input size')
-                        input_handler(json.loads(self.rfile.read(length)))
+                        if not 0 < length <= 4096:
+                            raise ValueError('Invalid input size')
+                        data = json.loads(self.rfile.read(length))
+                        if length > 512 and (not isinstance(data, dict) or data.get('op') not in ('camera_start', 'camera_calibrate')):
+                            raise ValueError('Invalid input size')
+                        input_handler(data)
                     except (ValueError,TypeError,KeyError) as exc:
                         self.reply(400,json.dumps({'error':str(exc)}).encode());return
                     self.reply(200,b'{}');return

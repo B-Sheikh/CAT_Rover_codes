@@ -3,8 +3,8 @@
 The new profile uses two **classic ESP32-WROOM-32 DevKit boards**:
 
 - **Wheel controller:** four wheel motors, eight encoder signals and radio input.
-- **Excavator controller:** boom and two bucket actuators, with separate PWM/DIR
-  per bucket channel. Both bucket channels allow 100% duty.
+- **Excavator controller:** boom (PWM/DIR) and one BTS7960 that drives both
+  bucket actuators together.
 
 Both boards connect to the Raspberry Pi over separate USB ports. The browser
 controls WASD on the wheel board and I/K/J/L on the excavator board. USB role
@@ -55,21 +55,53 @@ keyboard control. Motor-current protection, end limits and emergency power
 cutoff remain hardware responsibilities. Equal effort does not synchronize
 actuator positions.
 
-Wheel, boom and bucket defaults are 255/255 effort. `--effort`, `--boom-effort`
-and `--bucket-effort` accept lower values. Existing observed forward/steering
-corrections are preserved. Encoders remain disabled until measured calibration
-is completed; encoder-based AUTO remains locked. The Autonomous tab retains
-LiDAR-based USB PWM driving with the excavator neutral.
+### Start the wheel dashboard at boot
 
-The supplied [systemd template](scripts/cat-rover.service) uses config.dual.json
+The installed `cat-rover.service` runs `scripts/start_dashboard.sh`. The script
+prefers the configured CP2102 `/dev/serial/by-id/` name, falls back only when
+there is exactly one CP2102 adapter, and logs detected USB details. If no
+controller is present, it still starts the dashboard disarmed; the controller
+link retries in the background. Ambiguous adapters are not selected.
+
+Install or refresh the user service with:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp scripts/cat-rover.service ~/.config/systemd/user/cat-rover.service
+systemctl --user daemon-reload
+systemctl --user enable --now cat-rover.service
+```
+
+The Pi user manager must have linger enabled for this user service to start
+before login. Check startup and USB troubleshooting with:
+
+```bash
+loginctl show-user "$USER" -p Linger
+journalctl --user -u cat-rover.service -b
+ls -l /dev/serial/by-id/
+```
+
+Set `ROVER_WHEEL_USB_ID` in the unit when the controller adapter has a
+different by-id name. `ROVER_EFFORT` sets keyboard PWM (default 200); startup never
+auto-arms the motors.
+
+Wheels default to 200/255 effort, boom and bucket to 255/255. `--effort`, `--boom-effort`
+and `--bucket-effort` accept lower values. Existing observed forward/steering
+corrections are preserved. Wheel encoders and the MPU-6500 are captured by
+role 2. AUTO remains locked until wheel calibration is measured and confirmed.
+The Autonomous tab retains LiDAR-based navigation. The **Full autonomy** tab uses
+four surveyed AprilTags, wheel encoders, the IMU, and LiDAR to repeat excavation
+and unloading rounds. See the [full autonomy setup](docs/CAMERA_ENCODER_AUTONOMY.md).
+
+The supplied [systemd template](scripts/cat-rover.service) uses config.wheel-test.json
 and explicit browser arming. Installation and optional neutral auto-arming
 are described in the wiring guide. Only one program may own the USB ports.
 
 ## Verification and retained features
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q raspberry_pi tests
+.venv/bin/python scripts/run_tests.py
+.venv/bin/python -m compileall -q raspberry_pi tests scripts
 ```
 
 [Validation record](docs/VALIDATION.md), [radio setup](docs/FS_I6_TELEOP.md),
@@ -82,3 +114,7 @@ The previous single **ESP32-S3 N16R8** firmware is retained under
 [legacy startup instructions](docs/START_AND_TROUBLESHOOT.md). Build it only
 with `./scripts/build_firmware.sh legacy-s3`. Never flash that sketch onto a
 classic ESP32 or mix the two pin maps.
+
+## Open-ground AprilTag navigation
+
+See [docs/OPEN_SPACE_NAVIGATION.md](docs/OPEN_SPACE_NAVIGATION.md) for the 9 x 5 m virtual boundary, tag placement and `scripts/commission.py` measurements.
