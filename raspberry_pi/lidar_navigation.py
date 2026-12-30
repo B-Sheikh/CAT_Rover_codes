@@ -19,6 +19,15 @@ from protocol import delta32
 from static_map import StaticMap
 
 
+# Coasting it may have done since: metres ahead, radians turned.
+SEARCH = [(.08, 0.), (.16, 0.), (.08, .12), (.08, -.12), (0., .12), (0., -.12), (.16, .2), (.16, -.2), (.02, .3), (.02, -.3)]
+# Share of a revolution that must lie on known landmarks: below STRONG other headings are
+# tried as well, below WEAK the map is not used for this revolution.
+STRONG, WEAK = .85, .5
+# Places to look after losing track: metres it rolled ahead, radians it turned.
+ROLLED_ON = [(ahead, turn) for ahead in (.1, .2, .3, 0., -.1) for turn in (0., .15, -.15, .3, -.3)]
+
+
 class ScanTrackingError(RuntimeError):
     """A scan cannot establish a trusted pose; retain the last accepted reference."""
 
@@ -44,6 +53,8 @@ class LidarOdometry:
         self.reference_pose = self.pose
         self.match = None
         self.recovery_samples=[]
+        self.recovery_tries=0
+        self.tries=0                # revolutions missed in a row
         self.recovery_stamp=None
         self.landmarks = StaticMap()
 
@@ -60,7 +71,21 @@ class LidarOdometry:
         return replace(scan, points=tuple(zip(x.tolist(), y.tolist())), return_times=())
 
     def track_landmarks(self, scan, prediction):
-        """Pose against where each static landmark was first seen, or None if unsure."""
+        """Pose against where each static landmark was first seen, or None if unsure.
+
+        Turning faster or slower than predicted can settle on a slightly turned pose that
+        only part of the scan supports, and get worse every revolution. So when support is
+        weak, start from a few other headings too and keep what most returns agree on."""
+        best = self._landmark_fix(scan, prediction)
+        if best is None or best[1]['overlap'] < STRONG:
+            x, y, yaw = prediction
+            for turn in (.07, -.07, .14, -.14):
+                other = self._landmark_fix(scan, (x, y, wrap(yaw + turn)))
+                if other and (best is None or other[1]['overlap'] > best[1]['overlap'] + .05):
+                    best = other
+        return best if best and best[1]['overlap'] >= WEAK else None
+
+    def _landmark_fix(self, scan, prediction):
         spread = np.diag((.05**2, .05**2, .05**2))
         match = self.landmarks.match(scan.points, prediction, spread)
         if match is None:
@@ -83,6 +108,34 @@ class LidarOdometry:
         if tracked or not self.landmarks.overlaps(scan.points, pose):
             self.landmarks.add(scan.points, pose, stamp=scan.received)
 
+    def _relocate(self, scan):
+        """Find the stopped pose on the landmark map, near where tracking was lost.
+
+        The map outlives any single scan, so somebody standing next to the rover does
+        not matter. It may also have rolled on: a few more places are tried per scan."""
+        if self.recovery_samples:
+            guesses = [self.recovery_samples[-1][1]]
+        else:
+            x, y, yaw = self.pose
+            co, si = math.cos(yaw), math.sin(yaw)
+            places = [ROLLED_ON[(self.recovery_tries + i) % len(ROLLED_ON)] for i in range(3)]
+            self.recovery_tries += 3
+            guesses = [self.pose] + [(x + ahead*co, y + ahead*si, wrap(yaw + turn)) for ahead, turn in places]
+        best = None
+        for guess in guesses:
+            found = self.track_landmarks(scan, guess)
+            if found and found[1]['overlap'] >= .7 and (best is None or found[1]['overlap'] > best[1]['overlap']):
+                best = found
+        if best is None:
+            try:    # a map that is still too thin: compare with the last trusted scan
+                pose, match = register_scan(self.previous, scan, self.pose, self.pose)
+                if (match['rmse_m'] <= .025 and match['overlap'] >= .8 and math.dist(pose[:2], self.pose[:2]) <= .02
+                        and abs(wrap(pose[2]-self.pose[2])) <= math.radians(1)):
+                    best = pose, match
+            except ScanTrackingError:
+                pass
+        return best
+
     def recover_stopped(self,scan,now):
         """Require three fresh, stable matches to the retained trusted reference.
 
@@ -94,28 +147,73 @@ class LidarOdometry:
             return False
         if scan.received==self.recovery_stamp:return False
         self.recovery_stamp=scan.received
-        try:
-            pose,match=register_scan(self.previous,scan,self.pose,self.pose)
-            if (math.dist(pose[:2],self.pose[:2])>.02 or abs(wrap(pose[2]-self.pose[2]))>math.radians(1)
-                    or match.get('rmse_m',1)>.025 or match.get('overlap',0)<.8):
-                raise ScanTrackingError('Stopped pose has not been verified')
-            if self.recovery_samples:
-                stamp,previous=self.recovery_samples[-1]
-                if (not 0<scan.received-stamp<=self.cfg['lidar_tracking_max_gap_s']
-                        or math.dist(pose[:2],previous[:2])>.01
-                        or abs(wrap(pose[2]-previous[2]))>math.radians(.5)):
-                    raise ScanTrackingError('Stopped recovery matches are inconsistent')
-        except ScanTrackingError:
+        found=self._relocate(scan)
+        if found is None:
             self.recovery_samples=[]
             return False
+        pose,match=found
+        if self.recovery_samples:
+            stamp,previous=self.recovery_samples[-1]
+            if (not 0<scan.received-stamp<=self.cfg['lidar_tracking_max_gap_s']
+                    or math.dist(pose[:2],previous[:2])>.03
+                    or abs(wrap(pose[2]-previous[2]))>math.radians(1.5)):
+                self.recovery_samples=[]
         self.recovery_samples.append((scan.received,pose))
         if len(self.recovery_samples)<3:return False
         self.pose=pose;self.match=match
         self.previous=self.reference_scan=scan
         self.reference_pose=pose
         self.v=self.w=self.speed=0.
+        self.tries=0
         self.recovery_samples=[]
         return True
+
+    def track(self, scan, now, powered_at, *, forward_only=False):
+        """Match one revolution, also trying slower motion than last measured.
+
+        `powered_at`: when the motors last had power. The rover can brake to a stop
+        within a revolution. Assuming it still moves would put the starting guess too
+        far away, and further off every time."""
+        if now - powered_at > .5:
+            # Braked for longer than it can coast. A wrong speed would distort this
+            # scan, which gives the next wrong speed, and so on while parked.
+            self.v = self.w = 0.
+        if forward_only:
+            # A small wrong backwards speed distorts the next scan, which then shows a
+            # larger one. The motors are never driven backwards, so do not feed it on.
+            self.v = max(0., self.v)
+        motion = self.v, self.w
+        failure = None
+        guesses = [tuple(share * value for value in motion) for share in ((1., .4, 0.) if any(motion) else (1.,))]
+        gap = scan.received - self.previous.received if scan is not None and self.previous is not None else 0.
+        if self.tries and 0. < gap:
+            # Two more places per revolution, to keep the control loop fed.
+            guesses = [(0., 0.)] + [(ahead / gap, turn / gap) for ahead, turn in
+                                    (SEARCH[(2 * self.tries + i) % len(SEARCH)] for i in (-2, -1))]
+        # Undo rover motion with the last measurement, whatever place is tried.
+        # After the first miss the rover is braked, so there is nothing to undo.
+        still = scan
+        if scan is not None:
+            still = replace(scan if self.tries else self.deskew(scan), return_times=())
+        for self.v, self.w in guesses:
+            try:
+                result = self.update(still, now)
+                self.tries = 0
+                return result
+            except ScanTrackingError as exc:
+                failure = failure or exc
+                self.v, self.w = motion
+        self.tries += 1
+        if self.tries >= 3 and self.landmarks.count < 6 and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
+            # Still parked with no map yet: one poor first scan must not be the reference.
+            kept = self.previous, self.reference_scan
+            self.previous = self.reference_scan = None
+            self.v = self.w = 0.
+            try:
+                return self.update(scan, now)
+            except ScanTrackingError:
+                self.previous, self.reference_scan = kept
+        raise failure
 
     def update(self, scan, now):
         if not scan_usable(scan, self.cfg, now):
@@ -215,6 +313,7 @@ class LidarMission:
         self.avoid_turn = 0
         self.reverse_recovery_origin = None
         self.travelled_poses = deque(maxlen=6000)
+        self.powered_at = -math.inf
         self.speed_control = WheelSpeedPwm(cfg, 'LiDAR scans') if cfg.get('lidar_speed_control') else None
 
     def motor_pwm(self, left, right, now):
@@ -302,6 +401,8 @@ class LidarMission:
     def step(self, scan, now, drive=False):
         self.powered = False
         pwm = self._step(scan, now, drive)
+        if any(pwm):
+            self.powered_at = now
         if self.speed_control and not self.powered:
             # Any stop forgets the boost, so the next start is gentle again.
             self.speed_control.reset()
@@ -310,9 +411,10 @@ class LidarMission:
     def _step(self, scan, now, drive=False):
         if self.odom.previous is not None and scan.received == self.odom.previous.received:
             scan = self.odom.previous
+            changed = self.odom.update(scan, now)
         else:
-            scan = self.odom.deskew(scan)
-        changed = self.odom.update(scan, now)
+            changed = self.odom.track(scan, now, self.powered_at, forward_only=self.cfg.get('forward_only', False))
+            scan = self.odom.previous or scan
         if changed:
             self.grid.update(self.odom.pose, scan)
             if (not self.travelled_poses or math.dist(self.travelled_poses[-1][:2],self.odom.pose[:2])>=.025

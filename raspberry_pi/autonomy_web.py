@@ -253,7 +253,8 @@ class MappingWorker:
                                   ready=False, reachable=False, pwm=(0, 0), path=[],
                                   revision=version, map_id=map_id)
                     if fault and recoverable_gap and stationary and not running and not spin:
-                        result['error']='Rechecking stopped pose: waiting for three consistent trusted-scan matches; mission remains stopped'
+                        result['error']=('Position lost; rover stopped. Finding it again on the map. If this stays, '
+                                         'the rover was moved: press New map at current position')
                 result['processing_s'] = time.monotonic()-began
                 result.update(scan_diagnostics(scan, cfg, time.monotonic()))
                 view = result

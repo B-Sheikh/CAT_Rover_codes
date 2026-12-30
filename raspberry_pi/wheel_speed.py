@@ -35,6 +35,9 @@ class WheelSpeedPwm:
         self.last = now
         v, w = measured_motion
         measured = v - w*self.track/2, v + w*self.track/2
+        # Turning faster than asked drags the inside wheel back; that is not a wiring fault.
+        asked = (wheels[1] - wheels[0]) / self.track
+        overturning = asked * w > 0 and abs(w) > abs(asked)
         output = []
         for side, (target, actual) in enumerate(zip(wheels, measured)):
             direction = (target > .005) - (target < -.005)
@@ -52,7 +55,7 @@ class WheelSpeedPwm:
             # The inside wheel of an arc may be asked to creep too slowly to break friction.
             self._watch(self.stalled, side, abs(target) > .03 and abs(along) < .01, self.STALL_S, now,
                         f'{self.sensor} show no movement. Check motor power, {"encoder wiring" if self.sensor == "encoders" else "traction"} and wheel power limits')
-            self._watch(self.reversed, side, along < -.03, self.REVERSED_S, now,
+            self._watch(self.reversed, side, along < -.03 and not overturning, self.REVERSED_S, now,
                         ('encoders count backwards. Run scripts/commission.py encoders' if self.sensor == 'encoders'
                          else f'{self.sensor} show backwards movement. Check motor direction'))
             output.append(int(direction * round(base + self.integral[side])))

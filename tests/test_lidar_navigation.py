@@ -37,6 +37,26 @@ class LidarNavigationTests(unittest.TestCase):
             self.assertIs(odom.previous,anchor)
             self.assertEqual(odom.pose,(0,0,0))
 
+    def test_recovery_finds_the_rover_when_it_rolled_and_somebody_stands_close(self):
+        cfg=config();cfg['lidar_angle_sign']=1
+        rng=__import__('random').Random(2)
+        def view(pose,stamp,person=None):
+            scan=scene_scan(pose,cfg,stamp,[(.8,.8,.15)]+([person] if person else []))
+            points=[(x+rng.gauss(0,.01),y+rng.gauss(0,.01)) for x,y in scan.points[::3]]
+            return Scan(tuple(points),stamp,1.)
+        for rolled in ((0,0,0),(.12,.01,.10)):
+            odom=LidarOdometry(cfg)
+            for i in range(12):
+                odom.update(view((0,0,0),i*.13),i*.13)
+            for i in range(30):
+                stamp=5+i*.13
+                person=(rolled[0]-.35+.02*(i%5),rolled[1]+.65,.12)
+                if odom.recover_stopped(view(rolled,stamp,person),stamp):break
+            else:self.fail(f'never recovered from {rolled}')
+            self.assertLess(math.dist(odom.pose[:2],rolled[:2]),.03)
+            self.assertLess(abs(odom.pose[2]-rolled[2]),.03)
+            self.assertEqual((odom.v,odom.w),(0,0))
+
     def test_recent_trusted_scan_can_replace_rejected_old_keyframe(self):
         from lidar_navigation import ScanTrackingError
         odom=LidarOdometry(config())
