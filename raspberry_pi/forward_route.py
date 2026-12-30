@@ -18,6 +18,7 @@ SWING_STEP = math.radians(15)
 SWING_MPS = .20
 SLICE_S, LIMIT_S = .05, 4.
 TIGHT_M = -.03              # used only when the rover already stands within the margin
+CREEP_MPS = .08
 CROWDED = 1.5               # extra cost per metre where there is little room to spare
 HEADINGS = 24
 STRAIGHT, SWINGS = 0, (5, 6)
@@ -183,7 +184,7 @@ class ForwardRoute:
         if move in SWINGS:
             options, detail = [(0., SWING_MPS) if move == SWINGS[0] else (SWING_MPS, 0.)], 'SWING'
             self.follower.commit(0., 0., self.cfg)
-            shares = (1., .5)
+            shares = (1., .5, .35)
         else:
             count = next((i for i, p in enumerate(ahead) if p[0] in SWINGS), len(ahead))
             line = [current[:2]] + [p[1:3] for p in ahead[:count]]
@@ -192,8 +193,12 @@ class ForwardRoute:
             shares = (1., .75, .5, .3)
         for share in shares:
             wheels = tuple(v * share for v in options[0])
+            speed = sum(wheels) / 2
+            if share == shares[-1] and detail == 'DRIVE' and 0 < speed < CREEP_MPS:
+                # Slowing an already slow command every cycle would fade to nothing.
+                wheels = tuple(v * CREEP_MPS / speed for v in wheels)
             if any(wheels) and self.nav._inside_boundary(ekf, current, *wheels) and self._live_clear(
-                    current, wheels, measured_v, measured_w):
+                    current, wheels, measured_v, measured_w, creep=share == shares[-1]):
                 self.blocked_since = None
                 if detail == 'DRIVE':
                     self.follower.commit(*wheels, self.cfg)
@@ -239,10 +244,14 @@ class ForwardRoute:
                     return
             self.at += 1
 
-    def _live_clear(self, current, wheels, measured_v, measured_w):
-        if not self.tight:
-            return self.nav._motion_clear(current, *wheels, measured_v, measured_w)
-        # It already stands inside the margin: creep out with a smaller one.
+    def _live_clear(self, current, wheels, measured_v, measured_w, *, creep=False):
+        if self.nav._motion_clear(current, *wheels, measured_v, measured_w):
+            return True
+        if not (self.tight or creep):
+            return False
+        # The check covers the whole stopping time as if this motion never ended, which
+        # vetoes the last degrees of a planned turn. At creeping speed keep 2 cm instead.
+        # The same applies when it already stands inside the margin and must get out.
         nav, grid, cfg = self.nav, self.grid, self.cfg
         small = dict(cfg, margin_m=max(.01, cfg['margin_m'] + TIGHT_M))
         nav.cfg = grid.cfg = small

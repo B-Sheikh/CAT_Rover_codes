@@ -185,9 +185,10 @@ class DigMission:
         return None
 
     def _check_exit(self, nav):
-        """Without reverse, never drive in before a complete way out has been found."""
-        after = self.berm if self.leg == 'excavation' else self.dig_spot if self.rounds + 1 < self.round_limit else self.home
-        self.exit_check = ForwardRoute(nav.navigator).plan(self._run_poses(self.approach)[0], after, extra_m=.03, progress_m=1.2)
+        """Without reverse, never drive in before a complete way out has been found.
+
+        The start area is the target: old holes and the pile block the work spots themselves."""
+        self.exit_check = ForwardRoute(nav.navigator).plan(self._run_poses(self.approach)[0], self.home, extra_m=.03, progress_m=1.2)
 
     def _choose(self, nav, pose, now):
         """Work through candidate places a few per cycle, to keep the motor watchdog fed."""

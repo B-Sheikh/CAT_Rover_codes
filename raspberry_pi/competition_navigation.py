@@ -21,8 +21,9 @@ class ArenaObstacleMapper:
         self.last_scan_received=None
         self.open_space=bool(cfg.get('open_space_mode'));self.last_hit={};self.hit_scans=defaultdict(int)
         self.arena_cells = None
-        # Places the LiDAR cannot show: craters are below its level beam.
-        self.craters=[(x,cfg['arena_height_m']-y,size/2) for x,y,size in cfg['dig_mission']['craters']]
+        # Places the LiDAR cannot show: craters are below its level beam. It cannot correct
+        # the distance to them either, so allow for error in the position estimate.
+        self.craters=[(x,cfg['arena_height_m']-y,size/2+.08) for x,y,size in cfg['dig_mission']['craters']]
         self.holes=[];self.piles=[];self.work_spot=self.leaving=None;self.keepout=None;self.cross_soft=False
         if cfg.get('competition_mode'):
             # Rulebook start zone is known empty at run start; all other cells stay unknown.
