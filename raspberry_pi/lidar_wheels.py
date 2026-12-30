@@ -59,7 +59,7 @@ class LidarWheels:
             try:
                 if scan is None or len(scan.points) < self.cfg['lidar_min_points']:
                     raise RuntimeError(f'only {len(scan.points) if scan else 0} LiDAR returns')
-                self.odom.track(scan, now, self.powered_at)
+                self.odom.track(scan, now, self.powered_at, steady=True)
             except TrackingGapError:
                 raise
             except RuntimeError as exc:

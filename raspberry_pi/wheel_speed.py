@@ -12,6 +12,7 @@ class WheelSpeedPwm:
     INTEGRAL_GAIN = 400.  # PWM per (m/s error) per second
     STALL_S = 2.
     REVERSED_S = .6
+    REVERSED_LIDAR_S = 1.   # only about 7 scans a second, and noisier than encoders
 
     def __init__(self, cfg, sensor='encoders'):
         self.sensor = sensor
@@ -55,7 +56,8 @@ class WheelSpeedPwm:
             # The inside wheel of an arc may be asked to creep too slowly to break friction.
             self._watch(self.stalled, side, abs(target) > .03 and abs(along) < .01, self.STALL_S, now,
                         f'{self.sensor} show no movement. Check motor power, {"encoder wiring" if self.sensor == "encoders" else "traction"} and wheel power limits')
-            self._watch(self.reversed, side, along < -.03 and not overturning, self.REVERSED_S, now,
+            self._watch(self.reversed, side, along < -.03 and not overturning,
+                        self.REVERSED_S if self.sensor == 'encoders' else self.REVERSED_LIDAR_S, now,
                         ('encoders count backwards. Run scripts/commission.py encoders' if self.sensor == 'encoders'
                          else f'{self.sensor} show backwards movement. Check motor direction'))
             output.append(int(direction * round(base + self.integral[side])))

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 import numpy as np
 
@@ -379,8 +380,27 @@ class Problem:
         return out
 
 
+class BadLegs(Exception):
+    """A few moves disagree with all the others."""
+
+
 def solve(data):
-    """Returns the calibration, raises NotReady for more data or ValueError for a real problem."""
+    """Returns the calibration, raises NotReady for more data or ValueError for a real problem.
+
+    One slipped or badly tracked move must not spoil every good stop, however many are
+    added. Up to a fifth of the moves may be left out when they clearly do not fit."""
+    stops = [dict(stop) for stop in data['stops']]
+    allowed = sum(1 for stop in stops[1:] if stop['leg']) // 5
+    while True:
+        try:
+            return _solve(dict(data, stops=stops), drop=allowed)
+        except BadLegs as bad:
+            for index in bad.args[0]:
+                stops[index]['leg'] = None
+                allowed -= 1
+
+
+def _solve(data, drop):
     stops = data['stops']
     if len(stops) < MIN_STOPS:
         raise NotReady(f'{len(stops)} of at least {MIN_STOPS} stops recorded')
@@ -390,6 +410,11 @@ def solve(data):
         raise NotReady('Telemetry was interrupted too often. Keep going')
     turns = problem.turn
     if turns.max() < .15 or turns.min() > -.15:
+        if data.get('measured_metres'):     # LiDAR turns: positive is left
+            left, right = (max(0., math.degrees(side)) for side in (turns.max(), -turns.min()))
+            missing = ' and '.join(name for name, size in (('LEFT', left), ('RIGHT', right)) if size < 8.6)
+            raise NotReady(f'Turn {missing} by 15-40 degrees between two stops, slowly and nearly on the spot '
+                           f'(largest single turn so far: left {left:.0f}, right {right:.0f} degrees)')
         raise NotReady('Turn both left and right between stops')
     best = None
     problem.tag_slack = .15  # first let the second tag move, to check the entered positions
@@ -407,6 +432,11 @@ def solve(data):
                          'and that W drives forward')
     _, x, problem.base, problem.unit, problem.gyro_sign = best
     x, covariance = problem.refine(x)
+    if drop > 0:
+        off = np.sqrt(np.mean(problem.residuals(x)[1] ** 2, axis=1)) * problem.motion_noise
+        worst = [int(i) for i in np.argsort(-off) if off[i] > max(2.5, 4 * np.median(off))][:drop]
+        if worst:
+            raise BadLegs([int(problem.leg_at[i]) for i in worst])
     if problem.second.any():
         error, sigma = x[16:19], np.sqrt(np.diag(covariance))[16:19]
         if (np.hypot(*error[:2]) > max(.06, 2.5 * np.hypot(*sigma[:2]))
@@ -514,13 +544,16 @@ class AutoCalibration:
         if lidar is not None:
             from lidar_wheels import PRECISE_STILL, LidarWheels, lidar_motion_config
             # Allow brisk pushing by hand, which can exceed the driving limits.
-            cfg = dict(lidar_motion_config(cfg), max_wheel_mps=.8, max_yaw_radps=1.6)
+            # A brief thin scan would cost a whole move; matching itself needs 60 returns.
+            cfg = dict(lidar_motion_config(cfg), max_wheel_mps=.8, max_yaw_radps=1.6,
+                       lidar_min_points=min(cfg['lidar_min_points'], 60))
             self.motion = LidarWheels(cfg, PRECISE_STILL, pushed=True)
         self.cfg, self.config_path, self.camera, self.solver = cfg, config_path, camera, solver
         self.decoder = AprilTagDecoder([tag['id'] for tag in cfg['assumed_samples']['tag_map']])
         self.recorder = Recorder(averaged=lidar is not None)
         self.last_stamp, self.solved_at, self.applied = None, 0, False
         self.hint, self.error, self.result = '', '', None
+        self.lidar_lost, self.lidar_tried = '', 0.
         self.done = threading.Event()
         self.thread = None
         if thread:
@@ -541,11 +574,16 @@ class AutoCalibration:
         try:
             scan = self.lidar.get()
         except RuntimeError as exc:
-            self.error = str(exc)
-            self.done.set()
+            # A loose cable must not cost the recorded stops. `step` opens it again.
+            self.lidar_lost = self.lidar_lost or str(exc)
             return None, None
         if scan is None:
             return None, None
+        if self.lidar_lost:
+            self.lidar_lost = ''
+            self.motion.restart()
+            # It may have been moved meanwhile: the next stop starts a new leg.
+            return replace(packet, imu_valid=False, ms=int(now * 1000) & 0xffffffff), (0, 0)
         try:
             measured = self.motion.update(packet, scan, now)
         except TrackingGapError:
@@ -569,7 +607,15 @@ class AutoCalibration:
         if self.lidar is not None:
             self.lidar.close()
 
+    def _reopen_lidar(self):
+        from lidar import Lidar
+        self.lidar_tried = time.monotonic()
+        self.lidar.close()
+        self.lidar = Lidar(self.cfg)
+
     def step(self):
+        if self.lidar_lost and time.monotonic() - self.lidar_tried > 4.:
+            self._reopen_lidar()
         frame = self.camera.get()
         if frame is not None and frame[0] != self.last_stamp:
             self.last_stamp = frame[0]
@@ -604,6 +650,9 @@ class AutoCalibration:
             message = 'Calibration saved'
         elif self.done.is_set():
             message = 'Calibration stopped. Nothing was saved'
+        elif self.lidar_lost:
+            message = ('The LiDAR USB connection was lost. Push its cable in firmly; it reconnects by itself and the '
+                       'recorded stops are kept')
         elif self.motion is not None and not self.motion.started:
             message = 'Waiting for the LiDAR to track its surroundings' + (f' ({self.motion.problem})' if self.motion.problem else '')
         elif recorder.bias is None:

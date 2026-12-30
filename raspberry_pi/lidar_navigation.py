@@ -28,6 +28,11 @@ STRONG, WEAK = .85, .5
 ROLLED_ON = [(ahead, turn) for ahead in (.1, .2, .3, 0., -.1) for turn in (0., .15, -.15, .3, -.3)]
 
 
+def smooth(earlier, newest):
+    """Scan noise flips the measured direction; real motion keeps it."""
+    return (earlier + newest) / 2 if earlier * newest < 0 else newest
+
+
 class ScanTrackingError(RuntimeError):
     """A scan cannot establish a trusted pose; retain the last accepted reference."""
 
@@ -48,6 +53,7 @@ class LidarOdometry:
         self.cfg = cfg
         self.pose = (0., 0., 0.)
         self.v = self.w = 0.
+        self.motions = ()           # measured by the last two revolutions
         self.previous = None
         self.reference_scan = None
         self.reference_pose = self.pose
@@ -164,23 +170,31 @@ class LidarOdometry:
         self.previous=self.reference_scan=scan
         self.reference_pose=pose
         self.v=self.w=self.speed=0.
+        self.motions=()
         self.tries=0
         self.recovery_samples=[]
         return True
 
-    def track(self, scan, now, powered_at, *, forward_only=False):
+    def track(self, scan, now, powered_at, *, forward_only=False, steady=False):
         """Match one revolution, also trying slower motion than last measured.
 
         `powered_at`: when the motors last had power. The rover can brake to a stop
         within a revolution. Assuming it still moves would put the starting guess too
-        far away, and further off every time."""
+        far away, and further off every time. `steady`: always use the mean speed of two
+        revolutions; steadier, but too late for a caller that controls the wheels with it."""
+        measured = self.v, self.w
         if now - powered_at > .5:
             # Braked for longer than it can coast. A wrong speed would distort this
             # scan, which gives the next wrong speed, and so on while parked.
             self.v = self.w = 0.
+        # Straightening a scan with a wrong speed makes the next measured speed wrong the
+        # other way, scan after scan, even at rest. Where the last two disagree about the
+        # direction, use their mean. The wheel control still gets the newest value.
+        elif len(self.motions) == 2 and self.motions[-1] == measured:
+            self.v, self.w = ((a + b) / 2 if steady else smooth(a, b)
+                              for a, b in zip(self.motions[0], measured))
         if forward_only:
-            # A small wrong backwards speed distorts the next scan, which then shows a
-            # larger one. The motors are never driven backwards, so do not feed it on.
+            # The motors are never driven backwards: do not feed such a speed on either.
             self.v = max(0., self.v)
         motion = self.v, self.w
         failure = None
@@ -258,6 +272,7 @@ class LidarOdometry:
                       + (pose[1]-old[1])*math.sin(old[2])) / dt
             self.speed = distance / dt
             self.w = yaw / dt
+            self.motions = (*self.motions[-1:], (self.v, self.w)) if dt < .25 else ((self.v, self.w),)
             self.pose, self.match = pose, match
             self.remember(scan, pose, tracked is not None)
         else:

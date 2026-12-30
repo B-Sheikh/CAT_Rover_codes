@@ -1011,10 +1011,13 @@ class RoverControl:
             return status
 
     def _start_calibration(self, data):
-        if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested or self.worker:
-            raise ValueError('Disarm and stop the current mission or map before calibrating the camera')
+        if self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested:
+            raise ValueError('Disarm and stop the current mission before calibrating the camera')
         if self.calibration and not self.calibration.done.is_set():
             raise ValueError('Calibration is already running')
+        old = self.calibration.thread if self.calibration else None
+        if (old and old.is_alive()) or (self.closing and self.closing.is_alive()):
+            raise ValueError('The LiDAR is still shutting down. Try again in a few seconds.')
         from camera_autocal import AutoCalibration
         from competition_arena import apply_tag_survey
         from config import load_config
@@ -1022,6 +1025,11 @@ class RoverControl:
         camera = self._open_preview()
         if camera is None:
             raise ValueError(f'The webcam did not open: {self.preview_error or "camera is not set to USB"}')
+        if self.worker:
+            # The LiDAR map has no stop button, and both need the same LiDAR.
+            self.worker.close()
+            self.worker = None
+            self.goal = None
         lidar = None
         if cfg['lidar_odometry']:
             from lidar import Lidar
