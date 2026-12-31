@@ -27,6 +27,9 @@ STRONG, WEAK = .85, .5
 # How far (m, rad) a revolution may lie from the prediction. Between parallel walls little
 # fixes the position along them: a parked rover must not creep there scan by scan.
 MOVING, PARKED = (.05, .05), (.012, .02)
+# With the gyro the heading of one revolution to the next is known this well (rad); it follows
+# the landmarks only slowly, so new surfaces are not placed with the error of a single match.
+GYRO_RAD, GYRO_OFF_RAD = .004, .06
 # Places to look after losing track: metres it rolled ahead, radians it turned.
 ROLLED_ON = [(ahead, turn) for ahead in (.1, .2, .3, 0., -.1) for turn in (0., .15, -.15, .3, -.3)]
 
@@ -69,6 +72,7 @@ class LidarOdometry:
         self.tries=0                # revolutions missed in a row
         self.recovery_stamp=None
         self.landmarks = StaticMap()
+        self.gyro = None            # GyroHeading, when the excavator board has one
         self.resumed = False        # found again on its map: that map stays as it is
 
     def deskew(self, scan):
@@ -90,6 +94,8 @@ class LidarOdometry:
         only part of the scan supports, and get worse every revolution. So when support is
         weak, start from a few other headings too and keep what most returns agree on."""
         best = self._landmark_fix(scan, prediction, freedom)
+        if freedom[1] <= GYRO_RAD:
+            return best if best and best[1]['overlap'] >= WEAK else None
         if best is None or best[1]['overlap'] < STRONG:
             x, y, yaw = prediction
             for turn in (.07, -.07, .14, -.14):
@@ -105,7 +111,7 @@ class LidarOdometry:
             return None
         noise = match['noise']
         # A corridor or a lone object leaves a direction open: use scan registration.
-        if np.linalg.eigvalsh(noise[:2, :2])[-1] > .02**2 or noise[2, 2] > .015**2:
+        if np.linalg.eigvalsh(noise[:2, :2])[-1] > .02**2 or noise[2, 2] > .015**2 and freedom[1] > GYRO_RAD:
             return None
         offset = np.subtract(match['pose'], prediction)
         offset[2] = wrap(offset[2])
@@ -199,7 +205,7 @@ class LidarOdometry:
         within a revolution. Assuming it still moves would put the starting guess too
         far away, and further off every time. `steady`: always use the mean speed of two
         revolutions; steadier, but too late for a caller that controls the wheels with it."""
-        measured = self.v, self.w
+        measured, self.gyro_turn = (self.v, self.w), None
         self.moving = now - powered_at <= .5
         if not self.moving:
             # Braked for longer than it can coast. A wrong speed would distort this
@@ -222,6 +228,13 @@ class LidarOdometry:
             # Two more places per revolution, to keep the control loop fed.
             guesses = [(0., 0.)] + [(ahead / gap, turn / gap) for ahead, turn in
                                     (SEARCH[(2 * self.tries + i) % len(SEARCH)] for i in (-2, -1))]
+        # The gyro knows the turn; only after several misses doubt it and look at other headings.
+        known = (self.gyro.turn(self.previous.received, scan.received)
+                 if self.gyro is not None and 0. < gap and self.tries < 4 else None)
+        self.gyro_turn = known
+        if known is not None:
+            motion = self.v, self.w = self.v, known / gap
+            guesses = [(v, self.w) for v, _ in guesses]
         # Undo rover motion with the last measurement, whatever place is tried.
         # After the first miss the rover is braked, so there is nothing to undo.
         still = scan
@@ -236,7 +249,7 @@ class LidarOdometry:
                 failure = failure or exc
                 self.v, self.w = motion
         self.tries += 1
-        if self.tries >= 3 and not self.motions and not self.resumed and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
+        if self.tries >= 3 and (not self.motions or self.landmarks.count < 60) and not self.resumed and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
             # Still parked and nothing has matched it yet: one poor first scan must not be the reference.
             # Thin scans rarely match each other, but it stands still: put them all into one map,
             # and start that map again only if it does not fit after a long time (it was moved).
@@ -269,7 +282,11 @@ class LidarOdometry:
                           wrap(old[2] + self.w * dt))
             # Keep a fixed scan reference while near the same location. Chaining
             # every noisy revolution into the next makes stationary error drift.
-            tracked = self.track_landmarks(scan, prediction, PARKED if self.anchored and not self.moving else MOVING)
+            freedom = PARKED if self.anchored and not self.moving else MOVING
+            gyro = self.gyro_turn if dt < 1. else None
+            if gyro is not None:
+                freedom = freedom[0], GYRO_RAD if self.moving else GYRO_RAD / 4
+            tracked = self.track_landmarks(scan, prediction, freedom)
             if tracked is not None:
                 pose, match = tracked
             else:
@@ -282,6 +299,11 @@ class LidarOdometry:
                     # same ICP acceptance and motion bounds apply to this fallback.
                     pose,match=register_scan(self.previous,scan,old,prediction)
                     refreshed_reference=True
+            if gyro is not None and tracked is None:
+                off = wrap(pose[2] - prediction[2])
+                if abs(off) > GYRO_OFF_RAD:
+                    raise ScanTrackingError('LiDAR and gyro disagree about the turn')
+                pose = (*pose[:2], wrap(prediction[2] + .1 * off))
             distance = math.dist(pose[:2], old[:2])
             yaw = wrap(pose[2] - old[2])
             # Speed control overshoots a little; braking checks use the measured speed.
@@ -296,6 +318,14 @@ class LidarOdometry:
             self.speed = distance / dt
             self.w = yaw / dt
             self.motions = (*self.motions[-1:], (self.v, self.w)) if dt < .25 else ((self.v, self.w),)
+            if self.gyro is not None:
+                if gyro is None:
+                    self.gyro.compare(self.previous.received, scan.received, yaw)
+                    real = self.gyro.turn(self.previous.received, scan.received)
+                    if real is not None and abs(wrap(real - yaw)) > .12:
+                        self.gyro.disagrees()
+                elif self.moving:
+                    self.gyro.wrong = 0
             self.pose, self.match = pose, match
             self.unfixed = 0. if tracked is not None else self.unfixed + distance
             self.remember(scan, pose, tracked is not None)

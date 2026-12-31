@@ -269,6 +269,8 @@ class DigMission:
             return MissionCommand()
         nav.navigator.pivot = self.pivot
         nav.keep_looking = True
+        if self.circle_done and getattr(nav, 'course', None) and nav.localization.locked:
+            nav.freeze_course()     # from here on the course does not move any more
         nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
         try:
             if self.lost_since is not None and not self._found(nav, packet, now):
@@ -505,10 +507,13 @@ class DigMission:
         # A tag in view needs a few still pictures; without one, turn on sooner.
         seen = bool(nav.visible_tag_ids(now))
         search.seen = search.seen or seen
-        if looked > 8. if seen else ready:
+        if looked > 8. or nav.tags_noted(now) if seen else ready:
             try:
                 search.begin_turn(odom.pose, points, now)
             except NoTagFound as exc:
+                if nav.one_tag_must_do():
+                    self.circle_done = True
+                    return MissionCommand()
                 # Another place shows another side of whatever hides the tags.
                 self.search = TagSearch(self.cfg, pivot=self.pivot)
                 self.search.side = -search.side

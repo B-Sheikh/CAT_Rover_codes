@@ -131,8 +131,10 @@ class FootprintGrid(Grid):
         co, si = math.cos(yaw), math.sin(yaw)
         lx, ly = self.cfg['lidar_x_m'], self.cfg['lidar_y_m']
         start = self.cell(x+co*lx-si*ly, y+si*lx+co*ly)
-        if not self.inside(start):
+        if min(x, y) < -2. or max(x, y) > self.origin + self.n * self.res + 2.:
             raise RuntimeError('Rover outside configured map')
+        # Shoved or slid a little over the edge: rays from out there still show the course,
+        # and without the map it could never drive back in.
         seen_free=np.zeros_like(self.free)
         hits=np.zeros_like(self.free)
         scan_bounds={}

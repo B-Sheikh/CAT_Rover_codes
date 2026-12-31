@@ -66,6 +66,10 @@ class CameraNavigation:
             raise
         from rough_start import RoughStart
         self.rough = RoughStart() if cfg.get('rough_start') else None
+        # One map: the rover's own LiDAR map, onto which the tags lay the course once.
+        self.course, self.frame, self.alone = None, None, False
+        if cfg.get('fixed_map') and self.motion and self.rough:
+            self._new_course()
         self.tags = []
         self.tag_error = ''
         self.tag_lock = threading.Lock()
@@ -102,6 +106,91 @@ class CameraNavigation:
         self.old_map = None        # what was known before tracking was lost
         self.keep_looking = False   # the mission itself repeats the search for the tags
 
+    def _new_course(self):
+        from course_fix import CourseFix
+        self.course, self.frame = CourseFix(self.cfg), None
+        self.alone = False          # one tag must do: the other was not seen in a full turn
+        self.still_from = self.fixed_at = self.wall_here = None
+        if self.saved is not None:
+            self.saved.landmarks = None
+            self.saved.message = 'The map is made afresh from the tags in every run'
+
+    def _collect_tags(self, scan, now, ready):
+        """Note still sightings of the tags, and lay the course onto the LiDAR map."""
+        course, odom = self.course, self.motion.odom
+        if not self.stationary:
+            self.still_from = self.wall_here = None
+            course.moved()
+            return
+        self.still_from = self.still_from or now
+        if not course.frozen and len(self.rough.walls) >= 4:
+            course.wall((self.rough.walls_at() + odom.pose[2]) % (math.pi / 2), self.wall_here is None)
+            self.wall_here = True
+        if ready is None or ready[0] < self.still_from or now - ready[0] > .5 or not ready[1]:
+            return
+        course.see(odom.pose, ready[1])
+        if course.frozen:
+            moved = course.seen_again(self.frame)
+            if moved is not None:
+                self._lay_course(moved)
+            return
+        if self.localization.locked and self.frame is None:
+            return                      # found again on the old map
+        frame = course.both() or (course.single() if self.alone else None)
+        if frame is not None:
+            self._lay_course(frame)
+
+    def _lay_course(self, frame):
+        from course_fix import compose
+        self.frame = frame
+        pose = compose(frame, self.motion.odom.pose)
+        self.ekf.initialize_from_tag(self.ekf.stamp, pose, (.03, .03, .02))
+        self.localization.initialized = self.localization.locked = True
+        self.localization.last_tag = self.ekf.stamp
+
+    def _keep_to_map(self):
+        """The filter only smooths; the place comes from the one LiDAR map."""
+        from course_fix import compose
+        if self.motion.stamp == self.fixed_at:
+            return
+        self.fixed_at = self.motion.stamp
+        pose = compose(self.frame, self.motion.odom.pose)
+        noise = ((.005**2, 0., 0.), (0., .005**2, 0.), (0., 0., .003**2))
+        if not self.ekf.correct_scan(self.ekf.stamp, pose, noise, (.015**2, .01**2)):
+            self.ekf.initialize_from_tag(self.ekf.stamp, pose, (.03, .03, .02))
+
+    def tags_noted(self, now):
+        """Enough still pictures of every tag in view: no need to wait here any longer."""
+        visible = self.visible_tag_ids(now)
+        return bool(self.course and visible and all(self.course.seen_enough(i) for i in visible))
+
+    def one_tag_must_do(self):
+        """After a full turn: True when the course can be fixed from what was seen."""
+        if self.course is None or self.localization.locked:
+            return False
+        self.alone = True
+        frame = self.course.both() or self.course.single()
+        if frame is not None:
+            self._lay_course(frame)
+        return frame is not None
+
+    def freeze_course(self):
+        if self.course is not None:
+            self.course.frozen = True
+
+    def course_map(self):
+        """The landmarks in course coordinates, for the saved map."""
+        if self.course is None:
+            return self.drift.map
+        from static_map import StaticMap, to_world
+        own, result = self.motion.odom.landmarks, StaticMap()
+        n = result.count = own.count
+        if self.frame is not None:
+            result.xy[:n] = to_world(own.xy[:n], self.frame)
+        for name in ('var', 'point_var', 'hits'):
+            getattr(result, name)[:n] = getattr(own, name)[:n]
+        return result
+
     def _new_position(self):
         cfg = self.cfg
         self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
@@ -136,13 +225,26 @@ class CameraNavigation:
             self.old_map.moved()
         else:
             pose = self.old_map.look(scan)
-            if pose is not None and self.ekf.initialize_from_tag(self.ekf.stamp, pose, (.06, .06, .04)):
+            if pose is not None and self.course is not None:
+                odom = self.motion.odom
+                odom.landmarks = self.old_map.landmarks
+                odom.resume_at(scan, tuple(pose))
+                self.motion.held, self.motion.aside = tuple(pose), 0.
+                self.course, self.old_map = self.old_course, None
+                self.course.moved()
+                self._lay_course(self.old_frame)
+            elif pose is not None and self.ekf.initialize_from_tag(self.ekf.stamp, pose, (.06, .06, .04)):
                 self.localization.initialized = self.localization.locked = True
                 self.drift.map, self.old_map = self.old_map.landmarks, None
 
     def start_over(self, now, *, anywhere=False):
         """Tracking was lost while still turning in the start area: find the position afresh."""
-        if anywhere and self.drift and self.localization.locked and self.drift.map.count >= 60:
+        if self.course is not None:
+            if anywhere and self.frame is not None and self.motion.odom.landmarks.count >= 60:
+                from keep_going import FindAgain
+                self.old_map = FindAgain(self.motion.odom.landmarks, self.motion.odom.pose)
+                self.old_course, self.old_frame = self.course, self.frame
+        elif anywhere and self.drift and self.localization.locked and self.drift.map.count >= 60:
             from keep_going import FindAgain
             self.old_map = FindAgain(self.drift.map, tuple(self.ekf.state[:3]))
         self.motion.restart()
@@ -158,11 +260,13 @@ class CameraNavigation:
         self.waiting_tags.clear()
         if self.drift:
             self.drift = LidarDriftCorrector(self.cfg)
-        if self.map_path and not anywhere:
+        if self.map_path and not anywhere and self.course is None:
             from saved_map import SavedMapCheck
             self.saved = SavedMapCheck(self.map_path, self.cfg)
         if self.rough:
             self.rough = type(self.rough)()
+        if self.course is not None:
+            self._new_course()
         self.started_at = now
 
     def _detect_tags(self):
@@ -195,16 +299,18 @@ class CameraNavigation:
 
     @property
     def map_message(self):
+        if self.course is not None:
+            return self.course.message or 'Looking for the tags to fix the course on the map'
         return self.saved.message if self.saved else ''
 
     def save_map(self, *, wait=False):
         """Write the map without holding up the motor watchdog."""
-        if not self.map_path or not self.trusted or self.drift.map.count < 30:
+        if not self.map_path or not self.trusted or self.course_map().count < 30:
             return
         if self.saved.pending:
             return  # do not replace the earlier map before it has been checked
         from saved_map import snapshot, write
-        data = snapshot(self.cfg, self.drift.map, self.navigator.mapper)
+        data = snapshot(self.cfg, self.course_map(), self.navigator.mapper)
         def work():
             with self.map_lock:
                 try:
@@ -339,7 +445,7 @@ class CameraNavigation:
         if detected is not None and detected != self.queued_frame:
             self.queued_frame = detected
             self.waiting_tags.append((detected, observations))
-        if self.rough and not self.localization.locked:
+        if self.rough and (not self.localization.locked or self.course is not None and not self.course.frozen):
             # Scan matching jitters at rest; only a real turn makes the walls worth measuring again.
             v, w = self.measured_motion
             self.rough.look(scan, self.stationary or abs(v) < .05 and abs(w) < .1)
@@ -348,7 +454,9 @@ class CameraNavigation:
         ready = None
         while self.waiting_tags and self.waiting_tags[0][0] <= self.ekf.stamp:
             ready = self.waiting_tags.popleft()
-        if ready is not None:
+        if self.course is not None:
+            self._collect_tags(scan, now, ready)
+        elif ready is not None:
             detected, observations = ready
             if self.rough:
                 try:
@@ -384,7 +492,10 @@ class CameraNavigation:
                                               pose=self.ekf.state[:3])
             elif self.saved.pending:
                 return 'CHECKING_SAVED_MAP'
-        if self.drift is not None and not self.hold_map:
+        if self.course is not None:
+            if self.frame is not None:
+                self._keep_to_map()
+        elif self.drift is not None and not self.hold_map:
             self.drift.update(self.ekf, scan)
         limit = self.cfg['camera_position_std_limit_m']
         if self.ekf.position_std > limit and self.motion is None:

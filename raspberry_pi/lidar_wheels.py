@@ -8,6 +8,7 @@ It needs surroundings with shape (walls, furniture, boxes) inside LiDAR range.
 from dataclasses import replace
 import math
 
+from gyro_heading import GyroHeading
 from navigation import wrap
 
 COUNT_M = .0002
@@ -37,12 +38,14 @@ class LidarWheels:
         self.pushed = pushed  # moved by hand, so motor power says nothing
         self.least = min(cfg['lidar_min_points'], OPEN_MIN_POINTS) if cfg['open_space_mode'] else cfg['lidar_min_points']
         self.cfg = dict(cfg, lidar_tracking_max_gap_s=SEARCH_S, lidar_min_points=self.least)
+        self.gyro = GyroHeading()
         self.restart()
 
     def restart(self):
         from lidar_navigation import LidarOdometry
         self.odom = LidarOdometry(self.cfg)
         self.odom.anchored = self.anchored
+        self.odom.gyro = self.gyro
         self.held = self.odom.pose
         self.travel = [0., 0.]
         self.aside = 0.             # sideways motion not reported yet; wheel counts cannot carry it
@@ -80,6 +83,7 @@ class LidarWheels:
         from lidar_navigation import TrackingGapError
         if self.pushed or packet.wheel_output_pwm is None or any(packet.wheel_output_pwm):
             self.powered_at = now
+        self.gyro.feed(packet, now, self.powered_at)
         if scan is None or scan.received != self.stamp:
             try:
                 if scan is None or len(scan.points) < self.least:

@@ -318,3 +318,48 @@ def program_errors(world):
 ALL = (usb_pulled, watchdog_trips, lidar_pulled, carried_away, camera_dies, bucket_dead, bucket_slow_to_arm,
        pushed_at_work, tags_hidden, tags_swapped, rock_on_the_line, rocks_appear, dig_spot_taken, drop_spot_taken,
        tight_start, shoved_out, wheels_jam, program_errors)
+
+
+def few_walls(world):
+    """As in the room of 31 Dec 2026: one long wall beside the course, short pieces elsewhere, 60 returns."""
+    import test_wheel_board_only as rooms
+    pieces = [((-2.5, 6.9), (2.2, 6.9)), ((-2.5, 6.9), (-2.5, .2)), ((9.9, .8), (9.9, 4.9)), ((5.6, 5.3), (5.8, 5.7)),
+              ((6.7, 5.95), (7.1, 5.95)), ((-2.5, -.4), (3., -.4))]
+
+    def cast(origin, headings, obstacles, *rest):
+        origin = np.atleast_2d(origin)
+        c, s = np.cos(headings), np.sin(headings)
+        best = rooms.OPEN_CAST(origin, headings, tuple(obstacles) + ((.5, 5.1, .1), (-.1, 4.5, .1)), 99.)
+        for (ax, ay), (bx, by) in pieces:
+            ex, ey, px, py = bx - ax, by - ay, ax - origin[:, 0], ay - origin[:, 1]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                across = c * ey - s * ex
+                far, along = (px * ey - py * ex) / across, (px * s - py * c) / across
+            hit = np.isfinite(far) & (far > 0) & (along >= 0) & (along <= 1)
+            best = np.where(hit & (far < best), far, best)
+        return np.where(best <= 8., best, np.inf)
+    change = patch.object(landmarks, 'cast', cast)
+    change.start()
+    world.case.addCleanup(change.stop)
+
+
+def no_gyro(world):
+    """The excavator board sends no valid gyro values."""
+    sense = world.sense
+
+    def blind():
+        sense()
+        world.excavator.latest = replace(world.excavator.latest, imu_valid=False)
+    world.sense = blind
+
+
+def gyro_reversed(world):
+    """The board is mounted upside down, and reads 8% too much."""
+    sense = world.sense
+
+    def turned_over():
+        before = world.excavator.latest
+        sense()
+        if world.excavator.latest is not before:
+            world.excavator.latest = replace(world.excavator.latest, imu_yaw_rate_radps=-1.08 * world.excavator.latest.imu_yaw_rate_radps)
+    world.sense = turned_over

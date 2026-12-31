@@ -140,7 +140,10 @@ class World:
         ms = round(now * 1000)
         encoder = lambda metres: round(-metres / (math.pi * .12) * 600) & 0xffffffff
         counts = (encoder(self.travel[0]),) * 2 + (encoder(self.travel[1]),) * 2
-        rate = self.yaw_rate() + .01 + self.random.gauss(0, .004)
+        # What the rover really turned, whoever turned it; the encoders cannot tell.
+        turned = math.remainder(self.pose[2] - getattr(self, 'gyro_yaw', self.pose[2]), math.tau)
+        self.gyro_yaw = self.pose[2]
+        rate = turned / .1 + .01 + self.random.gauss(0, .004)
         left, right = self.wheels.pwm
         self.wheels.latest = replace(self.wheels.latest, ms=ms, received=now, wheel_output_pwm=(left, left, right, right))
         self.excavator.latest = replace(self.excavator.latest, ms=ms, received=now, counts=counts, imu_yaw_rate_radps=rate)

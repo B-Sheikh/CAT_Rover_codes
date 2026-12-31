@@ -1,6 +1,7 @@
 """Full task on the competition map: tags, dig, carry, drop, rounds and a saved map."""
 import json
 import math
+import os
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -78,6 +79,7 @@ class DigWorld(WheelOnlyWorld):
         case.addCleanup(blocked.stop)
         raw.update(lidar_self_mask_enabled=True, lidar_frame_masks=[BODY_MASK], lidar_min_points=80, lidar_max_m=8.)
         raw['keyboard_reverse'] = self.keyboard_reverse
+        raw['fixed_map'] = os.environ.get('FIXED', '1') == '1'
         raw['dig_mission'] = dict({'rounds': 1, 'craters': CRATERS}, **(settings or {}))
         self.path.write_text(json.dumps(raw))
         self.cfg = load_config(self.path)

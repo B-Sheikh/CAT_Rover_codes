@@ -55,4 +55,18 @@ def reading(nav, packet, command, now):
             'problem': nav.motion.problem if nav.motion else '', 'asked': rounded(command.wheels),
             'pwm': packet.wheel_output_pwm if packet else None, 'counts': packet.counts if packet else None,
             'took_ms': round(1000 * (time.monotonic() - now)), 'goal': nav.navigator.path[-1] if nav.navigator.path else None, 'still': nav.stationary,
-            'turns_about': {k: rounded(v) for k, v in nav.navigator.pivot_centre.items()}}
+            'turns_about': {k: rounded(v) for k, v in nav.navigator.pivot_centre.items()}, **surroundings(nav, packet)}
+
+
+def surroundings(nav, packet):
+    """Whole scans and the gyro, so that a real run can be played back later."""
+    scan, gyro, course = nav.scan, nav.motion.gyro if nav.motion else None, getattr(nav, 'course', None)
+    return {'scan_at': scan and round(scan.received, 3),
+            'scan': scan and [[round(100 * x), round(100 * y)] for x, y in scan.points],
+            'gyro': gyro and {'rate': packet and packet.imu_yaw_rate_radps, 'turned': round(gyro.angle, 4),
+                              'scale': gyro.scale and round(gyro.scale, 4), 'offset': gyro.offset and round(gyro.offset, 5)},
+            'course': course and {'frame': nav.frame and [round(v, 4) for v in nav.frame], 'frozen': course.frozen,
+                                  'swapped': course.exchanged, 'note': course.message,
+                                  'tags': {k: [round(float(v), 3) for v in p[:2]] for k in course.sightings
+                                           for p in [course._place(k)] if p is not None},
+                                  'walls': [round(w, 4) for w in course.walls]}}

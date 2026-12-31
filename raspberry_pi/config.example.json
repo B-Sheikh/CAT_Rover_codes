@@ -152,6 +152,7 @@
   "forward_only": false,
   "keyboard_reverse": false,
   "rough_start": false,
+  "fixed_map": false,
   "pivot_centres": null,
   "turn_pwm_per_radps": null,
   "corridor_practice": {"active": false, "length_m": 6.0, "width_m": 2.7, "dig_xy": [4.9, 1.35], "berm_xy": [1.6, 1.85]},

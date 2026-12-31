@@ -166,6 +166,8 @@ def validate(c):
         raise ValueError('camera_test_mode must be boolean')
     if not isinstance(c['open_space_mode'], bool):
         raise ValueError('open_space_mode must be boolean')
+    if not isinstance(c['fixed_map'], bool):
+        raise ValueError('fixed_map must be boolean')
     for key in ('forward_only', 'keyboard_reverse', 'lidar_odometry'):
         if not isinstance(c[key], bool):
             raise ValueError(f'{key} must be boolean')
