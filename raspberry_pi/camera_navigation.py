@@ -102,8 +102,10 @@ class CameraNavigation:
         zone = cfg['arena_zones_rulebook']['start']
         _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
         _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
+        # The first turn can carry the rover a little out of the start area.
+        spare = .4 if cfg.get('rough_start') else 0.
         self.localization = LocalizationManager(self.ekf,
-            start_zone=(zone['x_min'], zone['x_max'], min(ya, yb), max(ya, yb)))
+            start_zone=(zone['x_min'] - spare, zone['x_max'] + spare, min(ya, yb) - spare, max(ya, yb) + spare))
 
     def start_over(self, now):
         """Tracking was lost while still turning in the start area: find the position afresh."""
@@ -282,7 +284,9 @@ class CameraNavigation:
             self.queued_frame = detected
             self.waiting_tags.append((detected, observations))
         if self.rough and not self.localization.locked:
-            self.rough.look(scan, self.stationary)
+            # Scan matching jitters at rest; only a real turn makes the walls worth measuring again.
+            v, w = self.measured_motion
+            self.rough.look(scan, self.stationary or abs(v) < .05 and abs(w) < .1)
         # Motion samples can trail the camera, by up to a revolution with LiDAR
         # motion. Hold each sighting until the pose history reaches it.
         ready = None

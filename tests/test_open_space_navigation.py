@@ -160,6 +160,9 @@ class World:
             nav.tags = nav.tagger.detect(render(pose, self.cfg, self.ticks), stamp) if nearest < 4.2 else []
             nav.last_detection = stamp
 
+    def drive_speed(self, side, pwm):
+        return None
+
     def friction(self, side):
         """PWM below which the wheels of a side stand still."""
         return 75
@@ -168,7 +171,9 @@ class World:
         self.ticks += 1
         self.clock[0] += .05
         for i, pwm in enumerate(self.wheels.pwm):
-            goal = math.copysign(max(0, abs(pwm) - self.friction(i)) * .0045, pwm)
+            goal = self.drive_speed(i, pwm)
+            if goal is None:
+                goal = math.copysign(max(0, abs(pwm) - self.friction(i)) * .0045, pwm)
             self.speed[i] += (goal - self.speed[i]) * .4
         x, y, yaw = self.pose
         slip = 1 - abs(self.random.gauss(0, .015))

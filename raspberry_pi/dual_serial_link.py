@@ -1,6 +1,7 @@
 """Route one controller API to two independently supervised USB ESP32 boards."""
 from dataclasses import replace
 import os
+import threading
 import time
 from protocol import delta32
 from serial_link import SerialLink
@@ -11,10 +12,14 @@ MAX_AGE = .25
 EXCAVATOR_ACK_S = .35
 # Shorter wait once this board has already failed to answer on this connection.
 EXCAVATOR_DEAF_ACK_S = .2
+# The boards stop after 0.3 s without a command. Planning can hold up the control loop for
+# longer now and then, so the last command is repeated, but only for this long: a control
+# loop that has really stopped still stops the rover.
+REPEAT_AFTER_S, REPEAT_UNTIL_S = .09, .5
 
 
 class DualSerialLink:
-    def __init__(self, wheel_port, excavator_port, *, link_factory=SerialLink, clock=time.monotonic):
+    def __init__(self, wheel_port, excavator_port, *, link_factory=SerialLink, clock=time.monotonic, keep_alive=False):
         if not wheel_port or not excavator_port or os.path.realpath(wheel_port) == os.path.realpath(excavator_port):
             raise ValueError('Two distinct wheel/excavator USB ports are required')
         self.clock = clock
@@ -35,8 +40,36 @@ class DualSerialLink:
         self.wheels_only = False
         self.excavator_answered = False
         self.excavator_deaf = False
+        self.repeat = None          # (time, wheel epoch, arm epoch, wheel fields, arm fields)
+        self.repeating = threading.Lock()
+        if keep_alive:
+            threading.Thread(target=self._keep_alive, daemon=True).start()
+
+    def _keep_alive(self):
+        while not self.closed and not self.failure:
+            time.sleep(.04)
+            self.repeat_last(self.clock())
+
+    def repeat_last(self, now):
+        with self.repeating:
+            last = self.repeat
+            if last is None or not REPEAT_AFTER_S < now - last[0] < REPEAT_UNTIL_S:
+                return
+            for link, epoch, fields in ((self.wheels, last[1], last[3]), (self.excavator, last[2], last[4])):
+                packet = link.latest
+                if fields is None or packet is None or packet.mode != 3 or packet.fault or packet.epoch != epoch:
+                    continue
+                try:
+                    link.send_keyboard(packet, **fields)
+                except (OSError, RuntimeError, ValueError):
+                    pass        # the control loop reports a broken link
+
+    def _forget_command(self):
+        with self.repeating:    # waits for a repeat under way, so nothing follows a STOP
+            self.repeat = None
 
     def stop_all(self):
+        self._forget_command()
         self.requested_mode = 0
         # Issue neutral commands and STOP independently, including during mode changes.
         for link in (self.wheels, self.excavator):
@@ -87,7 +120,11 @@ class DualSerialLink:
             if any((p.fault or p.mode == 1 or old.mode == 3 and p.mode != 3)
                    and not (self.requested_mode == 3 and old.mode == p.mode == 0 and p.fault == 2)
                    for old, p in zip(self.previous, pair)):
-                self._fail('An ESP32 faulted or radio took over; both controllers stopped')
+                names = {1: 'emergency stop', 2: 'switched to STOP', 4: 'setup fault', 8: 'no command for 0.3 s', 16: 'encoder fault'}
+                why = '; '.join(f'{name}: ' + (', '.join(text for bit, text in names.items() if p.fault & bit)
+                                               or f'mode {p.mode}') for name, p in (('wheels', w), ('excavator', a))
+                                if p.fault or p.mode != 3)
+                self._fail(f'An ESP32 faulted or radio took over; both controllers stopped ({why})')
         signature = (w.epoch, a.epoch)
         if self.signature != signature:
             self.generation = (self.generation + 1) & 0xffffffff
@@ -148,6 +185,7 @@ class DualSerialLink:
     def request_mode(self, packet, mode):
         if mode not in (0, 1, 2, 3):
             raise ValueError('Invalid mode')
+        self._forget_command()
         w, a = self._packets(packet, mode_request=mode)
         try:
             self.requested_mode = mode
@@ -195,12 +233,16 @@ class DualSerialLink:
             self._fail('Both controllers must acknowledge keyboard mode')
         if degraded and (boom or bucket or implements):
             self._fail('Excavator board is not accepting USB commands')
+        self._forget_command()
         try:
             # Each board receives only the fields it owns, with its own clock/epoch.
             self.wheels.send_keyboard(w, left, right)
             if degraded:
                 return
             self.excavator.send_keyboard(a, 0, 0, boom, bucket, implements)
+            with self.repeating:
+                self.repeat = (self.clock(), w.epoch, a.epoch, {'left': left, 'right': right},
+                               None if degraded else {'boom': boom, 'bucket': bucket, 'implements': implements})
         except Exception as exc:
             self._fail(exc)
 

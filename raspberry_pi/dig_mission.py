@@ -361,6 +361,7 @@ class DigMission:
         # The first pictures after a turn are blurred: always wait for several sharp ones.
         ready = looked > LOOK_S and len(self.pictures) >= PICTURES or looked > 3 * LOOK_S
         if locked:
+            nav.navigator.watch_pivot(tuple(nav.ekf.state[:3]), search.side)
             if self.locked_at is None:
                 self.locked_at = now
             if now - self.locked_at < 1.5 or nav.visible_tag_ids(now) and not ready:

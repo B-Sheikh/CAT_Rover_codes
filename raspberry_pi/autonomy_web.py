@@ -937,7 +937,7 @@ class RoverControl:
                                 link.request_competition_mode(pkt)
                     elif self.camera_drive_ready:
                         if (any(command.wheels) or not self.cfg['lidar_odometry']) and (
-                                time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']):
+                                time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s'] + .25):
                             # Brake for a late scan; only a lasting loss ends the mission.
                             self.scan_late_since = self.scan_late_since or now
                             if now - self.scan_late_since > 2.5:

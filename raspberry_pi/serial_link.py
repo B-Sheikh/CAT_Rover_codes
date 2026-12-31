@@ -12,6 +12,7 @@ class SerialLink:
         self.error = None
         self.seq = 0
         self.lock = threading.Lock()
+        self.sending = threading.Lock()     # the keep-alive sender writes too
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._read, daemon=True)
         self.thread.start()
@@ -46,10 +47,15 @@ class SerialLink:
             return self.latest
 
     def send(self, pkt, left_mps=0, right_mps=0):
-        self.seq = (self.seq + 1) & 0xffffffff
-        data = command(pkt, self.seq, round(left_mps * 1000), round(right_mps * 1000))
-        if self.ser.write(data) != len(data):
-            raise RuntimeError('Incomplete serial write')
+        self._write(lambda seq: command(pkt, seq, round(left_mps * 1000), round(right_mps * 1000)),
+                    'Incomplete serial write')
+
+    def _write(self, build, problem):
+        with self.sending:
+            self.seq = (self.seq + 1) & 0xffffffff
+            data = build(self.seq)
+            if self.ser.write(data) != len(data):
+                raise RuntimeError(problem)
 
     def close(self):
         try:
@@ -67,21 +73,16 @@ class SerialLink:
     def request_mode(self, pkt, mode):
         if mode not in (0, 1, 2, 3):
             raise ValueError('Mode must be STOP, MANUAL, AUTO or KEYBOARD')
-        self.seq = (self.seq + 1) & 0xffffffff
-        data = frame(f'R,{pkt.epoch},{self.seq},{pkt.ms},{mode}')
-        if self.ser.write(data) != len(data):
-            raise RuntimeError('Incomplete mode request')
+        self._write(lambda seq: frame(f'R,{pkt.epoch},{seq},{pkt.ms},{mode}'), 'Incomplete mode request')
 
     def send_keyboard(self, pkt, left=0, right=0, boom=0, bucket=0, implements=False):
-        self.seq = (self.seq + 1) & 0xffffffff
-        data = keyboard_command(pkt, self.seq, left, right, boom, bucket, implements)
-        if self.ser.write(data) != len(data):
-            raise RuntimeError('Incomplete keyboard write')
+        self._write(lambda seq: keyboard_command(pkt, seq, left, right, boom, bucket, implements),
+                    'Incomplete keyboard write')
 
 
 def controller_link(config, *, single_factory=SerialLink):
     """Keep legacy single-board operation explicit; never silently omit a dual board."""
     if config.get('controller_layout', 'single') == 'dual':
         from dual_serial_link import DualSerialLink
-        return DualSerialLink(config['controller_port'], config['excavator_port'])
+        return DualSerialLink(config['controller_port'], config['excavator_port'], keep_alive=True)
     return single_factory(config['controller_port'])

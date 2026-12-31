@@ -27,6 +27,8 @@ def measured(case, world, sign):
     case.addCleanup(change.stop)
     raw = json.loads(world.path.read_text())
     raw.update(SHAPE, margin_m=float(os.environ.get('MARGIN', .08)))
+    raw['pivot_centres'] = {'left': [-.05, -.12], 'right': [-.10, -.26]}
+    raw['camera_drive_max_pwm'] = int(os.environ.get('CEILING', 255))
     raw['dig_mission']['rounds'] = int(os.environ.get('ROUNDS', 0))
     raw['assumed_samples']['camera_extrinsics'] = dict(CAMERA_MOUNT)
     for tag in raw['assumed_samples']['tag_map']:
@@ -41,6 +43,11 @@ def stiff_floor(world):
         mine, other = world.wheels.pwm[side], world.wheels.pwm[1 - side]
         return 260 if not other else 100 if mine * other < 0 else 75
     world.friction = friction
+
+
+def weak_right_reverse(world):
+    """Log of 31 Dec 2026: at -200 the right side hardly moves backwards."""
+    world.drive_speed = lambda side, pwm: -max(0, -pwm - 150) * .0012 if side == 1 and pwm < 0 else None
 
 
 def busy_computer(world, every=9., late=.8):
@@ -107,6 +114,10 @@ class MeasuredRoverTests(unittest.TestCase):
 
     def test_sticking_wheels_are_retried(self):
         self.play(CorridorWorld(self), 'sticking', sticking_wheels)
+
+    def test_weak_right_reverse(self):
+        world = CorridorWorld(self)
+        self.play(world, 'weak right reverse', weak_right_reverse)
 
     def test_bare_walls(self):
         world = CorridorWorld(self, boxes=())

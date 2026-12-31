@@ -225,6 +225,11 @@ def validate(c):
         raise ValueError('lidar_self_mask_enabled must be boolean')
     if not isinstance(c['navigation_allow_reverse'],bool):
         raise ValueError('navigation_allow_reverse must be boolean')
+    centres = c.get('pivot_centres')
+    if centres is not None and (not isinstance(centres, dict) or set(centres) != {'left', 'right'} or any(
+            not isinstance(p, list) or len(p) != 2 or any(type(v) not in (int, float) or not abs(v) <= .4 for v in p)
+            for p in centres.values())):
+        raise ValueError('pivot_centres needs left and right as [ahead, left] in metres, each within 0.4')
     masks=c['lidar_frame_masks']
     if not isinstance(masks,list) or len(masks)>8:
         raise ValueError('lidar_frame_masks: expected up to eight confirmed frame rectangles')

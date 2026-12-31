@@ -53,4 +53,6 @@ def reading(nav, packet, command, now):
             'points': len(scan.points) if scan else None, 'scan_age': round(now - scan.received, 2) if scan else None,
             'track': odom and {'pose': rounded(odom.pose), 'v': round(odom.v, 3), 'w': round(odom.w, 3), 'unfixed': round(odom.unfixed, 2)},
             'problem': nav.motion.problem if nav.motion else '', 'asked': rounded(command.wheels),
-            'pwm': packet.wheel_output_pwm if packet else None}
+            'pwm': packet.wheel_output_pwm if packet else None, 'counts': packet.counts if packet else None,
+            'took_ms': round(1000 * (time.monotonic() - now)), 'goal': getattr(nav.navigator, 'goal', None),
+            'turns_about': {k: rounded(v) for k, v in nav.navigator.pivot_centre.items()}}

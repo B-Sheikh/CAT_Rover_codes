@@ -262,6 +262,8 @@ class CompetitionNavigator:
     def __init__(self,cfg):
         self.cfg=cfg;self.mapper=ArenaObstacleMapper(cfg);self.follower=SmoothFollower();self.path=[];self.goal=None
         self.used_dig_cells=set()
+        known=self.cfg.get('pivot_centres') or {}
+        self.pivot_centre={side:tuple(known.get(name,(0.,0.))) for side,name in ((1,'left'),(-1,'right'))};self.pivot_learned=set()
         self.swing_side=self.turn_side=0;self.last_plan=0.;self.tight_until=-math.inf
 
     def target_cell_clear(self,goal):
@@ -388,6 +390,27 @@ class CompetitionNavigator:
     pivot=False
     PIVOT_SHARE=.6
 
+    def watch_pivot(self,pose,side):
+        """Learn from each turn on the spot which point of the rover really stays in place.
+
+        A side that is weaker in one direction moves that point well away from the middle."""
+        if not self.pivot:return
+        watched=getattr(self,'_watched',None)
+        if watched and side==watched['side']:
+            watched['turned']+=math.remainder(pose[2]-watched['last'][2],math.tau);watched['last']=pose
+            if abs(watched['turned'])<math.radians(100):return
+        if watched and watched['side'] and math.radians(40)<=abs(watched['turned'])<math.radians(200):
+            (x,y,yaw),(u,v,_),a=watched['from'],watched['last'],watched['turned']
+            dx=math.cos(yaw)*(u-x)+math.sin(yaw)*(v-y);dy=-math.sin(yaw)*(u-x)+math.cos(yaw)*(v-y)
+            p,q=1-math.cos(a),math.sin(a);size=p*p+q*q
+            found=(p*dx-q*dy)/size,(q*dx+p*dy)/size
+            scale=min(1.,.35/max(1e-6,math.hypot(*found)))
+            old=self.pivot_centre[watched['side']]
+            share=.5 if watched['side'] in self.pivot_learned else 1.
+            self.pivot_centre[watched['side']]=tuple(o+share*(f*scale-o) for o,f in zip(old,found))
+            self.pivot_learned.add(watched['side'])
+        self._watched={'side':side,'from':pose,'last':pose,'turned':0.}
+
     def turn_wheels(self,side,speed):
         if self.pivot:return -side*speed*self.PIVOT_SHARE,side*speed*self.PIVOT_SHARE
         return (0.,speed) if side>0 else (speed,0.)
@@ -451,7 +474,7 @@ class CompetitionNavigator:
 
     def _swing_room(self,pose,side,angle,seen):
         """Smallest clearance over the whole turn, allowing for wide skid-steer turns."""
-        x,y,yaw=pose;radius=0. if self.pivot else .65*self.cfg['track_width_m'];room=math.inf
+        x,y,yaw=pose;radius=side*self.pivot_centre[side][1] if self.pivot else .65*self.cfg['track_width_m'];room=math.inf
         steps=max(1,math.ceil(angle/.15))
         for i in range(1,steps+1):
             a=angle*i/steps

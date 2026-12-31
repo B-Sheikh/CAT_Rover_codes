@@ -16,7 +16,7 @@ from motion_control import SmoothFollower
 STEP_M = .15
 SWING_STEP = math.radians(15)
 SWING_MPS = .20
-SLICE_S, LIMIT_S = .05, 4.
+SLICE_S, LIMIT_S = .03, 4.
 TIGHT_M = -.03              # used only when the rover already stands within the margin
 CREEP_MPS = .08
 CROWDED = 1.5               # extra cost per metre where there is little room to spare
@@ -30,6 +30,12 @@ class ForwardRoute:
         self.grid = navigator.mapper.grid
         # Skid steering turns wider than wheel speeds suggest: 0.65 instead of 0.5 track.
         self.swing_radius = .65 * self.cfg['track_width_m']
+        self._make_shapes()
+        self.maps = {}
+        self.follower = SmoothFollower()
+        self.reset()
+
+    def _make_shapes(self):
         self.shapes = []        # per move: cost, end turn, poses along it relative to its start
         for curve in (0., 1/1.2, -1/1.2, 1/.6, -1/.6, 1/self.swing_radius, -1/self.swing_radius):
             swing = abs(curve) > 1/.4
@@ -37,15 +43,15 @@ class ForwardRoute:
             poses = []
             for part in (.5, 1.):
                 s = length * part
-                if swing and navigator.pivot:
-                    poses.append((0., 0., curve*s))
+                if swing and self.nav.pivot:
+                    # Around the point where the real rover turns, which is not quite its middle.
+                    cx, cy = self.nav.pivot_centre[1 if curve > 0 else -1]
+                    co, si = math.cos(curve*s), math.sin(curve*s)
+                    poses.append((cx - co*cx + si*cy, cy - si*cx - co*cy, curve*s))
                     continue
                 poses.append((math.sin(curve*s)/curve if curve else s, (1-math.cos(curve*s))/curve if curve else 0., curve*s))
             self.shapes.append((length + (.08 if swing else 0.), poses))
         self.local = np.array([p for _, poses in self.shapes for p in poses])
-        self.maps = {}
-        self.follower = SmoothFollower()
-        self.reset()
 
     def reset(self):
         self.goal = self.search = None
@@ -184,6 +190,7 @@ class ForwardRoute:
             self.follower.commit(0., 0., self.cfg)
             return (0., 0.), 'PLANNING'
         move = ahead[0][0]
+        self.nav.watch_pivot(current, 0 if move not in SWINGS else 1 if move == SWINGS[0] else -1)
         if move in SWINGS:
             options, detail = [self.nav.turn_wheels(1 if move == SWINGS[0] else -1, SWING_MPS)], 'SWING'
             self.follower.commit(0., 0., self.cfg)
@@ -219,6 +226,7 @@ class ForwardRoute:
     def _look(self, current):
         self.tight = not self.grid.pose_clear(current)
         self.near_block = not self.route
+        self._make_shapes()
         self.search = self.plan(current, self.goal[:2], self.goal[2], extra_m=self._extra())
 
     def _continue_search(self, current, now):
