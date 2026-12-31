@@ -139,7 +139,7 @@ class FindAgain:
 def unseen(pose, craters, size, doubt):
     """Rover-frame points on crater rims and the course edge: the LiDAR shows neither.
 
-    `craters`: (x, y, radius); `size`: course width and height; `doubt`: possible position error."""
+    `craters`: (x, y, radius); `size`: course width and height, None without edge; `doubt`: possible position error."""
     x, y, yaw = pose
     spots = []
     for cx, cy, radius in craters:
@@ -147,7 +147,7 @@ def unseen(pose, craters, size, doubt):
         if math.dist((x, y), (cx, cy)) < radius + 1.5:
             angles = np.linspace(0., math.tau, max(12, math.ceil(math.tau * radius / .04)), endpoint=False)
             spots.append(np.stack((cx + radius*np.cos(angles), cy + radius*np.sin(angles)), 1))
-    width, height = size
+    width, height = size or (0., 0.)
     if doubt < x < width - doubt and doubt < y < height - doubt:
         near = np.arange(-1.2, 1.21, .04)
         for wall in (doubt, width - doubt):
@@ -195,21 +195,22 @@ class GetFree:
         return np.concatenate(kept) if kept else np.zeros((0, 2))
 
     def _choose(self, pose, points, edge, ground, hidden=None):
-        """(heading, metres, room). `edge(x, y)`: distance inside the course; `ground`: may drive there."""
+        """(heading, metres, room, edge respected while turning). `edge(x, y)`: distance inside the course; `ground`: may drive there."""
         points = np.asarray(points, float).reshape(-1, 2)
-        for room in self.ROOMS:
-            # `hidden(doubt)`: what the LiDAR cannot see, allowing for that position error.
-            every = points if hidden is None else np.concatenate((points, hidden(1.5 * room)))
+        # Beside or over the course edge every turn swings a corner out a little: better than staying.
+        for room, fenced in [(room, True) for room in self.ROOMS] + [(room, False) for room in self.ROOMS[1:]]:
+            # `hidden(doubt, fenced)`: what the LiDAR cannot see, allowing for that position error.
+            every = points if hidden is None else np.concatenate((points, hidden(1.5 * room, fenced)))
             plan = self._choose_with(room, pose, every, edge, ground)
             if plan is not None:
-                return (*plan, room)
+                return (*plan, room, fenced)
         return None
 
     def _choose_with(self, spare, pose, points, edge, ground):
         p = np.asarray(points, float).reshape(-1, 2)
         half_w, half_l = self.cfg['body_width_m']/2 + spare, self.cfg['body_length_m']/2
         best = []
-        outside = edge is not None and edge(*pose[:2]) < half_l
+        outside = edge is not None and edge(*pose[:2]) < half_l + .15
         for side in (1, -1):
             for i in range(13):
                 turn = side * i * math.tau / 24
@@ -264,7 +265,7 @@ class GetFree:
             if self.plan is None:
                 return None
             self.close = 0
-        heading, metres, room = self.plan
+        heading, metres, room, fenced = self.plan
         off = wrap(heading - pose[2])
         if abs(off) > 2.6:              # nearly half a turn: keep to the side that was checked
             off = self.side * abs(off)
@@ -275,7 +276,7 @@ class GetFree:
                 if points is not self.seen:
                     self.seen = points
                     every = points if hidden is None else np.concatenate(
-                        (np.asarray(points, float).reshape(-1, 2), hidden(1.5 * room)))
+                        (np.asarray(points, float).reshape(-1, 2), hidden(1.5 * room, fenced)))
                     clear = sweep_clear(every, self.cfg, side * min(abs(off), .5), max(.01, room - .02), self._centre(side))
                     self.close = 0 if clear else self.close + 1
                 if self.close >= STRAY_SCANS:

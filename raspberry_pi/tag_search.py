@@ -4,6 +4,7 @@ The camera blurs while turning, so the rover turns a little, stops, and looks.
 Speeds are measured by the LiDAR; its view behind the rover is partly hidden by the
 rover itself, so the ground around must be clear before starting.
 """
+from collections import deque
 import math
 
 import numpy as np
@@ -60,10 +61,39 @@ def sweep_clear(points, cfg, turn, room, centre=(0., 0.)):
     return not (touched & (depth > np.maximum(depth[0], 0.) + .003)).any()
 
 
+class Beside:
+    """Returns close to the rover, remembered for a few seconds of turning.
+
+    One thin scan misses a small rock, and none sees what is behind the rover. A return
+    counts once a second scan shows something at the same place: single ones are strays."""
+    NEAR_M, SAME_M, SCANS = .55, .07, 50
+
+    def __init__(self):
+        self.views = deque(maxlen=self.SCANS)
+
+    def add(self, points, pose):
+        p = np.asarray(points, float).reshape(-1, 2)
+        p = p[np.hypot(p[:, 0], p[:, 1]) < self.NEAR_M]
+        co, si = math.cos(pose[2]), math.sin(pose[2])
+        self.views.append(p @ np.array([[co, si], [-si, co]]) + pose[:2])
+
+    def around(self, pose):
+        """Rover-frame points seen at least twice."""
+        world = np.concatenate(self.views) if self.views else np.zeros((0, 2))
+        if not len(world):
+            return world
+        scan = np.repeat(np.arange(len(self.views)), [len(v) for v in self.views])
+        same = ((world[:, None] - world[None])**2).sum(axis=2) < self.SAME_M**2
+        world = world[(same & (scan[:, None] != scan[None])).any(axis=1)] - pose[:2]
+        co, si = math.cos(pose[2]), math.sin(pose[2])
+        return world @ np.array([[co, -si], [si, co]])
+
+
 class Mover:
     """One measured move at a time: ('turn', radians, left positive) or ('go', metres)."""
     def __init__(self, cfg, *, pivot):
         self.cfg, self.pivot, self.job = cfg, pivot, None
+        self.beside = Beside()
 
     def begin(self, kind, amount, pose, now):
         self.job, self.origin, self.began = (kind, amount), pose, now
@@ -82,7 +112,9 @@ class Mover:
             # real. The rover turns under 4 cm in that time, less than the room kept free.
             if points is not self.seen:
                 self.seen = points
-                self.close = 0 if turn_room(points, self.cfg, side, self.pivot) else self.close + 1
+                self.beside.add(points, pose)
+                self.close = (0 if turn_room(self.beside.around(pose), self.cfg, side, self.pivot)
+                              else self.close + 1)
             if self.close >= STRAY_SCANS:
                 raise TooClose('Something is too close to turn. Leave at least 0.6 m free around the rover')
             if self.close and done < math.radians(3):

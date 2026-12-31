@@ -204,7 +204,7 @@ class GetFreeTests(unittest.TestCase):
         # Beside a crater rim (true radius .4) that the LiDAR does not show.
         for angle in range(0, 360, 15):
             pose = (5. - .72, 2.5, math.radians(angle))
-            hidden = lambda doubt, pose=pose: unseen(pose, [(5., 2.5, .4)], (9., 5.), doubt)
+            hidden = lambda doubt, fenced, pose=pose: unseen(pose, [(5., 2.5, .4)], (9., 5.) if fenced else None, doubt)
             plan = GetFree(self.CFG, pivot=True)._choose(pose, [], lambda x, y: min(x, y, 9-x, 5-y), None, hidden)
             self.assertIsNotNone(plan)
             end = pose[0] + plan[1]*math.cos(plan[0]), pose[1] + plan[1]*math.sin(plan[0])
@@ -214,6 +214,35 @@ class GetFreeTests(unittest.TestCase):
         above = unseen((2., 4.7, math.pi/2), [], (9., 5.), 0.)
         self.assertAlmostEqual(min(x for x, _ in above), .3, 2)
         self.assertTrue(sweep_clear(above, self.CFG, .5, .015))
+
+    def test_a_small_rock_seen_now_and_then_is_remembered(self):
+        import math
+        from tag_search import Mover, TooClose
+        mover, motion = Mover(self.CFG, pivot=True), (0., .4)
+        mover.begin('turn', 2., (0., 0., 0.), 0.)
+        with self.assertRaises(TooClose):
+            for i in range(60):     # the rock at (0, .29) is in every fourth scan only
+                yaw = i * .02
+                rock = [(.29*math.sin(yaw), .29*math.cos(yaw))] if i % 4 == 0 else []
+                mover.step((0., 0., yaw), motion, rock + [(2., .5)], i * .1)
+        mover = Mover(self.CFG, pivot=True)
+        mover.begin('turn', 1., (0., 0., 0.), 0.)
+        for i in range(40):         # single strays at changing places do not stop it
+            stray = [(.28*math.cos(i*2.4), .28*math.sin(i*2.4))] if i in (3, 11, 20) else []
+            mover.step((0., 0., i * .02), motion, stray + [(2., .5)], i * .1)
+
+    def test_comes_back_from_beside_and_over_the_edge(self):
+        import math
+        from keep_going import GetFree, unseen
+        inside = lambda x, y: min(x, y, 9-x, 5-y)
+        for y in (4.62, 4.75, 4.88, 4.96, 5.05):
+            for angle in range(0, 360, 15):
+                pose = 6.2, y, math.radians(angle)
+                hidden = lambda doubt, fenced: unseen(pose, [], (9., 5.) if fenced else None, doubt)
+                plan = GetFree(self.CFG, pivot=True)._choose(pose, [], inside, None, hidden)
+                self.assertIsNotNone(plan, (y, angle))
+                end = pose[0] + plan[1]*math.cos(plan[0]), pose[1] + plan[1]*math.sin(plan[0])
+                self.assertGreater(inside(*end), min(.34, inside(*pose[:2]) + .05), (y, angle))
 
     def test_a_short_turn_needs_less_room_than_a_full_circle(self):
         from tag_search import sweep_clear, turn_room

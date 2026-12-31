@@ -398,8 +398,8 @@ class DigMission:
         edge = (lambda x, y: min(x, y, width - x, height - y)) if located else None
         ground = (lambda x, y: all(math.dist((x, y), c[:2]) > c[2] + keep or
                                    math.dist((x, y), c[:2]) > math.dist(pose[:2], c[:2]) for c in craters)) if located else None
-        hidden = (lambda doubt: unseen(pose, [(x, y, r - .08) for x, y, r in craters], (width, height), doubt)) if located else None
-        if not located:
+        hidden = (lambda doubt, fenced: unseen(pose, [(x, y, r - .08) for x, y, r in craters], (width, height) if fenced else None, doubt)) if located else None
+        if not located and self.home is None:
             # Somewhere in the start area, course edge unknown: stay near the place it was put.
             odom, here = nav.motion.odom, nav.motion.odom.pose
             if self.put_at is None or self.put_at[0] is not odom:
