@@ -60,7 +60,8 @@ def reading(nav, packet, command, now):
 
 def surroundings(nav, packet):
     """Whole scans and the gyro, so that a real run can be played back later."""
-    scan, gyro, course = nav.scan, nav.motion.gyro if nav.motion else None, getattr(nav, 'course', None)
+    # The newest scan, also while it cannot be matched: those are the ones worth looking at.
+    scan, gyro, course = nav.lidar.get() or nav.scan, nav.motion.gyro if nav.motion else None, getattr(nav, 'course', None)
     return {'scan_at': scan and round(scan.received, 3),
             'scan': scan and [[round(100 * x), round(100 * y)] for x, y in scan.points],
             'gyro': gyro and {'rate': packet and packet.imu_yaw_rate_radps, 'turned': round(gyro.angle, 4),

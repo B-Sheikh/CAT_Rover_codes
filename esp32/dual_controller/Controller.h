@@ -34,6 +34,7 @@ uint16_t txLen=0, txPos=0;
 bool imuValid=false;
 float imuYawRateRadps=0;
 uint32_t imuLastRead=0,imuSampleAt=0;
+uint8_t imuMisses=0;
 
 bool readMpuRegister(uint8_t reg,uint8_t &value){
   Wire.beginTransmission(0x68);Wire.write(reg);
@@ -45,10 +46,9 @@ bool writeMpuRegister(uint8_t reg,uint8_t value){
   return Wire.endTransmission()==0;
 }
 // Reading an absent MPU can crash the ESP32 I2C driver interrupt and reboot this
-// board. Check for its address first (no receive phase), and never retry a failed
-// sensor outside STOP.
+// board. Check for its address first (no receive phase).
 void connectImu(){
-  imuLastRead=millis();
+  imuLastRead=millis();imuMisses=0;
   Wire.beginTransmission(0x68);
   if(Wire.endTransmission()!=0){imuValid=false;return;}
   uint8_t identity=0;
@@ -59,15 +59,23 @@ void connectImu(){
 void initializeSensors(){
   // The MPU-6500 is wired to role 2 on GPIO21/22 alongside its encoder inputs.
   if(CONTROLLER_ROLE!=2)return;
-  Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(400000);Wire.setTimeOut(5);
+  // 100 kHz: motor noise disturbs a slow bus less, and one reading still takes under 1 ms.
+  Wire.begin(IMU_SDA,IMU_SCL);Wire.setClock(100000);Wire.setTimeOut(5);
   connectImu();
 }
 void readWheelImu(uint32_t now){
   if(CONTROLLER_ROLE!=2)return;
-  if(!imuValid){if(mode==0 && now-imuLastRead>=1000)connectImu();return;}
+  // Runs of 31 Dec 2026: starting the motors disturbed one reading, and the gyro then stayed
+  // off for the whole drive. A few misses are normal; after more, set the sensor up again,
+  // also while driving (it may have lost its settings in a supply dip).
+  if(!imuValid){if(now-imuLastRead>=(mode==0?1000u:200u))connectImu();return;}
   if(now-imuLastRead<5)return;
   imuLastRead=now;Wire.beginTransmission(0x68);Wire.write(0x47);
-  if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)2)!=2){imuValid=false;return;}
+  if(Wire.endTransmission(false)!=0 || Wire.requestFrom((uint8_t)0x68,(uint8_t)2)!=2){
+    if(++imuMisses>=5)imuValid=false;
+    return;
+  }
+  imuMisses=0;
   int16_t raw=(int16_t)(((uint16_t)Wire.read()<<8)|Wire.read());
   imuYawRateRadps=(raw/131.0f)*(3.14159265358979323846f/180.0f);imuSampleAt=now;imuValid=true;
 }

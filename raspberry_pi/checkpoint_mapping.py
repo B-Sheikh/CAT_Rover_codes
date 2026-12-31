@@ -11,15 +11,16 @@ def transform(points, pose):
     return np.asarray(points) @ np.array([[c,s],[-s,c]]) + np.asarray(pose[:2])
 
 
-def match_scan(previous, current, previous_pose, predicted_pose):
+def match_scan(previous, current, previous_pose, predicted_pose, least=60):
     """Trimmed point-to-line SE(2) ICP, odometry seed, bounded correction.
 
     Requires geometric spread, correspondence coverage and residual checks.
+    `least`: returns needed in both scans; three quarters of that must fit a surface.
     Repetitive scenes can still be ambiguous; this is local registration only.
     """
     source=np.asarray(current.points,dtype=float)[::max(1,math.ceil(len(current.points)/400))]
     target=transform(np.asarray(previous.points,dtype=float)[::max(1,math.ceil(len(previous.points)/400))],previous_pose)
-    if len(source)<60 or len(target)<60 or not np.isfinite(source).all() or not np.isfinite(target).all():
+    if len(source)<least or len(target)<least or not np.isfinite(source).all() or not np.isfinite(target).all():
         raise RuntimeError('Insufficient scan points for correction')
     before=target-np.roll(target,1,axis=0);after=np.roll(target,-1,axis=0)-target
     tangent=before+after;length=np.linalg.norm(tangent,axis=1)
@@ -34,7 +35,7 @@ def match_scan(previous, current, previous_pose, predicted_pose):
         good=near&valid[idx]
         # Far returns stand too wide apart to give a surface direction. They still show
         # that both scans see the same place, so overlap and direction count separately.
-        if good.sum()<45 or near.mean()<0.65:
+        if good.sum()<.75*least or near.mean()<0.65:
             raise RuntimeError('Low scan overlap; correction rejected')
         # Trim within surface-normal groups. Global trimming can discard every
         # end-wall return in a narrow corridor because the long side walls have

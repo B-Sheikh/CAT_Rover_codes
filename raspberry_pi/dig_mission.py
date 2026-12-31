@@ -285,10 +285,10 @@ class DigMission:
             return MissionCommand()
         except TrackingGapError as exc:
             self.trouble = str(exc)
-            if not nav.localization.locked:
-                self._look_around(nav, now)     # still beside the tags: simply look again from here
+            if not nav.localization.locked and nav.motion.odom.landmarks.count < 30:
+                self._look_around(nav, now)     # nothing mapped yet: simply look again from here
             else:
-                self.lost_since = now
+                self.lost_since = now           # keep the map and the tags seen so far
                 self.route = self.free = None
                 if self.search is not None:
                     self.search.mover.job = None

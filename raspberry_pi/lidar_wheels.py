@@ -21,7 +21,10 @@ PRECISE_STILL = .006, math.radians(.5)  # calibration legs need the finer step
 SEARCH_S = 4.
 # On open ground a scan has few returns, and the real LiDAR loses many of those (40 to 110 in
 # practice, 31 Dec 2026). Whether they fix the motion is decided by the match, not their number.
-OPEN_MIN_POINTS = 15
+OPEN_MIN_POINTS = 8
+# With scans this thin, stay parked at the start until the map holds enough landmarks to be
+# matched (or this long): the turn would otherwise begin with nothing to compare against.
+RICH_SCAN, START_MARKS, START_S = 150, 60, 3.
 
 
 def lidar_motion_config(cfg):
@@ -54,6 +57,7 @@ class LidarWheels:
         self.problem = ''
         self.finder = None
         self.powered_at = -math.inf
+        self.collecting_since = self.gathered = None
 
     def find_again(self, scan, now):
         """After losing track, standing still: how far it moved (forward, left, turn) or None."""
@@ -72,6 +76,16 @@ class LidarWheels:
         self.sample = self.sample and (self.sample[0], 0.)
         return moved
 
+    def _collecting(self, scan, now):
+        """Still gathering the first landmarks, parked before the first move."""
+        if (self.odom.previous is not None or self.pushed or now - self.powered_at <= .5
+                or not self.cfg['open_space_mode'] or scan is None or len(scan.points) >= RICH_SCAN):
+            return False
+        if self.collecting_since is None:
+            self.collecting_since = now
+        self.odom.gather(scan)
+        return self.odom.landmarks.count < START_MARKS and now - self.collecting_since < START_S
+
     @property
     def started(self):
         return self.sample is not None
@@ -85,8 +99,19 @@ class LidarWheels:
             self.powered_at = now
         self.gyro.feed(packet, now, self.powered_at)
         if scan is None or scan.received != self.stamp:
+            if scan is not None and scan.received == self.gathered:
+                return None
+            if self._collecting(scan, now):
+                self.gathered, self.problem = scan.received, 'collecting the first landmarks'
+                return None
             try:
                 if scan is None or len(scan.points) < self.least:
+                    self.odom.moving = now - self.powered_at <= .5
+                    self.odom.tries += 1
+                    if self.odom.bridge(scan):
+                        self.problem = ''
+                        self._advance(scan.received)
+                        return self._packet(packet)
                     raise RuntimeError(f'only {len(scan.points) if scan else 0} LiDAR returns')
                 self.odom.track(scan, now, self.powered_at, steady=True)
             except TrackingGapError:
@@ -101,6 +126,9 @@ class LidarWheels:
                 return None
             self.problem = ''
             self._advance(scan.received)
+        return self._packet(packet)
+
+    def _packet(self, packet):
         if self.sample is None:
             return None
         counts, rate = self.sample

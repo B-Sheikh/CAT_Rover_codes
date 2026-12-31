@@ -34,6 +34,35 @@ def mean_angle(values):
     return math.atan2(sum(map(math.sin, values)), sum(map(math.cos, values)))
 
 
+def map_direction(points):
+    """Direction of the walls in a whole map, modulo a quarter turn, or None if unclear.
+
+    Seen along a wall all its landmarks fall into one place. A map gathered over a full turn
+    shows this even when each single revolution has too few returns for it."""
+    p = np.asarray(points, float).reshape(-1, 2)
+    if len(p) < 30:
+        return None
+    p = p - p.mean(axis=0)
+
+    def score(angle):
+        co, si = math.cos(angle), math.sin(angle)
+        total = 0.
+        for line in (co*p[:, 0] + si*p[:, 1], -si*p[:, 0] + co*p[:, 1]):
+            for shift in (0., .5):      # a wall on the border between two bins counts as well
+                total += float((np.bincount((line / .06 + shift + 1000).astype(int)).astype(float)**2).sum())
+        return total
+    angles = np.radians(np.arange(0., 90., 1.))
+    scores = np.array([score(a) for a in angles])
+    best = float(angles[int(scores.argmax())])
+    away = np.abs((angles - best + QUARTER/2) % QUARTER - QUARTER/2)
+    if scores.max() < 1.25 * scores[away > math.radians(12)].max():
+        return None
+    near = best + np.radians(np.arange(-3., 3.01, .25))
+    fine = np.array([score(a) for a in near])
+    weight = np.maximum(fine - .5 * (fine.max() + np.median(fine)), 0.)
+    return float((near * weight).sum() / weight.sum()) % QUARTER if weight.sum() > 0 else best % QUARTER
+
+
 class CourseFix:
     def __init__(self, cfg):
         self.size = cfg['arena_width_m'], cfg['arena_height_m']
@@ -41,6 +70,7 @@ class CourseFix:
                         for t in cfg['assumed_samples']['tag_map']}
         self.sightings = {}         # tag: [(x, y, distance, direction of the course, rover x, rover y)]
         self.here = {}              # tag: sightings since the rover last moved
+        self.mapped = None          # wall direction from the whole map
         self.walls = []             # wall directions in the LiDAR map, one per place looked from
         self.exchanged = False
         self.frozen = False
@@ -77,6 +107,8 @@ class CourseFix:
     # ---- deciding ----
 
     def _wall_direction(self):
+        if self.mapped is not None:
+            return self.mapped
         if not self.walls:
             return None
         # Looks from several headings must agree, otherwise these are rocks and not walls.

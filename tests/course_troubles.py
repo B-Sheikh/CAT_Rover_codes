@@ -378,3 +378,29 @@ def gyro_shaking(world, noise=.12, wander=.0004):
             rough = noise if any(world.wheels.pwm) else .003
             world.excavator.latest = replace(now, imu_yaw_rate_radps=now.imu_yaw_rate_radps + rnd.gauss(0, rough) + wander * start() / 6)
     world.sense = shaken
+
+
+def starved_lidar(world, most=48, every=9., gap=1.2):
+    """Runs of 31 Dec 2026: at most some 50 returns, and for moments hardly any at all."""
+    convert, luck, passed = landmarks.convert_scan, np.random.default_rng(5), since(world)
+
+    def starved(raw, cfg, start, stamps):
+        count = int(luck.integers(0, 10)) if passed() % every < gap else int(luck.integers(int(.7 * most), most + 1))
+        keep = sorted(luck.permutation(len(raw))[:count])
+        return convert([raw[i] for i in keep], cfg, start, [stamps[i] for i in keep])
+    change = patch.object(landmarks, 'convert_scan', starved)
+    change.start()
+    world.case.addCleanup(change.stop)
+
+
+def gyro_dies_with_motors(world):
+    """Firmware up to 31 Dec 2026: the gyro was gone from the first motor start on."""
+    sense, gone = world.sense, []
+
+    def dying():
+        sense()
+        if any(world.wheels.pwm):
+            gone.append(1)
+        if gone:
+            world.excavator.latest = replace(world.excavator.latest, imu_valid=False)
+    world.sense = dying

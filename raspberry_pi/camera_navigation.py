@@ -137,6 +137,8 @@ class CameraNavigation:
             return
         if self.localization.locked and self.frame is None:
             return                      # found again on the old map
+        if ready[1]:
+            self._measure_walls()
         frame = course.both() or (course.single() if self.alone else None)
         if frame is not None:
             self._lay_course(frame)
@@ -170,14 +172,28 @@ class CameraNavigation:
         if self.course is None or self.localization.locked:
             return False
         self.alone = True
+        self._measure_walls()
         frame = self.course.both() or self.course.single()
         if frame is not None:
             self._lay_course(frame)
         return frame is not None
 
     def freeze_course(self):
-        if self.course is not None:
-            self.course.frozen = True
+        """The full turn is done: work out the course once more from everything seen, then keep it."""
+        course = self.course
+        if course is None or course.frozen:
+            return
+        if course.sightings:
+            self._measure_walls()
+            frame = course.both() or course.single()
+            if frame is not None:
+                self._lay_course(frame)
+        course.frozen = True
+
+    def _measure_walls(self):
+        from course_fix import map_direction
+        own = self.motion.odom.landmarks
+        self.course.mapped = map_direction(own.xy[:own.count])
 
     def course_map(self):
         """The landmarks in course coordinates, for the saved map."""

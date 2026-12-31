@@ -16,7 +16,7 @@ from navigation import Grid, collision_free, wrap
 from wheel_speed import WheelSpeedPwm
 from motion_control import SmoothFollower, forward_wheels, remaining_path, observed_path_clear, soften_path
 from protocol import delta32
-from static_map import StaticMap
+from static_map import StaticMap, to_world
 
 
 # Coasting it may have done since: metres ahead, radians turned.
@@ -47,9 +47,17 @@ class TrackingGapError(RuntimeError):
     """Lost continuity; motion stays forbidden until stopped relocalization."""
 
 
+# The real LiDAR gives 40 to 110 returns in a room (31 Dec 2026). Whether that is enough is
+# decided by how well they fix the pose, not by their number.
+THIN_SCAN = 24
+# A turn on the spot goes on this many revolutions without a match, longer with the gyro;
+# driving, where an error would add up, only the last number.
+BRIDGE, BRIDGE_GYRO, BRIDGE_DRIVE = 3, 15, 2
+
+
 def register_scan(*args):
     try:
-        return match_scan(*args)
+        return match_scan(*args, least=THIN_SCAN)
     except RuntimeError as exc:
         raise ScanTrackingError(str(exc)) from exc
 
@@ -74,6 +82,7 @@ class LidarOdometry:
         self.landmarks = StaticMap()
         self.gyro = None            # GyroHeading, when the excavator board has one
         self.gyro_turn = None       # what it measured since the last accepted scan
+        self.bridged = 0            # revolutions in a row placed without a match
         self.resumed = False        # found again on its map: that map stays as it is
 
     def deskew(self, scan):
@@ -88,31 +97,35 @@ class LidarOdometry:
         y = travel * np.sin(turn / 2) + si * points[:, 0] + co * points[:, 1]
         return replace(scan, points=tuple(zip(x.tolist(), y.tolist())), return_times=())
 
-    def track_landmarks(self, scan, prediction, freedom=MOVING):
+    def track_landmarks(self, scan, prediction, freedom=MOVING, strict=False):
         """Pose against where each static landmark was first seen, or None if unsure.
 
         Turning faster or slower than predicted can settle on a slightly turned pose that
         only part of the scan supports, and get worse every revolution. So when support is
         weak, start from a few other headings too and keep what most returns agree on."""
-        best = self._landmark_fix(scan, prediction, freedom)
+        best = self._landmark_fix(scan, prediction, freedom, strict)
         if freedom[1] <= GYRO_RAD:
             return best if best and best[1]['overlap'] >= WEAK else None
         if best is None or best[1]['overlap'] < STRONG:
             x, y, yaw = prediction
             for turn in (.07, -.07, .14, -.14):
-                other = self._landmark_fix(scan, (x, y, wrap(yaw + turn)), freedom)
+                other = self._landmark_fix(scan, (x, y, wrap(yaw + turn)), freedom, strict)
                 if other and (best is None or other[1]['overlap'] > best[1]['overlap'] + .05):
                     best = other
         return best if best and best[1]['overlap'] >= WEAK else None
 
-    def _landmark_fix(self, scan, prediction, freedom):
+    def _landmark_fix(self, scan, prediction, freedom, strict=False):
         spread = np.diag((freedom[0]**2, freedom[0]**2, freedom[1]**2))
         match = self.landmarks.match(scan.points, prediction, spread)
         if match is None:
             return None
         noise = match['noise']
         # A corridor or a lone object leaves a direction open: use scan registration.
-        if np.linalg.eigvalsh(noise[:2, :2])[-1] > .02**2 or noise[2, 2] > .015**2 and freedom[1] > GYRO_RAD:
+        weak = np.linalg.eigvalsh(noise[:2, :2])[-1] > .02**2 or noise[2, 2] > .015**2 and freedom[1] > GYRO_RAD
+        # Standing or turning on the spot the rover cannot slip away along that direction: when
+        # nearly every return agrees with the map, `step` below simply keeps the prediction there.
+        if weak and (strict or self.moving and abs(self.v) > .15 or match['inliers'] < 10
+                     or match['inliers'] < .8 * match['known']):
             return None
         offset = np.subtract(match['pose'], prediction)
         offset[2] = wrap(offset[2])
@@ -120,7 +133,7 @@ class LidarOdometry:
         if math.hypot(*step[:2]) > .12 or abs(step[2]) > math.radians(8):
             return None
         return (tuple(float(a+b) for a, b in zip(prediction[:2], step)) + (wrap(float(prediction[2]+step[2])),),
-                {'rmse_m': match['rms_m'], 'overlap': match['inliers'] / len(self.landmarks._thin(scan.points)),
+                {'weak': bool(weak), 'rmse_m': match['rms_m'], 'overlap': match['inliers'] / len(self.landmarks._thin(scan.points)),
                  'translation_correction_m': float(math.hypot(*step[:2])), 'yaw_correction_rad': float(abs(step[2]))})
 
     def gather(self, scan):
@@ -148,7 +161,7 @@ class LidarOdometry:
             guesses = [self.pose] + [(x + ahead*co, y + ahead*si, wrap(yaw + turn)) for ahead, turn in places]
         best = None
         for guess in guesses:
-            found = self.track_landmarks(scan, guess)
+            found = self.track_landmarks(scan, guess, strict=True)
             if found and found[1]['overlap'] >= .7 and (best is None or found[1]['overlap'] > best[1]['overlap']):
                 best = found
         if best is None:
@@ -244,7 +257,7 @@ class LidarOdometry:
         for self.v, self.w in guesses:
             try:
                 result = self.update(still, now)
-                self.tries = 0
+                self.tries = self.bridged = 0
                 return result
             except ScanTrackingError as exc:
                 failure = failure or exc
@@ -264,7 +277,49 @@ class LidarOdometry:
                 return self.update(scan, now)
             except ScanTrackingError:
                 self.previous, self.reference_scan = kept[:2]
+        if self.bridge(scan):
+            return True
         raise failure
+
+    def bridge(self, scan):
+        """Too little to match in this revolution: go on when the pose is known anyway.
+
+        Standing still it does not change, unless the returns show another place. A turn on
+        the spot continues as measured last, or as the gyro says, for a short while."""
+        if self.previous is None or scan is None:
+            return False
+        dt = scan.received - self.previous.received
+        if not 0 < dt <= self.cfg.get('lidar_tracking_max_gap_s', self.cfg['lidar_max_age_s']):
+            return False
+        x, y, yaw = self.pose
+        if not self.moving:
+            if self.tries < 3 or not self._same_place(scan.points):
+                return False
+            self.v = self.w = self.speed = 0.
+        else:
+            known = self.gyro.turn(self.previous.received, scan.received) if self.gyro is not None and dt < 1. else None
+            most = BRIDGE_DRIVE if abs(self.v) > .12 else BRIDGE if known is None else BRIDGE_GYRO
+            if self.bridged >= most or dt > .4:
+                return False
+            if known is not None:
+                self.w = known / dt
+            elif abs(self.w) < .05 and abs(self.v) < .05:
+                return False
+            middle = yaw + self.w * dt / 2
+            self.pose = x + self.v*math.cos(middle)*dt, y + self.v*math.sin(middle)*dt, wrap(yaw + self.w*dt)
+            self.unfixed += abs(self.v) * dt
+            self.tries = 0
+        self.bridged += 1
+        self.previous = scan
+        return True
+
+    def _same_place(self, points):
+        known = self.landmarks.xy[:self.landmarks.count]
+        if len(points) < 6 or len(known) < 12:
+            return True             # nothing that could show otherwise
+        world = to_world(np.asarray(points, float), self.pose)
+        nearest = ((world[:, None] - known[None])**2).sum(axis=2).min(axis=1)
+        return bool((nearest < .15**2).mean() >= .6)
 
     def update(self, scan, now):
         if not scan_usable(scan, self.cfg, now):
@@ -328,7 +383,7 @@ class LidarOdometry:
                 elif self.moving:
                     self.gyro.wrong = 0
             self.pose, self.match = pose, match
-            self.unfixed = 0. if tracked is not None else self.unfixed + distance
+            self.unfixed = 0. if tracked is not None and not match['weak'] else self.unfixed + distance
             self.remember(scan, pose, tracked is not None)
         else:
             # Test observability before allowing the first nonzero command.
@@ -336,9 +391,12 @@ class LidarOdometry:
                 _, self.match = register_scan(scan, scan, self.pose, self.pose)
             except ScanTrackingError:
                 known = self.track_landmarks(scan, self.pose, PARKED)     # from `gather`
-                if known is None:
+                if known is not None:
+                    self.match = known[1]
+                elif self.moving or self.tries < 8 or self.landmarks.count < 12:
                     raise
-                self.match = known[1]
+                else:       # parked: this place is the origin, whatever a thin scan can prove
+                    self.match = {'rmse_m': 0., 'overlap': 1., 'translation_correction_m': 0., 'yaw_correction_rad': 0.}
             self.speed = 0.
             self.remember(scan, self.pose, False)
         self.previous = scan

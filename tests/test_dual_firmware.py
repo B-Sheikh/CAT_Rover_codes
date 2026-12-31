@@ -26,6 +26,18 @@ STUB=STUB.replace('int available(){return 0;}int read(){return 0;}',
  'int available(){return fakeUsbInput && fakeUsbInput[fakeUsbIndex];}int read(){char c=fakeUsbInput[fakeUsbIndex++];if(c==10)fakeNow++;return c;}')
 STUB=STUB.replace('int uart_read_bytes(int,uint8_t*,int,int){return 0;}',
  'uint8_t fakeIbus[32]={};int fakeIbusPos=32;int uart_read_bytes(int,uint8_t* out,int,int){if(fakeIbusPos>=32)return 0;*out=fakeIbus[fakeIbusPos++];return 1;}')
+# A gyro on the bus that answers, unless `wireBroken` (motor noise) or absent.
+WIRE=r'''#pragma once
+#include <stdint.h>
+static bool wirePresent=false,wireBroken=false;static int wireReg=0,wireLeft=0,wireSetups=0;
+class TwoWire { public: void begin(int,int){} void setClock(int){} void setTimeOut(int){}
+ bool first=true;void beginTransmission(uint8_t){first=true;}
+ void write(uint8_t v){if(first)wireReg=v;else if(wireReg==0x6B)wireSetups++;first=false;}
+ int endTransmission(bool=true){return wirePresent && !wireBroken?0:1;}
+ int requestFrom(uint8_t,uint8_t n){assert(wirePresent);if(wireBroken)return 0;wireLeft=n;return n;}
+ int read(){if(wireReg==0x75)return 0x70;return wireLeft--==2?0x01:0x00;} };
+static TwoWire Wire;
+'''
 HARNESS=r'''
 #include "Controller.h"
 void frame(const char* body){char line[120];snprintf(line,sizeof(line),"%s*%04X",body,crc16(body));handleLine(line);}
@@ -147,6 +159,16 @@ int main(){
  channels[2]=1500;arbitrate(fakeNow);assert(mode==1);
  channelSeen[5]=micros()-RC_TIMEOUT_MS*1000-1;
  arbitrate(fakeNow);assert(mode==0 && fault==2);zeros();
+ if(CONTROLLER_ROLE==2){
+  // Motor noise breaks single readings: the gyro stays valid, and comes back while driving.
+  wirePresent=true;connectImu();assert(imuValid);
+  auto run=[](int ms){for(int i=0;i<ms;i++){fakeNow++;readWheelImu(fakeNow);}};
+  mode=3;run(20);assert(imuValid && imuYawRateRadps>0);
+  wireBroken=true;run(12);assert(imuValid);wireBroken=false;run(20);assert(imuValid && !imuMisses);
+  wireBroken=true;run(100);assert(!imuValid);
+  int before=wireSetups;wireBroken=false;run(250);assert(imuValid && wireSetups==before+1);
+  mode=0;
+ }
  return 0;
 }
 '''
@@ -157,7 +179,7 @@ class DualFirmwareTests(unittest.TestCase):
   for role,sign,enc in ((1,1,False),(1,1,True),(2,1,False),(2,1,True),(2,-1,True)):
    with self.subTest(role=role,sign=sign,encoders=enc),tempfile.TemporaryDirectory() as tmp:
     folder=Path(tmp);(folder/'driver').mkdir();(folder/'Arduino.h').write_text(STUB)
-    (folder/'Wire.h').write_text('''#pragma once\n#include <stdint.h>\nclass TwoWire { public: void begin(int,int){} void setClock(int){} void setTimeOut(int){} void beginTransmission(uint8_t){} void write(uint8_t){} int endTransmission(bool=true){return 1;} int requestFrom(uint8_t,uint8_t){return 0;} int read(){return 0;} };\nstatic TwoWire Wire;\n''')
+    (folder/'Wire.h').write_text(WIRE)
     for name in ('esp_task_wdt.h','esp_arduino_version.h','driver/gpio.h','driver/uart.h'):
      (folder/name).write_text('#include <Arduino.h>\n')
     for name in ('Controller.h','DualConfig.h'):
