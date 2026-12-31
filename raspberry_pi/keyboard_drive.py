@@ -470,7 +470,8 @@ def main():
                     ports_checked_at = start
                     control.watch_ports(serial_ports(), start)
                 if control.take_rescan() and link:
-                    control.disarm('Looking for USB devices again')
+                    control.link_lost('Looking for USB devices again')
+                    reopened = True         # not the same ports as before: look at all of them
                     print('USB rescan started', flush=True)
                     # Closing CP2102 ports can block for several seconds each.
                     text = 'Looking for USB devices. This takes about 20 seconds.'

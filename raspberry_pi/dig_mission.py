@@ -610,7 +610,7 @@ class DigMission:
         self.trouble = why
         if self.approach is not None:
             self.rejected.append(self.approach if self.chosen is None else self.chosen)
-        if self.leg == 'start' and self.misses > 4:
+        if self.leg == 'start' and self.misses > 14:
             self.arrived_at = now       # the work is done; the start itself is occupied
             return
         if self.misses % 3 == 0:

@@ -238,7 +238,7 @@ class CameraNavigation:
             self.seeing_at = now
         elif not self.localization.locked or now - self.seeing_at < 2.:
             # Without a position yet the tags are needed. The camera is opened again by itself.
-            raise LateData(f'Waiting for the camera: {self.camera.error or "no fresh picture"}')
+            raise LateData(f'Camera frame is missing or stale: {self.camera.error or "waiting for a picture"}')
         # Later the LiDAR alone holds the position: drive on without the camera.
         # Open ground returns few or no points. Require a live scanner, not landmarks:
         # position comes from tags/encoders and the LiDAR only looks for obstacles.

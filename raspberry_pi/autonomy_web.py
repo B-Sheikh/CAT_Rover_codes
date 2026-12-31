@@ -376,7 +376,10 @@ class RoverControl:
                 return
             if self.ports_changed_at is None:
                 self.ports_changed_at = now
-            busy = (self.active or self.keyboard.armed or self.camera_active or self.camera_stop_requested)
+            # A digging mission can wait a moment to get its excavator board back.
+            waits = (self.camera_active and callable(getattr(self.camera_mission, 'carry_on', None))
+                     and 'excavator' not in self.found and self.camera_mission.cycle is None)
+            busy = (self.active or self.keyboard.armed or self.camera_active and not waits or self.camera_stop_requested)
             if now-self.ports_changed_at >= 2. and not busy:  # let the board finish booting
                 self.known_ports, self.ports_changed_at = ports, None
                 self.rescan = True

@@ -280,14 +280,14 @@ class DigFailureTests(unittest.TestCase):
         world.lidar.get.side_effect = LidarLost('LiDAR failed: unplugged')
         for _ in range(4):
             super(DigWorld, world).step()
-        self.assertFalse(world.control.camera_active)
+        self.assertTrue(world.control.camera_active, 'it waits for the LiDAR to come back')
         self.assertEqual(world.wheels.pwm, (0, 0))
         self.assertTrue(world.map_path.exists(), 'the map up to here must be on disk')
         again = DigWorld(self, saved=world.map_path.read_text())
         again.start()
         self.until(again, lambda: 'Using the saved map' in again.control.camera_nav.map_message)
 
-    def test_excavator_lost_while_digging_stops_everything(self):
+    def test_excavator_lost_while_digging_stops_the_motors_and_waits(self):
         world = DigWorld(self)
         world.start()
         self.until(world, lambda: world.arm.latest.boom_output_pwm)
@@ -296,7 +296,8 @@ class DigFailureTests(unittest.TestCase):
             for _ in range(20):
                 world.control.tick(world.link, None, world.clock[0])
                 world.clock[0] += .05
-        self.assertFalse(world.control.camera_active)
+        self.assertTrue(world.control.camera_active)
+        self.assertEqual(world.control.camera_mission.state, 'WAITING_FOR_ESP32')
         self.assertEqual(world.wheels.pwm, (0, 0))
 
     def test_force_stop_while_digging(self):

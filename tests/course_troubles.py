@@ -18,7 +18,8 @@ def since(world, start=None):
 
 class MainLoopLink:
     """What keyboard_drive.main does around the link: on trouble tell the control, close, open again."""
-    def __init__(self, world, down=lambda: False):
+    def __init__(self, world, down=lambda: False, single=lambda: False):
+        self.single, self.alone = single, False
         self.world, self.down, self.reopen_at, self.lost = world, down, 0., 0
         self.inner = world.link
 
@@ -34,9 +35,18 @@ class MainLoopLink:
             if self.inner is not None:
                 self.trouble('ESP32 telemetry lost')
             self.reopen_at = now + .5
+        if self.inner is not None and self.single() != self.alone:
+            for board in (world.wheels, world.arm):
+                self.stop(board)
+            self.trouble('An ESP32 was unplugged or plugged in')
+            self.reopen_at = now + 3.5      # finding out which board is where
         if self.inner is None:
             if now < self.reopen_at:
                 return None
+            self.alone = self.single()
+            if self.alone:
+                self.inner = world.wheels
+                return self.inner.get()
             boards = iter((world.wheels, world.arm))
             self.inner = DualSerialLink('/w', '/a', link_factory=lambda _: next(boards), clock=lambda: world.clock[0])
         try:
@@ -57,8 +67,8 @@ class MainLoopLink:
         self.inner, self.reopen_at = None, self.world.clock[0] + .5
 
 
-def main_loop(world, down=lambda: False):
-    world.link = MainLoopLink(world, down)
+def main_loop(world, down=lambda: False, single=lambda: False):
+    world.link = MainLoopLink(world, down, single)
     tick = world.control.tick
     world.control.tick = lambda link, pkt, now: tick(link if link.inner is not None else None, pkt, now)
 
@@ -67,6 +77,12 @@ def usb_pulled(world):
     """Both ESP32 cables lose contact for 6 s, three times."""
     t = since(world)
     main_loop(world, lambda: any(a < t() < a + 6. for a in (25., 95., 170.)))
+
+
+def excavator_unplugged(world):
+    """The excavator board is gone from second 65 to 150."""
+    t = since(world)
+    main_loop(world, single=lambda: 65. < t() < 150.)
 
 
 def watchdog_trips(world):

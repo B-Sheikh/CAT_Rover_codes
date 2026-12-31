@@ -100,8 +100,8 @@ class Lidar:
             except Exception as exc:
                 self.error = exc
                 self.failures += 1
-                if not self.reopen:
-                    return
+            if not self.reopen:
+                return
             self.done.wait(min(3., .3 * self.failures))
 
     def _read_once(self):
