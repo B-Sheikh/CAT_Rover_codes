@@ -107,8 +107,8 @@ class DigMission:
         self.finished = False
         self.state = 'WAIT_TAG_LOCK'
         self.search = None          # the full turn at the start, looking for the tags
-        # Turning on the spot keeps the start circle inside its corner. It needs the reverse
-        # that the keys already use; everything after it stays forward-only as configured.
+        # Turning on the spot needs less force and room than swinging around one side. It uses
+        # the reverse that the keys already use; all travel stays forward-only as configured.
         self.pivot = not cfg['forward_only'] or cfg['keyboard_reverse']
         self.circle_done = cfg['camera_drive'] != 'usb_pwm' or not cfg['lidar_odometry']
         self.look_since = now
@@ -250,6 +250,7 @@ class DigMission:
         if now >= self.deadline:
             self.finished, self.state = True, 'TIME_LIMIT_REACHED'
             return MissionCommand()
+        nav.navigator.pivot = self.pivot
         nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
         try:
             observed = nav.observe(packet, now)
@@ -297,7 +298,7 @@ class DigMission:
 
     @property
     def may_reverse(self):
-        return self.pivot and not self.circle_done
+        return self.pivot       # only ever to turn on the spot
 
     def _another_round(self, now):
         if self.round_limit is not None:

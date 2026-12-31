@@ -35,10 +35,19 @@ def measured(case, world, sign):
     approximate(world, sign)
 
 
+def stiff_floor(world):
+    """As on the real floor: one side alone does not turn the rover."""
+    def friction(side):
+        mine, other = world.wheels.pwm[side], world.wheels.pwm[1 - side]
+        return 260 if not other else 100 if mine * other < 0 else 75
+    world.friction = friction
+
+
 class MeasuredRoverTests(unittest.TestCase):
     def play(self, world, name):
         sign, seconds = float(os.environ.get('SIGN', 1)), float(os.environ.get('SECONDS', 300))
         measured(self, world, sign)
+        stiff_floor(world)
         world.start('dig', duration_s=seconds)
         begin, spent, last = world.clock[0], {}, None
         while world.control.camera_active and world.clock[0] - begin < seconds + 5:

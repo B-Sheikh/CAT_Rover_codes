@@ -383,6 +383,14 @@ class CompetitionNavigator:
         return (left,right),'FOLLOW'
 
     SWING_MPS=.20
+    # Turning on the spot shares the work between both sides. The outer side alone could not
+    # drag the rover round on a real floor (31 Dec 2026). It needs working reverse.
+    pivot=False
+    PIVOT_SHARE=.6
+
+    def turn_wheels(self,side,speed):
+        if self.pivot:return -side*speed*self.PIVOT_SHARE,side*speed*self.PIVOT_SHARE
+        return (0.,speed) if side>0 else (speed,0.)
 
     def _turn(self,ekf,current,measured_v,measured_w):
         """A large forward-only turn, started toward the side with room for all of it.
@@ -401,7 +409,7 @@ class CompetitionNavigator:
             radius=self.cfg['track_width_m']/2
             ahead=(target[0]-current[0])*math.cos(current[2])+(target[1]-current[1])*math.sin(current[2])
             aside=-(target[0]-current[0])*math.sin(current[2])+(target[1]-current[1])*math.cos(current[2])
-            if math.hypot(ahead,aside-math.copysign(radius,aside))<radius+.10:
+            if not self.pivot and math.hypot(ahead,aside-math.copysign(radius,aside))<radius+.10:
                 return None  # inside the turning circle: the follower drives past it first
             shorter=1 if error>=0 else -1
             seen=self._seen(current)
@@ -410,7 +418,7 @@ class CompetitionNavigator:
             self.turn_side=shorter if room[shorter]>=.05 or room[shorter]>=room[-shorter]-.03 else -shorter
         for side in (self.turn_side,-self.turn_side):
             for speed in (self.SWING_MPS,self.SWING_MPS/2):
-                wheels=(0.,speed) if side>0 else (speed,0.)
+                wheels=self.turn_wheels(side,speed)
                 if (self._inside_boundary(ekf,current,*wheels)
                         and self._motion_clear(current,*wheels,measured_v,measured_w)):
                     self.turn_side=side
@@ -443,7 +451,7 @@ class CompetitionNavigator:
 
     def _swing_room(self,pose,side,angle,seen):
         """Smallest clearance over the whole turn, allowing for wide skid-steer turns."""
-        x,y,yaw=pose;radius=.65*self.cfg['track_width_m'];room=math.inf
+        x,y,yaw=pose;radius=0. if self.pivot else .65*self.cfg['track_width_m'];room=math.inf
         steps=max(1,math.ceil(angle/.15))
         for i in range(1,steps+1):
             a=angle*i/steps
@@ -462,7 +470,7 @@ class CompetitionNavigator:
         at_edge=not self.mapper.grid.pose_clear(current)
         for side in (first,-first,0):
             for speed in (.16,.08):
-                left,right=(0.,speed) if side>0 else (speed,0.) if side<0 else (speed,speed)
+                left,right=self.turn_wheels(side,speed) if side else (speed,speed)
                 clear=(self._leaves_edge(current,left,right) if at_edge else
                        self._inside_boundary(ekf,current,left,right)
                        and self._motion_clear(current,left,right,measured_v,measured_w))

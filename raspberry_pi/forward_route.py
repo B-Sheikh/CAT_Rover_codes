@@ -37,6 +37,9 @@ class ForwardRoute:
             poses = []
             for part in (.5, 1.):
                 s = length * part
+                if swing and navigator.pivot:
+                    poses.append((0., 0., curve*s))
+                    continue
                 poses.append((math.sin(curve*s)/curve if curve else s, (1-math.cos(curve*s))/curve if curve else 0., curve*s))
             self.shapes.append((length + (.08 if swing else 0.), poses))
         self.local = np.array([p for _, poses in self.shapes for p in poses])
@@ -182,7 +185,7 @@ class ForwardRoute:
             return (0., 0.), 'PLANNING'
         move = ahead[0][0]
         if move in SWINGS:
-            options, detail = [(0., SWING_MPS) if move == SWINGS[0] else (SWING_MPS, 0.)], 'SWING'
+            options, detail = [self.nav.turn_wheels(1 if move == SWINGS[0] else -1, SWING_MPS)], 'SWING'
             self.follower.commit(0., 0., self.cfg)
             shares = (1., .5, .35)
         else:

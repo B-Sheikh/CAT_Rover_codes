@@ -10,7 +10,8 @@ class WheelSpeedPwm:
     or LiDAR scan matching (LiDAR mode) show the speed.
     """
     INTEGRAL_GAIN = 400.  # PWM per (m/s error) per second
-    STALL_S = 2.
+    STALL_S = 3.
+    PUSH_S = 1.             # not moving for this long: allow full power to break loose
     REVERSED_S = .6
     REVERSED_LIDAR_S = 1.   # only about 7 scans a second, and noisier than encoders
 
@@ -52,7 +53,8 @@ class WheelSpeedPwm:
             along = actual * direction
             base = self.floor + (self.ceiling - self.floor) * .35 * abs(target) / self.max_speed
             self.integral[side] += self.INTEGRAL_GAIN * (abs(target) - along) * dt
-            self.integral[side] = max(-base, min(self.ceiling - base, self.integral[side]))
+            stuck = self.stalled[side] is not None and now - self.stalled[side] > self.PUSH_S
+            self.integral[side] = max(-base, min((255 if stuck else self.ceiling) - base, self.integral[side]))
             # The inside wheel of an arc may be asked to creep too slowly to break friction.
             self._watch(self.stalled, side, abs(target) > .03 and abs(along) < .01, self.STALL_S, now,
                         f'{self.sensor} show no movement. Check motor power, {"encoder wiring" if self.sensor == "encoders" else "traction"} and wheel power limits')
