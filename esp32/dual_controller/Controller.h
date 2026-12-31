@@ -105,21 +105,14 @@ void rawMotor(uint8_t i, int value) {
   if(gpio_get_level((gpio_num_t)dirPin[i])!=direction){ledcWrite(pwmPin[i],0);digitalWrite(dirPin[i],direction);}
   ledcWrite(pwmPin[i],abs(value));
 }
-// One BTS7960 moves both bucket actuators. Only one leg may carry PWM at a time.
-bool writeBucket(int value){
-  if(!value){
-    digitalWrite(BUCKET_EN,LOW);
-    bool right=ledcWrite(BUCKET_RPWM,0),left=ledcWrite(BUCKET_LPWM,0);
-    return right && left;
-  }
-  uint8_t active=value>0?BUCKET_RPWM:BUCKET_LPWM,inactive=value>0?BUCKET_LPWM:BUCKET_RPWM;
-  if(ledcRead(inactive)){
-    digitalWrite(BUCKET_EN,LOW);
-    if(!ledcWrite(inactive,0))return false;
-  }
-  if(!ledcWrite(active,abs(value)))return false;
-  digitalWrite(BUCKET_EN,HIGH);
-  return true;
+// Boom and bucket each have a SHIELD-MD10. DIR rests LOW, so that a stopped actuator
+// stays stopped even if its two signal wires are exchanged.
+void writeImplement(uint8_t i,int value){
+  const uint8_t pwm=i?BUCKET_PWM:BOOM_PWM,dir=i?BUCKET_DIR:BOOM_DIR;
+  int direction=value>0?HIGH:LOW;
+  // Sign-magnitude: stop PWM before setting digital direction.
+  if(gpio_get_level((gpio_num_t)dir)!=direction){ledcWrite(pwm,0);digitalWrite(dir,direction);}
+  ledcWrite(pwm,abs(value));
 }
 uint32_t auxStarted[2]={},auxReverse[2]={};
 bool auxRunning[2]={},auxBlocked[2]={};
@@ -127,8 +120,7 @@ int auxSign[2]={},auxApplied[2]={},keyboardAux[2]={};
 bool keyboardAuxArmed=false;
 void stopImplements() {
   if(EXCAVATION_ENABLED){
-    ledcWrite(BOOM_PWM,0);writeBucket(0);
-    digitalWrite(BOOM_DIR,LOW);
+    writeImplement(0,0);writeImplement(1,0);
   }
   auxApplied[0]=auxApplied[1]=0;
 }
@@ -151,15 +143,7 @@ void implements(uint32_t now) {
     if(value>0)value=min(value,max(0,auxApplied[i])+EXCAVATION_PWM_STEP);
     if(value<0)value=max(value,min(0,auxApplied[i])-EXCAVATION_PWM_STEP);
     auxApplied[i]=value;
-    if(i==0){
-      // SHIELD-MD10 sign-magnitude: stop PWM before setting digital direction.
-      int direction=value>0?HIGH:LOW;
-      if(gpio_get_level((gpio_num_t)BOOM_DIR)!=direction){
-        ledcWrite(BOOM_PWM,0);digitalWrite(BOOM_DIR,direction);
-      }
-      ledcWrite(BOOM_PWM,abs(value));
-    }
-    else if(!writeBucket(value)){outputsReady=false;stopMotors();return;}
+    writeImplement(i,value);
   }
 }
 void stopMotors() {
@@ -399,7 +383,7 @@ void telemetry(uint32_t now) {
   snapshot(c);
   // Read programmed PWM duty back from the peripheral; this is not voltage feedback.
   int boomRead=EXCAVATION_ENABLED?min((int)ledcRead(BOOM_PWM),255):0;
-  int bucketRead=EXCAVATION_ENABLED?min((int)max(ledcRead(BUCKET_RPWM),ledcRead(BUCKET_LPWM)),255):0;
+  int bucketRead=EXCAVATION_ENABLED?min((int)ledcRead(BUCKET_PWM),255):0;
   if(auxApplied[0]<0)boomRead=-boomRead;
   if(auxApplied[1]<0)bucketRead=-bucketRead;
   snprintf(tx,sizeof(tx),"T,%lu,%lu,%u,%u,%lu,%lu,%lu,%lu,%u,%u,%u,%u,%u,%u,%u,%d,%d,%u",
@@ -432,7 +416,7 @@ void setup() {
     for(uint8_t p:pwmPins)if(!ledcAttach(p,1000,8))outputsReady=false;
   }
   if(EXCAVATION_ENABLED){
-    if(!ledcAttach(BOOM_PWM,1000,8) || !ledcAttach(BUCKET_RPWM,1000,8) || !ledcAttach(BUCKET_LPWM,1000,8))outputsReady=false;
+    if(!ledcAttach(BOOM_PWM,1000,8) || !ledcAttach(BUCKET_PWM,1000,8))outputsReady=false;
   }
   stopMotors();
   if(ENCODER_CAPTURE_ENABLED) {

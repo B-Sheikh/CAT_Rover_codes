@@ -116,32 +116,29 @@ the Pi uses role-2 encoder/gyro data and AprilTag corrections to estimate path.
 
 ## Excavator board — role 2
 
-The boom keeps its SHIELD-MD10 with direct 3.3 V signals. **One BTS7960 drives both
-bucket actuators**, connected in parallel. Its inputs need 5 V logic, so its signals
-go through U4, the SN74AHCT245 on regulated 5 V that the front enables used before.
+Boom and bucket each have a SHIELD-MD10 with direct 3.3 V signals. **One SHIELD-MD10 drives
+both bucket actuators**, connected in parallel. It replaces the BTS7960; U4 is no longer needed.
 
-| Function | Board 2 GPIO | Buffer | Driver input |
-| --- | --- | --- | --- |
-| Boom PWM | 18 | direct | Boom SHIELD-MD10 PWM D9 |
-| Boom DIR | 19 | direct | Boom SHIELD-MD10 DIR D12 |
-| Bucket RPWM | 25 | U4 A1/B1 | BTS7960 RPWM |
-| Bucket LPWM | 27 | U4 A2/B2 | BTS7960 LPWM |
-| Bucket enable | 26 | U4 A3/B3 | BTS7960 R_EN and L_EN, joined |
+| Function | Board 2 GPIO | Driver input |
+| --- | --- | --- |
+| Boom PWM | 18 | Boom SHIELD-MD10 PWM D9 |
+| Boom DIR | 19 | Boom SHIELD-MD10 DIR D12 |
+| Bucket PWM | 25 | Bucket SHIELD-MD10 PWM, the pin its PWM jumper selects (D3 or D9) |
+| Bucket DIR | 27 | Bucket SHIELD-MD10 DIR, the pin its DIR jumper selects (D4 or D12) |
+| Ground | GND | GND of both shields |
 
-GPIO32 is now unused on this board. U4 is powered at 5 V: connect ESP32 pins only to its
-A side, with DIR tied to its own 5 V VCC. A reversed buffer would put 5 V into the ESP32.
+GPIO26 (the old BTS7960 enable) and GPIO32 are unused on this board: remove those wires. Do not
+join the signal inputs of the two shields, and never stack them. Both signals rest LOW.
 
-BTS7960: VCC = regulated 5 V, GND = common, B+/B- = protected motor supply. Leave R_IS and
-L_IS disconnected and insulated. M+ -> the same-colour wire of both actuators,
-M- -> the other wire of both. Test each actuator alone first. If one moves the opposite
-way, swap that actuator's two wires before connecting both: two actuators pushing
-against each other can bend the bucket. If J/L are both reversed, swap M+ and M-, or set
+Motor supply goes to the shield's power terminal. Output A -> the same-colour wire of both
+actuators, output B -> the other wire of both. Test each actuator alone first. If one moves
+the opposite way, swap that actuator's two wires before connecting both: two actuators pushing
+against each other can bend the bucket. If J/L are both reversed, swap A and B, or set
 `BUCKET_SIGN=-1` and reflash.
 
-Both actuators now always get the same power. The firmware cannot trim or stop one alone,
-and there is no position or end-limit feedback. Fuse the branch for the two actuators
-together, below the limit of the driver and wiring. Stop at once if the bucket racks.
-On stop the driver is disabled, so the actuators coast instead of being braked.
+The SHIELD-MD10 carries 10 A continuously, far less than the BTS7960. The two actuators
+together must stay below that. Both always get the same power; there is no position or
+end-limit feedback. Fuse the branch, and stop at once if the bucket racks.
 
 ### Before connecting a replacement role 2 board
 
@@ -154,7 +151,7 @@ GPIO and 3V3 pins must never see more than 3.3 V.
 3. With all power OFF, check that 3V3, 5V/VIN and GND are not shorted to each other.
 4. Check that U1 and U2 are SN74LVC245A on 3.3 V. The 5 V SN74AHCT245 parts belong only at U3/U4.
 5. Take no power from a Cytron shield's VIN or 5V pin. Use only its PWM, DIR and GND pins.
-6. Reconnect one group at a time with motor power off: ground, IMU, U1, U2, U4, then the boom.
+6. Reconnect one group at a time with motor power off: ground, IMU, U1, U2, then the boom and the bucket.
    Feel the regulator after each step; disconnect at once if it gets hot.
 
 ## MPU-6500 IMU — role 2 I2C

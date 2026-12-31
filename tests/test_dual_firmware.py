@@ -14,7 +14,7 @@ STUB=STUB.replace('#pragma once','#pragma once\n#include <initializer_list>\n#in
 STUB=STUB.replace('int levels[64]={}', 'bool touched[64]={};int levels[64]={}')
 a=STUB.index('void digitalWrite(');b=STUB.index('void attachInterrupt',a)
 STUB=STUB[:a]+'''void digitalWrite(int p,int v){touched[p]=true;
- for(auto& pair:{std::pair<int,int>{14,13},{19,18},{22,21},{27,26}})
+ for(auto& pair:{std::pair<int,int>{14,13},{19,18},{22,21},{27,26},{27,25}})
   if(p==pair.first && levels[p]!=v && attached[pair.second])assert(duties[pair.second]==0);
  levels[p]=v;if(!v)lowWrites[p]++;}
 void pinMode(int p,int){touched[p]=true;}
@@ -38,12 +38,12 @@ void enter(){char body[120];snprintf(body,sizeof(body),"R,%lu,%lu,%lu,3",(unsign
 void advance(){
  fakeNow+=20;control(fakeNow);
 #if ROVER_ROLE==2
- assert(!(duties[BUCKET_RPWM] && duties[BUCKET_LPWM])); // never drive both BTS7960 legs
- assert(levels[BUCKET_EN]==(duties[BUCKET_RPWM] || duties[BUCKET_LPWM]));
+ if(!auxApplied[0])assert(!duties[BOOM_PWM] && !levels[BOOM_DIR]);     // both wires LOW at rest
+ if(!auxApplied[1])assert(!duties[BUCKET_PWM] && !levels[BUCKET_DIR]);
 #endif
 }
 #if ROVER_ROLE==2
-int bucket(){return duties[BUCKET_RPWM]-duties[BUCKET_LPWM];}
+int bucket(){return levels[BUCKET_DIR]?duties[BUCKET_PWM]:-duties[BUCKET_PWM];}
 #else
 int bucket(){return 0;}
 #endif

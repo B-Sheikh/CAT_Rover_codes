@@ -33,10 +33,10 @@ constexpr uint8_t FL_PWM=13,FL_DIR=14,FR_PWM=26,FR_DIR=27;
 constexpr uint8_t RL_PWM=18,RL_DIR=19,RR_PWM=21,RR_DIR=22;
 // Both boards receive the same buffered iBUS signal, independently.
 constexpr uint8_t IBUS_RX=23;
-// Excavator board only: boom SHIELD-MD10, and one BTS7960 for both bucket actuators.
+// Excavator board only: PWM/DIR to one SHIELD-MD10 for the boom, and to another one
+// for both bucket actuators (3.3 V logic is enough, no buffer needed).
 constexpr uint8_t BOOM_PWM=18,BOOM_DIR=19;
-// Through the 5 V buffer U4 to the BTS7960. BUCKET_EN drives both R_EN and L_EN.
-constexpr uint8_t BUCKET_RPWM=25,BUCKET_LPWM=27,BUCKET_EN=26;
+constexpr uint8_t BUCKET_PWM=25,BUCKET_DIR=27;
 // MPU-6500 I2C on role 2; also the encoder-capture controller.
 constexpr uint8_t IMU_SDA=21,IMU_SCL=22;
 static_assert(!ENCODERS_ENABLED || ENCODER_ROLE==2,"Wheel encoders are assigned to role 2");
@@ -67,10 +67,10 @@ constexpr uint16_t COMMAND_TIMEOUT_MS=300,RC_TIMEOUT_MS=120,REVERSAL_PAUSE_MS=12
 constexpr uint8_t ALL_SIGNAL_PINS[]={FL_PWM,FL_DIR,FR_PWM,FR_DIR,RL_PWM,RL_DIR,RR_PWM,RR_DIR,IBUS_RX};
 constexpr uint8_t OUTPUT_PINS[]={FL_PWM,FL_DIR,FR_PWM,FR_DIR,RL_PWM,RL_DIR,RR_PWM,RR_DIR};
 #else
-constexpr uint8_t ALL_SIGNAL_PINS[]={BOOM_PWM,BOOM_DIR,BUCKET_RPWM,BUCKET_LPWM,
-  BUCKET_EN,IBUS_RX,IMU_SDA,IMU_SCL,
+constexpr uint8_t ALL_SIGNAL_PINS[]={BOOM_PWM,BOOM_DIR,BUCKET_PWM,BUCKET_DIR,
+  IBUS_RX,IMU_SDA,IMU_SCL,
   ENC_A[0],ENC_A[1],ENC_A[2],ENC_A[3],ENC_B[0],ENC_B[1],ENC_B[2],ENC_B[3]};
-constexpr uint8_t OUTPUT_PINS[]={BOOM_PWM,BOOM_DIR,BUCKET_RPWM,BUCKET_LPWM,BUCKET_EN};
+constexpr uint8_t OUTPUT_PINS[]={BOOM_PWM,BOOM_DIR,BUCKET_PWM,BUCKET_DIR};
 #endif
 constexpr bool uniqueSignalPins(){
   for(unsigned i=0;i<sizeof(ALL_SIGNAL_PINS);i++)
