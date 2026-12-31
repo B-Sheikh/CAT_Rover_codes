@@ -85,7 +85,7 @@ class GyroHeading:
         if self.turned >= LEARN_RAD and self.sums[1] > 0:
             scale = self.sums[0] / self.sums[1]
             unexplained = self.sums[2] - scale * self.sums[0]
-            if SCALE[0] <= abs(scale) <= SCALE[1] and unexplained < .03 * self.sums[2]:
+            if SCALE[0] <= abs(scale) <= SCALE[1] and unexplained < .06 * self.sums[2]:
                 self.scale = scale
             elif self.turned > 4 * LEARN_RAD:
                 self.sums, self.turned = [0., 0., 0.], 0.       # a bad start: begin again

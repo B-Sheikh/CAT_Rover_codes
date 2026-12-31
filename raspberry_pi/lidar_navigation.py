@@ -73,6 +73,7 @@ class LidarOdometry:
         self.recovery_stamp=None
         self.landmarks = StaticMap()
         self.gyro = None            # GyroHeading, when the excavator board has one
+        self.gyro_turn = None       # what it measured since the last accepted scan
         self.resumed = False        # found again on its map: that map stays as it is
 
     def deskew(self, scan):

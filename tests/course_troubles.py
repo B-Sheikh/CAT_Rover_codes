@@ -363,3 +363,18 @@ def gyro_reversed(world):
         if world.excavator.latest is not before:
             world.excavator.latest = replace(world.excavator.latest, imu_yaw_rate_radps=-1.08 * world.excavator.latest.imu_yaw_rate_radps)
     world.sense = turned_over
+
+
+def gyro_shaking(world, noise=.12, wander=.0004):
+    """The motors shake the board: single gyro values are off by 7 deg/s, and its offset wanders."""
+    import random
+    sense, rnd, start = world.sense, random.Random(9), since(world)
+
+    def shaken():
+        before = world.excavator.latest
+        sense()
+        now = world.excavator.latest
+        if now is not before:
+            rough = noise if any(world.wheels.pwm) else .003
+            world.excavator.latest = replace(now, imu_yaw_rate_radps=now.imu_yaw_rate_radps + rnd.gauss(0, rough) + wander * start() / 6)
+    world.sense = shaken

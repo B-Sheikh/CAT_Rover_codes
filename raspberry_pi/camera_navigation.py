@@ -24,6 +24,7 @@ class LateData(RuntimeError):
 
 class CameraNavigation:
     """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
+    course = frame = None       # set when the course is fixed on one LiDAR map
     def __init__(self, cfg, map_path=None):
         from camera_capture import NewestCamera, load_calibration
         from lidar import Lidar
