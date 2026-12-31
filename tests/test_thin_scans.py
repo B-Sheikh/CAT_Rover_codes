@@ -41,7 +41,9 @@ class RecordedRuns(unittest.TestCase):
             now = 100. + t + .1
             if on:
                 tracker.powered_at = now
-            tracker.odom.on_the_spot = True
+            if on == 2:                 # as logged: 0 off, 1 turning on the spot, 2 driving
+                tracker.driven_at = now
+            tracker.odom.on_the_spot = now - tracker.driven_at > .4
             scan = Scan(points, 100. + t, 0., (), ())
             try:
                 if len(points) < tracker.least:
@@ -68,6 +70,9 @@ class RecordedRuns(unittest.TestCase):
     def test_half_of_the_returns_missing(self):
         luck = np.random.default_rng(3)
         for name, rows in RUNS.items():
+            # Only the circle: while driving the rover brakes on such scans, as it should, which
+            # a recording cannot show (it moves on). `starved_lidar` missions cover that.
+            rows = rows[:next((i for i, row in enumerate(rows) if row[1] == 2), len(rows))]
             with self.subTest(run=name):
                 whole, _, _ = self.play(rows)
                 half, _, longest = self.play(rows, lambda i, p: tuple(q for q in p if luck.random() < .5), parked=20)
