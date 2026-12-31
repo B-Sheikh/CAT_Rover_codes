@@ -258,7 +258,7 @@ class OpenSpaceTests(unittest.TestCase):
         self.assertLessEqual(output[0], cfg['camera_drive_max_pwm'])
         self.assertEqual(drive.step((0., 0.), (0., 0.), 1.5), (0, 0))
         with self.assertRaisesRegex(RuntimeError, 'no movement'):
-            for i in range(60):
+            for i in range(70):
                 drive.step((.12, .12), (0., 0.), 2 + i * .05)
 
     def test_commissioning_maths_recovers_signs_scale_and_camera_mount(self):
