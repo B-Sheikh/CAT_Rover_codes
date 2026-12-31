@@ -42,7 +42,7 @@ class ArmBoard(Board):
         self.latest = replace(self.latest, implements_armed=armed, boom_output_pwm=boom, bucket_output_pwm=bucket)
 
     def move(self, dt):
-        self.boom = min(1., max(0., self.boom + self.latest.boom_output_pwm / 255 * dt / .95))
+        self.boom = min(1., max(0., self.boom - self.latest.boom_output_pwm / 255 * dt / .95))
         self.bucket = min(1., max(0., self.bucket - self.latest.bucket_output_pwm / 255 * dt / 3.2))
 
 

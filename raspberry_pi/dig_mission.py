@@ -21,8 +21,9 @@ from lidar_navigation import TrackingGapError
 from tag_search import STEP_RAD, NoTagFound, TagSearch, TooClose, WheelsWeak, turn_circle
 from virtual_boundary import footprint_margin
 
-# The dashboard keys: K lowers the boom, J closes the bucket, I raises, L opens.
-DIG_STEPS = (('lower', 'k'), ('close', 'j'), ('raise', 'i'))
+# The dashboard keys as the rover moves (tried 31 Dec 2026): I lowers the boom, K raises it,
+# J closes the bucket, L opens it.
+DIG_STEPS = (('lower', 'i'), ('close', 'j'), ('raise', 'k'))
 DROP_STEPS = (('open', 'l'),)
 RUN_UP_M = .70          # straight run toward a work spot before the bucket reaches it
 BUCKET_TOLERANCE_M = .22

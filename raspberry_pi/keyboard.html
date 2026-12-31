@@ -71,7 +71,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <div class="card"><h2>Excavator</h2>
 <p id="aux-status">Excavator disarmed</p>
 <div class="keys"><span></span><div class="key" id="i">I</div><span></span><div class="key" id="j">J</div><div class="key" id="k">K</div><div class="key" id="l">L</div></div>
-<p class="muted">I/K boom, J/L bucket. Arm it separately with all keys released, and check directions with a short tap.</p>
+<p class="muted">K boom up, I boom down, J close bucket, L open bucket. Arm it separately with all keys released, and check directions with a short tap.</p>
 <p id="output-status" class="muted">Waiting for ESP32 PWM readback…</p></div>
 </div>
 <details><summary>Safety and technical details</summary>
@@ -102,9 +102,9 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
 <button id="auto-start" disabled>Start autonomous navigation</button>
 <details><summary>Automatic excavation and travel to drop</summary>
 <p>Save both work points and select excavation. Enter verified directions and timed travel from the current actuator position. This sequence does not detect sand, actuator position, or bucket skew. At drop it stops, opens the bucket with the boom raised, and finishes disarmed.</p>
-<div><label>Lower boom <select id="dig-lower"><option value="">Choose key</option><option>I</option><option selected>K</option></select></label><label>Seconds <input id="dig-lower-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
+<div><label>Lower boom <select id="dig-lower"><option value="">Choose key</option><option selected>I</option><option>K</option></select></label><label>Seconds <input id="dig-lower-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
 <div><label>Close bucket <select id="dig-close"><option value="">Choose key</option><option selected>J</option><option>L</option></select></label><label>Seconds <input id="dig-close-seconds" type="number" min="0.1" max="15" step="0.1" value="3.3"></label></div>
-<div><label>Raise boom <select id="dig-raise"><option value="">Choose key</option><option selected>I</option><option>K</option></select></label><label>Seconds <input id="dig-raise-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
+<div><label>Raise boom <select id="dig-raise"><option value="">Choose key</option><option>I</option><option selected>K</option></select></label><label>Seconds <input id="dig-raise-seconds" type="number" min="0.1" max="15" step="0.1" value="1"></label></div>
 <div><label>Open bucket at drop <select id="dig-open"><option value="">Choose key</option><option>J</option><option selected>L</option></select></label><label>Seconds <input id="dig-open-seconds" type="number" min="0.1" max="15" step="0.1" value="3.3"></label></div>
 <p>After excavation, navigation replans directly from the rover’s current pose to the drop point. It continues forward when the drop is ahead and uses reverse or in-place turning only when the route planner requires it and LiDAR confirms clearance.</p>
 <label><input id="dig-verified" type="checkbox">I verified these directions, times, and starting actuator position.</label>
@@ -159,10 +159,10 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
   <label>Berm centre (drop spot) X <input name="berm-x" type="number" step="any" min="0" required></label>
   <label>Y <input name="berm-y" type="number" step="any" min="0" required></label><br>
   <label>Bucket distance ahead of the LiDAR centre (m) <input name="dig-reach" type="number" step="any" min="0" required></label>
-  <p>Seconds each key would be held. Test them by hand first: K must lower the boom, J close the bucket, I raise the boom, L open the bucket. There are no position sensors.</p>
-  <label>Lower (K) <input name="dig-lower" type="number" step="any" min="0.1" max="15" required></label>
+  <p>Seconds each key would be held. Test them by hand first: I must lower the boom, J close the bucket, K raise the boom, L open the bucket. There are no position sensors.</p>
+  <label>Lower (I) <input name="dig-lower" type="number" step="any" min="0.1" max="15" required></label>
   <label>Close (J) <input name="dig-close" type="number" step="any" min="0.1" max="15" required></label>
-  <label>Raise (I) <input name="dig-raise" type="number" step="any" min="0.1" max="15" required></label>
+  <label>Raise (K) <input name="dig-raise" type="number" step="any" min="0.1" max="15" required></label>
   <label>Open (L) <input name="dig-open" type="number" step="any" min="0.1" max="15" required></label><br>
   <label style="display:block">Craters, one per line: X, Y, diameter in metres. The LiDAR cannot see holes, so only the ones listed here are avoided.<br>
   <textarea name="dig-craters" rows="4" cols="28" spellcheck="false"></textarea></label>
@@ -225,7 +225,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
     <button id="camera-aux" type="button" disabled>Arm excavator</button>
     <button id="camera-keyboard-stop" type="button">Stop ALL / disarm</button>
   </div>
-  <p>The live camera remains visible above while you control the rover in this tab. Hold <b>W / S</b> to drive, <b>A / D</b> to steer, and <b>Q / E</b> to pivot. After arming the excavator, hold <b>I / K</b> for the boom and <b>J / L</b> for the bucket. Releasing a key stops that motion. <b>Space / Escape</b> stops and disarms.</p>
+  <p>The live camera remains visible above while you control the rover in this tab. Hold <b>W / S</b> to drive, <b>A / D</b> to steer, and <b>Q / E</b> to pivot. After arming the excavator, hold <b>K</b> to raise or <b>I</b> to lower the boom and <b>J / L</b> for the bucket. Releasing a key stops that motion. <b>Space / Escape</b> stops and disarms.</p>
   <p id="camera-aux-status">Excavator disarmed</p>
 </section>
 </section>

@@ -10,8 +10,8 @@ top-left (start) corner.
 ## Before the first run
 
 1. Calibrate the camera (same tab). The mission is blocked until this is done.
-2. Arm the excavator by hand and check the directions: **K** lowers the boom, **J**
-   closes the bucket, **I** raises, **L** opens. If one is opposite, swap that motor's
+2. Arm the excavator by hand and check the directions: **I** lowers the boom, **J**
+   closes the bucket, **K** raises, **L** opens. If one is opposite, swap that motor's
    two wires. Time each movement and enter the seconds. There are no position sensors.
 3. Measure *bucket distance*: from the LiDAR centre forward to where the bucket digs.
 4. Check `body_length_m` and `body_width_m`. They must include anything that sticks out
