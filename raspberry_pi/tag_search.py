@@ -43,6 +43,23 @@ def turn_room(points, cfg, side, pivot):
     return not len(p) or bool(np.hypot(p[:, 0], p[:, 1] - centre).min() > radius)
 
 
+def sweep_clear(points, cfg, turn, room, centre=(0., 0.)):
+    """True when turning on the spot by exactly `turn` keeps `room` metres around the body.
+
+    A short turn sweeps much less than the full circle of `turn_room`."""
+    p = np.asarray(points, float).reshape(-1, 2) - centre
+    if not len(p):
+        return True
+    half_l, half_w = cfg['body_length_m'] / 2 + room, cfg['body_width_m'] / 2 + room
+    angles = np.linspace(0., turn, max(2, math.ceil(abs(turn) / .05) + 1))[:, None]
+    co, si = np.cos(angles), np.sin(angles)
+    ahead, across = p[:, 0]*co + p[:, 1]*si + centre[0], -p[:, 0]*si + p[:, 1]*co + centre[1]
+    touched = (np.abs(ahead) < half_l) & (np.abs(across) < half_w)
+    # What is that near already must not come nearer; turning away from it is allowed.
+    depth = np.minimum(half_l - np.abs(ahead), half_w - np.abs(across))
+    return not (touched & (depth > np.maximum(depth[0], 0.) + .003)).any()
+
+
 class Mover:
     """One measured move at a time: ('turn', radians, left positive) or ('go', metres)."""
     def __init__(self, cfg, *, pivot):
@@ -68,6 +85,8 @@ class Mover:
                 self.close = 0 if turn_room(points, self.cfg, side, self.pivot) else self.close + 1
             if self.close >= STRAY_SCANS:
                 raise TooClose('Something is too close to turn. Leave at least 0.6 m free around the rover')
+            if self.close and done < math.radians(3):
+                return 0., 0.       # look again before the first motion, or every new try creeps nearer
         else:
             dx, dy = pose[0] - self.origin[0], pose[1] - self.origin[1]
             done = (dx * math.cos(self.origin[2]) + dy * math.sin(self.origin[2])) * side
@@ -90,9 +109,9 @@ class Mover:
         return (0., SWING_MPS) if side > 0 else (SWING_MPS, 0.)
 
 
-def front_room(points, cfg):
+def front_room(points, cfg, room=ROOM_M):
     p = np.asarray(points, float).reshape(-1, 2)
-    ahead = p[(np.abs(p[:, 1]) <= cfg['body_width_m'] / 2 + ROOM_M) & (p[:, 0] > 0), 0]
+    ahead = p[(np.abs(p[:, 1]) <= cfg['body_width_m'] / 2 + room) & (p[:, 0] > 0), 0]
     return float(ahead.min()) - cfg['body_length_m'] / 2 if len(ahead) else math.inf
 
 

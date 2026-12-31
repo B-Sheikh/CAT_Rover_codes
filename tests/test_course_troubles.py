@@ -134,5 +134,64 @@ class PartTests(unittest.TestCase):
         self.assertAlmostEqual(wheels.aside, .2)
 
 
+class GetFreeTests(unittest.TestCase):
+    """A rover between rocks, seen through thin and noisy scans: out, and never into a rock."""
+    CFG = {'body_length_m': .4, 'body_width_m': .34, 'track_width_m': .3}
+
+    def drive(self, pose, rocks, tries=6, seed=0, centre=(0., 0.)):
+        import math
+        import numpy as np
+        import test_wheel_board_only as room
+        from keep_going import GetFree
+        luck, pose, start = np.random.default_rng(seed), list(pose), pose
+        beams, nearest, now = np.arange(240) / 240 * math.tau, math.inf, 0.
+        for attempt in range(tries):
+            job = GetFree(self.CFG, pivot=True, attempt=attempt // 2)
+            motion, points = (0., 0.), []
+            for tick in range(600):
+                now += .05
+                if tick % 2 == 0:
+                    x, y = pose[0] + .14*math.cos(pose[2]), pose[1] + .14*math.sin(pose[2])
+                    seen = room.cast_room((x, y), beams + pose[2], rocks, 8.) + luck.normal(0., .03, 240)
+                    points = [(.14 + r*math.cos(b), r*math.sin(b)) for r, b in zip(seen, beams)
+                              if math.isfinite(r) and r > .12 and luck.random() < .35]
+                wheels = job.step(tuple(pose), motion, points, now)
+                if wheels is None:
+                    break
+                v, w = sum(wheels) / 2, (wheels[1] - wheels[0]) / .3
+                motion = v, w
+                turn = w * .05
+                cx, cy = centre
+                co, si = math.cos(pose[2]), math.sin(pose[2])
+                mx, my = v*.05 + cx - cx*math.cos(turn) + cy*math.sin(turn), cy - cx*math.sin(turn) - cy*math.cos(turn)
+                pose = [pose[0] + co*mx - si*my, pose[1] + si*mx + co*my, pose[2] + turn]
+                co, si = math.cos(pose[2]), math.sin(pose[2])
+                for ox, oy, radius in rocks:
+                    dx, dy = ox - pose[0], oy - pose[1]
+                    nearest = min(nearest, math.hypot(max(0., abs(dx*co + dy*si) - .2), max(0., abs(-dx*si + dy*co) - .17)) - radius)
+        return math.dist(pose[:2], start[:2]), nearest
+
+    def test_leaves_the_place_between_two_rocks(self):
+        import test_dig_mission as dig
+        for seed in range(4):
+            moved, nearest = self.drive((6.98, .95, 16.2), dig.OBSTACLES + ((6.2, 1.3, .15), (3., 1.8, .15)), seed=seed)
+            self.assertGreater(moved, .2)
+            self.assertGreater(nearest, 0.)
+
+    def test_repeated_tries_do_not_creep_into_a_rock(self):
+        import test_dig_mission as dig
+        for seed in range(4):
+            for centre in ((0., 0.), (.05, .03)):
+                _, nearest = self.drive((2.37, 4.28, 6.6), dig.OBSTACLES, seed=seed, centre=centre)
+                self.assertGreater(nearest, 0.)
+
+    def test_a_short_turn_needs_less_room_than_a_full_circle(self):
+        from tag_search import sweep_clear, turn_room
+        side = [(.1, .23), (.0, .23)]
+        self.assertFalse(turn_room(side, self.CFG, 1, True))
+        self.assertTrue(sweep_clear(side, self.CFG, -.1, .015))
+        self.assertFalse(sweep_clear(side, self.CFG, 1.2, .015))
+
+
 if __name__ == '__main__':
     unittest.main()

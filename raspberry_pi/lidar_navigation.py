@@ -236,14 +236,18 @@ class LidarOdometry:
         self.tries += 1
         if self.tries >= 3 and not self.motions and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
             # Still parked and nothing has matched it yet: one poor first scan must not be the reference.
+            # Thin scans rarely match each other, but it stands still: put them all into one map,
+            # and start that map again only if it does not fit after a long time (it was moved).
             kept = self.previous, self.reference_scan, self.landmarks
             self.previous = self.reference_scan = None
-            self.landmarks = StaticMap()
+            if self.tries % 40 == 0:
+                self.landmarks = StaticMap()
+            self.landmarks.add(scan.points, self.pose, stamp=scan.received)
             self.v = self.w = 0.
             try:
                 return self.update(scan, now)
             except ScanTrackingError:
-                self.previous, self.reference_scan, self.landmarks = kept
+                self.previous, self.reference_scan = kept[:2]
         raise failure
 
     def update(self, scan, now):

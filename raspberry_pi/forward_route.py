@@ -20,6 +20,7 @@ SLICE_S, LIMIT_S = .03, 4.
 TIGHT_M = -.03              # used only when the rover already stands within the margin
 LIVE_TIGHT_M = .03          # clearance then still kept while moving, less than the plan's
 CREEP_MPS = .08
+EDGE_M = .16               # nearer to the course edge than this only where the way needs it
 CROWDED = 1.5               # extra cost per metre where there is little room to spare
 HEADINGS = 24
 STRAIGHT, SWINGS = 0, (5, 6)
@@ -95,6 +96,21 @@ class ForwardRoute:
             maps.append(self.grid.allowed_for_masks(self.maps[i]))
         return maps
 
+    def _off_the_edge(self, maps):
+        """The position can be some 10 cm wrong: count cells beside the edge as crowded."""
+        cfg, grid = self.cfg, self.grid
+        if 'arena_width_m' not in cfg:
+            return maps
+        at = grid.origin + (np.arange(grid.n) + .5) * grid.res
+        result = []
+        for i, roomy in enumerate(maps):
+            co, si = abs(math.cos(i * SWING_STEP)), abs(math.sin(i * SWING_STEP))
+            half_l, half_w = cfg['body_length_m'] / 2, cfg['body_width_m'] / 2
+            wide, high = co*half_l + si*half_w + EDGE_M, si*half_l + co*half_w + EDGE_M
+            result.append(roomy & ((at > wide) & (at < cfg['arena_width_m'] - wide))[None]
+                          & ((at > high) & (at < cfg['arena_height_m'] - high))[:, None])
+        return result
+
     def plan(self, start, goal, goal_yaw=None, *, extra_m=0., progress_m=None, spot=None):
         """Generator returning [(move, x, y, yaw), ...], or [] when there is no way.
 
@@ -106,7 +122,7 @@ class ForwardRoute:
         if not grid.inside(finish) or not grid.inside(begin_cell):
             return []
         maps = self._roomy_maps()
-        roomy = [m.tolist() for m in maps]
+        roomy = [m.tolist() for m in self._off_the_edge(maps)]
         half = max(1, int(self.cfg['body_width_m'] / 2 / grid.res))
         open_ground = np.logical_or.reduce(maps)
         # The rover may stand or stop where only the exact check still finds room.

@@ -10,7 +10,7 @@ import time
 import numpy as np
 
 from navigation import wrap
-from tag_search import PIVOT_MPS, ROOM_M, STRAIGHT_MPS, STRAY_SCANS, front_room, turn_room
+from tag_search import PIVOT_MPS, ROOM_M, STRAIGHT_MPS, STRAY_SCANS, front_room, sweep_clear
 
 CELL = .08
 STAGES = (.6, math.radians(40)), (1.5, math.pi), (4., math.pi), (12., math.pi)
@@ -140,6 +140,8 @@ class GetFree:
     """Turn toward the most open direction and drive a short way there."""
     REACH_M, WORTH_M = .7, .20
     LIMIT_S = 25.
+    LOOKS = 6                       # scans put together, standing still, before deciding
+    ROOMS = ROOM_M, .035, .015      # kept free around the body; the tighter ones only if nothing else works
 
     def __init__(self, cfg, *, pivot, attempt=0):
         self.cfg, self.pivot, self.attempt = cfg, pivot, attempt
@@ -147,41 +149,69 @@ class GetFree:
         self.began = None
         self.close = 0
         self.seen = None
+        self.views = []
+        self.side = 1
+
+    def _centre(self, side):
+        """Where the rover really turns, not quite its middle."""
+        return tuple((self.cfg.get('pivot_centres') or {}).get('left' if side > 0 else 'right', (0., 0.)))
+
+    def _real(self):
+        """Points of all looks together, without strays that only one look shows."""
+        views = [np.asarray(v, float).reshape(-1, 2) for v in self.views]
+        kept = []
+        for i, view in enumerate(views):
+            others = [v for j, v in enumerate(views) if j != i and len(v)]
+            if len(view) and others:
+                rest = np.concatenate(others)
+                kept.append(view[((view[:, None] - rest[None])**2).sum(axis=2).min(axis=1) < .07**2])
+        return np.concatenate(kept) if kept else np.zeros((0, 2))
 
     def _choose(self, pose, points, edge, ground):
-        """(heading, metres). `edge(x, y)`: distance inside the course; `ground`: may drive there."""
+        """(heading, metres, room). `edge(x, y)`: distance inside the course; `ground`: may drive there."""
+        for room in self.ROOMS:
+            plan = self._choose_with(room, pose, points, edge, ground)
+            if plan is not None:
+                return (*plan, room)
+        return None
+
+    def _choose_with(self, spare, pose, points, edge, ground):
         p = np.asarray(points, float).reshape(-1, 2)
-        half_w, half_l = self.cfg['body_width_m']/2 + ROOM_M, self.cfg['body_length_m']/2
+        half_w, half_l = self.cfg['body_width_m']/2 + spare, self.cfg['body_length_m']/2
         best = []
-        sides = [s for s in (1, -1) if self.pivot and turn_room(points, self.cfg, s, True)]
         outside = edge is not None and edge(*pose[:2]) < half_l
-        for i in range(-12, 13):
-            turn = i * math.tau / 24
-            if i and not any(s * turn > 0 for s in sides):
-                continue
-            co, si = math.cos(turn), math.sin(turn)
-            ahead, across = p[:, 0]*co + p[:, 1]*si, -p[:, 0]*si + p[:, 1]*co
-            hits = ahead[(np.abs(across) <= half_w) & (ahead > 0)]
-            room = min(self.REACH_M, (float(hits.min()) if len(hits) else 9.) - half_l - .10)
-            if room < self.WORTH_M:
-                continue
-            heading = pose[2] + turn
-            gone = 0.
-            for step in np.arange(.1, room + .01, .1):
-                x, y = pose[0] + step*math.cos(heading), pose[1] + step*math.sin(heading)
-                inside = edge is None or edge(x, y) >= half_l + .05 or outside and edge(x, y) > edge(*pose[:2]) + .5*step
-                if not inside or ground is not None and not ground(x, y):
-                    break
-                gone = float(step)
-            if gone >= self.WORTH_M:
-                best.append((gone - .12*abs(turn), heading, gone))
+        for side in (1, -1):
+            for i in range(13):
+                turn = side * i * math.tau / 24
+                if i and not (self.pivot and sweep_clear(p, self.cfg, turn, spare, self._centre(side))):
+                    break       # turning further sweeps this as well
+                co, si = math.cos(turn), math.sin(turn)
+                ahead, across = p[:, 0]*co + p[:, 1]*si, -p[:, 0]*si + p[:, 1]*co
+                hits = ahead[(np.abs(across) <= half_w) & (ahead > 0)]
+                room = min(self.REACH_M, (float(hits.min()) if len(hits) else 9.) - half_l - .10)
+                if room < self.WORTH_M:
+                    continue
+                heading = pose[2] + turn
+                gone = 0.
+                for step in np.arange(.1, room + .01, .1):
+                    x, y = pose[0] + step*math.cos(heading), pose[1] + step*math.sin(heading)
+                    inside = edge is None or edge(x, y) >= half_l + .05 or outside and edge(x, y) > edge(*pose[:2]) + .5*step
+                    if not inside or ground is not None and not ground(x, y):
+                        break
+                    gone = float(step)
+                if gone >= self.WORTH_M:
+                    best.append((gone - .12*abs(turn), heading, gone, turn))
         best.sort(reverse=True)
         # The same way did not help last time: take the next one that is really different.
         different = []
         for option in best:
             if all(abs(wrap(option[1] - o[1])) > .7 for o in different):
                 different.append(option)
-        return different[self.attempt % len(different)][1:] if different else None
+        if not different:
+            return None
+        _, heading, gone, turn = different[self.attempt % len(different)]
+        self.side = 1 if turn >= 0 else -1
+        return heading, gone
 
     def step(self, pose, motion, points, now, *, edge=None, ground=None):
         """Wheel speeds, or None once finished (also when there was nothing to do)."""
@@ -193,27 +223,36 @@ class GetFree:
             if points is self.seen:
                 return 0., 0.
             self.seen = points
-            self.plan = self._choose(pose, points, edge, ground)
+            if abs(motion[0]) > .03 or abs(motion[1]) > .1:
+                self.views = []         # still rolling: these views do not fit together
+                return 0., 0.
+            self.views.append(points)
+            if len(self.views) < self.LOOKS:
+                return 0., 0.
+            self.plan = self._choose(pose, self._real(), edge, ground)
+            self.views = []
             if self.plan is None:
-                self.close += 1
-                return None if self.close > 8 else (0., 0.)
+                return None
             self.close = 0
-        heading, metres = self.plan
+        heading, metres, room = self.plan
         off = wrap(heading - pose[2])
+        if abs(off) > 2.6:              # nearly half a turn: keep to the side that was checked
+            off = self.side * abs(off)
         if self.start is None:
             lead = max(0., motion[1] * (1 if off > 0 else -1)) * .2
             if abs(off) > max(math.radians(7), lead):
                 side = 1 if off > 0 else -1
                 if points is not self.seen:
                     self.seen = points
-                    self.close = 0 if turn_room(points, self.cfg, side, True) else self.close + 1
+                    clear = sweep_clear(points, self.cfg, side * min(abs(off), .5), max(.01, room - .02), self._centre(side))
+                    self.close = 0 if clear else self.close + 1
                 if self.close >= STRAY_SCANS:
                     self.plan, self.close = None, 0
                     return 0., 0.
                 return -side * PIVOT_MPS, side * PIVOT_MPS
             self.start = pose
         gone = math.dist(pose[:2], self.start[:2])
-        if gone >= metres - max(0., motion[0]) * .2 or front_room(points, self.cfg) < .10:
+        if gone >= metres - max(0., motion[0]) * .2 or front_room(points, self.cfg, room) < .10:
             return None
         trim = max(-.05, min(.05, .15 * off))
         return STRAIGHT_MPS - trim, STRAIGHT_MPS + trim
