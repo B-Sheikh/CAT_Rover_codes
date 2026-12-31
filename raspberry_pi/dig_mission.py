@@ -16,7 +16,7 @@ from camera_navigation import LateData
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
 from excavation_cycle import ExcavationCycle, ExcavatorTrouble
 from forward_route import AIMED_NOW, ForwardRoute, aims_at, run_poses
-from keep_going import CannotGoOn, GetFree
+from keep_going import CannotGoOn, GetFree, unseen
 from lidar_navigation import TrackingGapError
 from tag_search import STEP_RAD, NoTagFound, TagSearch, TooClose, WheelsWeak, turn_circle
 from virtual_boundary import footprint_margin
@@ -30,6 +30,7 @@ HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
 LOST_S = 25.                # look for the lost position this long before searching for the tags again
+PUT_M = .5                  # with an unknown position, stay this near to the starting place
 STUCK_REST_S, STUCK_MOST = 4., 12   # motors that cannot move the rover must cool down
 LOOK_S, PICTURES = 3., 8     # at every stop of the start circle
 KNOWN_STEP_RAD = math.radians(100)  # with the position known there is nothing to stop for
@@ -125,6 +126,7 @@ class DigMission:
         self.lost_since = None      # looking for its own position on the way
         self.free = None            # getting out of a tight place
         self.freed = 0
+        self.put_at = None          # (LiDAR odometry, place) where the first circle began
         self.arm_tries = 0
         self.arm_failed = False     # keep driving the course even if the bucket does not work
         self.pictures = set()
@@ -391,13 +393,21 @@ class DigMission:
         self.state = 'MAKING_ROOM'
         located = nav.localization.locked
         width, height = self.cfg['arena_width_m'], self.cfg['arena_height_m']
-        keep = self.cfg['body_width_m'] / 2
+        keep = math.hypot(self.cfg['body_width_m'], self.cfg['body_length_m']) / 2 + .05
         craters = nav.navigator.mapper.craters
         edge = (lambda x, y: min(x, y, width - x, height - y)) if located else None
         ground = (lambda x, y: all(math.dist((x, y), c[:2]) > c[2] + keep or
                                    math.dist((x, y), c[:2]) > math.dist(pose[:2], c[:2]) for c in craters)) if located else None
+        hidden = (lambda doubt: unseen(pose, [(x, y, r - .08) for x, y, r in craters], (width, height), doubt)) if located else None
+        if not located:
+            # Somewhere in the start area, course edge unknown: stay near the place it was put.
+            odom, here = nav.motion.odom, nav.motion.odom.pose
+            if self.put_at is None or self.put_at[0] is not odom:
+                self.put_at = odom, here[:2]
+            origin = self.put_at[1]
+            ground = lambda x, y: math.dist((x, y), origin) < max(PUT_M, math.dist(here[:2], origin) - .02)
         wheels = self.free.step(pose if located else nav.motion.odom.pose, nav.measured_motion if located else
-                                (nav.motion.odom.v, nav.motion.odom.w), nav.scan.points, now, edge=edge, ground=ground)
+                                (nav.motion.odom.v, nav.motion.odom.w), nav.scan.points, now, edge=edge, ground=ground, hidden=hidden)
         if wheels is None:
             self.free, self.route = None, None
             self._restart_progress(now)
@@ -448,6 +458,7 @@ class DigMission:
         odom, points = nav.motion.odom, nav.scan.points
         if self.search is None:
             nav.localization.lock_timeout = now - nav.started_at + 150.
+            self.put_at = odom, odom.pose[:2]
             self.search = TagSearch(self.cfg, pivot=self.pivot)
             self.search.begin_turn(odom.pose, points, now)
         if now < self.rest_until:

@@ -136,6 +136,33 @@ class FindAgain:
         return places[0][0]
 
 
+def unseen(pose, craters, size, doubt):
+    """Rover-frame points on crater rims and the course edge: the LiDAR shows neither.
+
+    `craters`: (x, y, radius); `size`: course width and height; `doubt`: possible position error."""
+    x, y, yaw = pose
+    spots = []
+    for cx, cy, radius in craters:
+        radius += doubt
+        if math.dist((x, y), (cx, cy)) < radius + 1.5:
+            angles = np.linspace(0., math.tau, max(12, math.ceil(math.tau * radius / .04)), endpoint=False)
+            spots.append(np.stack((cx + radius*np.cos(angles), cy + radius*np.sin(angles)), 1))
+    width, height = size
+    if doubt < x < width - doubt and doubt < y < height - doubt:
+        near = np.arange(-1.2, 1.21, .04)
+        for wall in (doubt, width - doubt):
+            if abs(wall - x) < 1.2:
+                spots.append(np.stack((np.full(len(near), wall), y + near), 1))
+        for wall in (doubt, height - doubt):
+            if abs(wall - y) < 1.2:
+                spots.append(np.stack((x + near, np.full(len(near), wall)), 1))
+    if not spots:
+        return np.zeros((0, 2))
+    away = np.concatenate(spots) - (x, y)
+    co, si = math.cos(yaw), math.sin(yaw)
+    return away @ np.array([[co, -si], [si, co]])
+
+
 class GetFree:
     """Turn toward the most open direction and drive a short way there."""
     REACH_M, WORTH_M = .7, .20
@@ -167,10 +194,13 @@ class GetFree:
                 kept.append(view[((view[:, None] - rest[None])**2).sum(axis=2).min(axis=1) < .07**2])
         return np.concatenate(kept) if kept else np.zeros((0, 2))
 
-    def _choose(self, pose, points, edge, ground):
+    def _choose(self, pose, points, edge, ground, hidden=None):
         """(heading, metres, room). `edge(x, y)`: distance inside the course; `ground`: may drive there."""
+        points = np.asarray(points, float).reshape(-1, 2)
         for room in self.ROOMS:
-            plan = self._choose_with(room, pose, points, edge, ground)
+            # `hidden(doubt)`: what the LiDAR cannot see, allowing for that position error.
+            every = points if hidden is None else np.concatenate((points, hidden(1.5 * room)))
+            plan = self._choose_with(room, pose, every, edge, ground)
             if plan is not None:
                 return (*plan, room)
         return None
@@ -195,7 +225,7 @@ class GetFree:
                 gone = 0.
                 for step in np.arange(.1, room + .01, .1):
                     x, y = pose[0] + step*math.cos(heading), pose[1] + step*math.sin(heading)
-                    inside = edge is None or edge(x, y) >= half_l + .05 or outside and edge(x, y) > edge(*pose[:2]) + .5*step
+                    inside = edge is None or edge(x, y) >= half_l + .15 or outside and edge(x, y) > edge(*pose[:2]) + .5*step
                     if not inside or ground is not None and not ground(x, y):
                         break
                     gone = float(step)
@@ -213,7 +243,7 @@ class GetFree:
         self.side = 1 if turn >= 0 else -1
         return heading, gone
 
-    def step(self, pose, motion, points, now, *, edge=None, ground=None):
+    def step(self, pose, motion, points, now, *, edge=None, ground=None, hidden=None):
         """Wheel speeds, or None once finished (also when there was nothing to do)."""
         if self.began is None:
             self.began, self.start = now, None
@@ -229,7 +259,7 @@ class GetFree:
             self.views.append(points)
             if len(self.views) < self.LOOKS:
                 return 0., 0.
-            self.plan = self._choose(pose, self._real(), edge, ground)
+            self.plan = self._choose(pose, self._real(), edge, ground, hidden)
             self.views = []
             if self.plan is None:
                 return None
@@ -244,7 +274,9 @@ class GetFree:
                 side = 1 if off > 0 else -1
                 if points is not self.seen:
                     self.seen = points
-                    clear = sweep_clear(points, self.cfg, side * min(abs(off), .5), max(.01, room - .02), self._centre(side))
+                    every = points if hidden is None else np.concatenate(
+                        (np.asarray(points, float).reshape(-1, 2), hidden(1.5 * room)))
+                    clear = sweep_clear(every, self.cfg, side * min(abs(off), .5), max(.01, room - .02), self._centre(side))
                     self.close = 0 if clear else self.close + 1
                 if self.close >= STRAY_SCANS:
                     self.plan, self.close = None, 0

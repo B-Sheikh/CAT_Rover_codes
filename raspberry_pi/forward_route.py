@@ -97,17 +97,21 @@ class ForwardRoute:
         return maps
 
     def _off_the_edge(self, maps):
-        """The position can be some 10 cm wrong: count cells beside the edge as crowded."""
+        """The position can be some 10 cm wrong: beside the edge and craters count cells as crowded."""
         cfg, grid = self.cfg, self.grid
         if 'arena_width_m' not in cfg:
             return maps
         at = grid.origin + (np.arange(grid.n) + .5) * grid.res
+        solid = np.ones((grid.n, grid.n), bool)
+        reach = math.hypot(cfg['body_length_m'], cfg['body_width_m']) / 2 + EDGE_M - .08
+        for x, y, radius in self.nav.mapper.craters:       # that radius includes 8 cm already
+            solid &= (at[None] - x)**2 + (at[:, None] - y)**2 > (radius + reach)**2
         result = []
         for i, roomy in enumerate(maps):
             co, si = abs(math.cos(i * SWING_STEP)), abs(math.sin(i * SWING_STEP))
             half_l, half_w = cfg['body_length_m'] / 2, cfg['body_width_m'] / 2
             wide, high = co*half_l + si*half_w + EDGE_M, si*half_l + co*half_w + EDGE_M
-            result.append(roomy & ((at > wide) & (at < cfg['arena_width_m'] - wide))[None]
+            result.append(roomy & solid & ((at > wide) & (at < cfg['arena_width_m'] - wide))[None]
                           & ((at > high) & (at < cfg['arena_height_m'] - high))[:, None])
         return result
 

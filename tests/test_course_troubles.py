@@ -53,6 +53,18 @@ for _trouble in (*troubles.ALL, troubles.big_hall):
     _add(_trouble)
 
 
+def _unplugged(self):
+    # No bucket for one round: the round after it must dig again.
+    world = play(self, troubles.excavator_unplugged, rounds='3', driven_only=True)
+    begin = world.clock[0]
+    while world.control.camera_active and world.clock[0] - begin < 250 and not world.heaps:
+        world.step()
+    self.assertTrue(world.heaps, 'it digs again once the board is back')
+
+
+CourseTests.test_excavator_unplugged = _unplugged
+
+
 class StopTests(unittest.TestCase):
     def test_radio_stop_ends_the_mission(self):
         from dataclasses import replace
@@ -184,6 +196,24 @@ class GetFreeTests(unittest.TestCase):
             for centre in ((0., 0.), (.05, .03)):
                 _, nearest = self.drive((2.37, 4.28, 6.6), dig.OBSTACLES, seed=seed, centre=centre)
                 self.assertGreater(nearest, 0.)
+
+    def test_never_turns_into_a_crater_or_over_the_edge(self):
+        import math
+        from keep_going import GetFree, unseen
+        from tag_search import sweep_clear
+        # Beside a crater rim (true radius .4) that the LiDAR does not show.
+        for angle in range(0, 360, 15):
+            pose = (5. - .72, 2.5, math.radians(angle))
+            hidden = lambda doubt, pose=pose: unseen(pose, [(5., 2.5, .4)], (9., 5.), doubt)
+            plan = GetFree(self.CFG, pivot=True)._choose(pose, [], lambda x, y: min(x, y, 9-x, 5-y), None, hidden)
+            self.assertIsNotNone(plan)
+            end = pose[0] + plan[1]*math.cos(plan[0]), pose[1] + plan[1]*math.sin(plan[0])
+            self.assertGreater(math.dist(end, (5., 2.5)), .4 + .2)
+        rim = unseen((4.28, 2.5, 0.), [(5., 2.5, .4)], (9., 5.), 0.)
+        self.assertAlmostEqual(min(x for x, _ in rim), .32, 2)
+        above = unseen((2., 4.7, math.pi/2), [], (9., 5.), 0.)
+        self.assertAlmostEqual(min(x for x, _ in above), .3, 2)
+        self.assertTrue(sweep_clear(above, self.CFG, .5, .015))
 
     def test_a_short_turn_needs_less_room_than_a_full_circle(self):
         from tag_search import sweep_clear, turn_room

@@ -69,6 +69,7 @@ class LidarOdometry:
         self.tries=0                # revolutions missed in a row
         self.recovery_stamp=None
         self.landmarks = StaticMap()
+        self.resumed = False        # found again on its map: that map stays as it is
 
     def deskew(self, scan):
         """Refer every return to the revolution start, using the last measured motion."""
@@ -187,6 +188,7 @@ class LidarOdometry:
         self.reference_pose=pose
         self.v=self.w=self.speed=0.
         self.motions=()
+        self.resumed=True
         self.tries=0
         self.recovery_samples=[]
 
@@ -234,7 +236,7 @@ class LidarOdometry:
                 failure = failure or exc
                 self.v, self.w = motion
         self.tries += 1
-        if self.tries >= 3 and not self.motions and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
+        if self.tries >= 3 and not self.motions and not self.resumed and now - powered_at > .5 and scan_usable(scan, self.cfg, now):
             # Still parked and nothing has matched it yet: one poor first scan must not be the reference.
             # Thin scans rarely match each other, but it stands still: put them all into one map,
             # and start that map again only if it does not fit after a long time (it was moved).
