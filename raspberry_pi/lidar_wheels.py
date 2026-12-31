@@ -18,6 +18,9 @@ PRECISE_STILL = .006, math.radians(.5)  # calibration legs need the finer step
 # Without a trusted pose the caller sends zero power, so the rover stands still.
 # Keep searching around the last pose this long before ending the mission.
 SEARCH_S = 4.
+# On open ground a scan has few returns, and the real LiDAR loses many of those (40 to 110 in
+# practice, 31 Dec 2026). Whether they fix the motion is decided by the match, not their number.
+OPEN_MIN_POINTS = 15
 
 
 def lidar_motion_config(cfg):
@@ -32,7 +35,8 @@ class LidarWheels:
         self.still_m, self.still_rad = still
         self.anchored = False
         self.pushed = pushed  # moved by hand, so motor power says nothing
-        self.cfg = dict(cfg, lidar_tracking_max_gap_s=SEARCH_S)
+        self.least = min(cfg['lidar_min_points'], OPEN_MIN_POINTS) if cfg['open_space_mode'] else cfg['lidar_min_points']
+        self.cfg = dict(cfg, lidar_tracking_max_gap_s=SEARCH_S, lidar_min_points=self.least)
         self.restart()
 
     def restart(self):
@@ -59,7 +63,7 @@ class LidarWheels:
             self.powered_at = now
         if scan is None or scan.received != self.stamp:
             try:
-                if scan is None or len(scan.points) < self.cfg['lidar_min_points']:
+                if scan is None or len(scan.points) < self.least:
                     raise RuntimeError(f'only {len(scan.points) if scan else 0} LiDAR returns')
                 self.odom.track(scan, now, self.powered_at, steady=True)
             except TrackingGapError:
@@ -67,6 +71,8 @@ class LidarWheels:
             except RuntimeError as exc:
                 self.problem = str(exc)
                 previous = self.odom.previous
+                if previous is None and now - self.powered_at > .5 and not self.pushed:
+                    self.odom.gather(scan)
                 if previous is not None and now - previous.received > SEARCH_S:
                     raise TrackingGapError(f'LiDAR position tracking lost: {exc}') from exc
                 return None

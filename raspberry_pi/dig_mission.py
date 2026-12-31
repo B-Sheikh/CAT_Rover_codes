@@ -30,6 +30,8 @@ EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then
 MAX_CRATERS = 20
 PAUSE_S = 2.5               # late sensor data: wait this long, standing still, before giving up
 LOOK_S, PICTURES = 3., 8     # at every stop of the start circle
+KNOWN_STEP_RAD = math.radians(100)  # with the position known there is nothing to stop for
+MISSES = 15                 # failed tries at one work spot
 UNFIXED_M = .8              # corridor: distance driven without anything fixing the position along it
 
 
@@ -245,6 +247,10 @@ class DigMission:
             self.rejected = []
         if not self.candidates and self.rounds and self.round_limit is None:
             self._new_leg('start', now)     # everything reachable is dug: finish at the start
+        elif not self.candidates and self.misses < MISSES:
+            self._missed(now, 'no clear place to dig', nav)
+            nav.navigator.mapper.look_again()
+            self.candidates = None
         elif not self.candidates:
             raise RuntimeError('No clear, undug place with room to turn is left in the excavation zone')
 
@@ -370,7 +376,7 @@ class DigMission:
             if left < math.radians(8) or not self._circle_inside(nav.ekf.state, search.side):
                 self.circle_done = True
             else:
-                search.begin_turn(odom.pose, points, now, min(STEP_RAD, left))
+                search.begin_turn(odom.pose, points, now, min(KNOWN_STEP_RAD, left))
             return MissionCommand()
         # A tag in view needs a few still pictures; without one, turn on sooner.
         seen = bool(nav.visible_tag_ids(now))
@@ -408,7 +414,7 @@ class DigMission:
                 self.cycle = ExcavationCycle([(step, key, self.settings[f'{step}_s']) for step, key in steps])
                 self.state = f'{name}_ARM_EXCAVATOR'
                 return MissionCommand(implements=self.dig)
-            self._missed(now, 'the bucket did not line up')
+            self._missed(now, 'the bucket did not line up', nav)
         if self.approach is None:
             self._choose(nav, pose, now)
             if self.approach is None:
@@ -472,17 +478,22 @@ class DigMission:
                 if late:
                     raise RuntimeError('No progress toward the start within the configured timeout')
             else:
-                self._missed(now, 'the way there is blocked')
+                self._missed(now, 'the way there is blocked', nav)
                 return MissionCommand()
         return MissionCommand(wheels=wheels)
 
-    def _missed(self, now, why):
-        """Drive around and try another direction, a few times only."""
+    def _missed(self, now, why, nav):
+        """Drive around and try another direction; the time limit ends it, not a few bad tries."""
         self.misses += 1
-        if self.misses > 4:
+        if self.misses > MISSES:
             raise RuntimeError(f'Could not reach the {"dig" if self.leg == "excavation" else "drop"} spot: {why}')
         if self.approach is not None:
             self.rejected.append(self.approach)
+        if self.misses % 3 == 0:
+            # Perhaps something moved, or the map is wrong: look at everything afresh.
+            nav.navigator.mapper.look_again()
+            nav.navigator.mapper.allow_crossing_soft()
+            self.rejected = []
         self.approach, self.closing = None, False
         self._restart_progress(now)
 

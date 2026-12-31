@@ -32,7 +32,8 @@ class WheelSpeedPwm:
         self.turn_limit = cfg.get('turn_pwm_per_radps') or 0.
         # How the rover answers is learned while driving, from this first guess (rad/s per PWM).
         self.answer = [900. * 20 / self.turn_limit * self.TURN_SHARE, 900. * 20] if self.turn_limit else None
-        self.usual = None           # average power that was enough to drive
+        self.response = self.TURN_SHARE / self.turn_limit if self.turn_limit else None
+        self.usual = None           # (average power that was enough to drive, the speed it gave)
         self.reset()
 
     def reset(self):
@@ -50,6 +51,7 @@ class WheelSpeedPwm:
         self.last = now
         v, w = measured_motion
         measured = v - w*self.track/2, v + w*self.track/2
+        wheels = self._makeable(wheels, w, now)
         # Turning faster than asked drags the inside wheel back; that is not a wiring fault.
         asked = (wheels[1] - wheels[0]) / self.track
         overturning = asked * w > 0 and abs(w) > abs(asked)
@@ -61,7 +63,7 @@ class WheelSpeedPwm:
         # Both sides forward: on the real floor a curve needs far more difference in power
         # than in speed. Without this it got a third of the turn asked (31 Dec 2026).
         curve = self.turn_limit > 0 and min(wheels) >= 0 < max(wheels)
-        turn_pwm = self._turn_pwm(w, now) if curve else 0.
+        turn_pwm = min(self.turn_limit, self.TURN_SHARE / self.response) if curve else 0.
         output = []
         for side, (target, actual) in enumerate(zip(wheels, measured)):
             direction = (target > .005) - (target < -.005)
@@ -104,26 +106,41 @@ class WheelSpeedPwm:
         past = [power for t, _, power in self.applied if .2 <= now - t <= .5]
         if len(past) >= 4 and v >= max(.08, .8 * sum(wheels) / 2):
             power = sum(past) / len(past)
-            self.usual = power if self.usual is None else self.usual + .03 * (power - self.usual)
+            old = self.usual or (power, v)
+            self.usual = old[0] + .03 * (power - old[0]), old[1] + .03 * (v - old[1])
         stuck = any(t is not None and now - t > self.PUSH_S for t in self.stalled)
         if self.usual is None or stuck:
             return output
-        excess = sum(output) / 2 - max(100., 1.4 * self.usual)
+        # A faster command than those driven so far needs more in proportion.
+        needed = self.usual[0] * max(1., sum(wheels) / 2 / self.usual[1])
+        excess = sum(output) / 2 - max(100., 1.4 * needed)
         if excess <= 0:
             return output
         self.integral = [i - excess for i in self.integral]
         return [max(0, round(o - excess)) for o in output]
 
-    def _turn_pwm(self, w, now):
-        """Power per side and rad/s, from how the rover answered so far; never above the limit."""
+    def _makeable(self, wheels, w, now):
+        """Slow a curve down until its outer side needs no more than nearly full power.
+
+        Both sides slow down alike, so the curve stays the same. Otherwise it runs wide."""
+        if not self.turn_limit or min(wheels) < 0 or max(wheels) <= 0:
+            return wheels
+        self._learn_turning(w, now)
+        ahead, turn = sum(wheels) / 2, abs(wheels[1] - wheels[0]) / self.track
+        drive = self.usual[0] / self.usual[1] * ahead if self.usual else ahead * self.ceiling / self.max_speed
+        needed = drive + turn / self.response
+        share = min(1., .94 * self.ceiling / needed)
+        return tuple(v * share for v in wheels)
+
+    def _learn_turning(self, w, now):
+        """How much the rover turns per power difference; never less than the first guess says."""
         # The measured turning belongs to the power of about a third of a second ago.
         past = [power for t, power, _ in self.applied if .2 <= now - t <= .5]
         if len(past) >= 4:
             power = sum(past) / len(past)
             if abs(power) > 12:
                 self.answer = [.99 * self.answer[0] + power * w, .99 * self.answer[1] + power * power]
-        response = self.answer[0] / self.answer[1]
-        return self.turn_limit if response <= 0 else min(self.turn_limit, self.TURN_SHARE / response)
+        self.response = max(self.TURN_SHARE / self.turn_limit, self.answer[0] / self.answer[1])
 
     def _watch(self, timers, side, active, limit, now, message):
         if not active:

@@ -106,6 +106,14 @@ class ArenaObstacleMapper:
             grid.occupied[wrong]=False;grid.hit_bounds[wrong]=math.nan
             for y,x in np.argwhere(wrong):self.hit_scans.pop((int(x),int(y)),None);self.last_hit.pop((int(x),int(y)),None)
 
+    def look_again(self):
+        """Forget every obstacle seen so far; three more scans put the real ones back."""
+        seen=[c for c in self.hit_scans if self.grid.inside(c)]
+        for cx,cy in seen:self.grid.occupied[cy,cx]=False;self.grid.hit_bounds[cy,cx]=math.nan
+        self.hit_scans.clear();self.last_hit.clear()
+        if self.arena_cells is not None:self.grid.occupied[~self.arena_cells]=True
+        self._apply_keepouts(self.grid.pose);self.grid.inflate()
+
     SEEN_FRESH_M=2.
 
     def restore(self,obstacles,holes,piles,pose=None):

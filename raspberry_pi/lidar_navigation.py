@@ -115,6 +115,11 @@ class LidarOdometry:
                 {'rmse_m': match['rms_m'], 'overlap': match['inliers'] / len(self.landmarks._thin(scan.points)),
                  'translation_correction_m': float(math.hypot(*step[:2])), 'yaw_correction_rad': float(abs(step[2]))})
 
+    def gather(self, scan):
+        """Parked before the first motion: thin scans together show what one alone does not."""
+        if self.previous is None and scan is not None and scan.points:
+            self.landmarks.add(scan.points, self.pose, stamp=scan.received)
+
     def remember(self, scan, pose, tracked):
         # Never let a pose that disagrees with known landmarks redraw them.
         if tracked or not self.landmarks.overlaps(scan.points, pose):
@@ -286,7 +291,13 @@ class LidarOdometry:
             self.remember(scan, pose, tracked is not None)
         else:
             # Test observability before allowing the first nonzero command.
-            _, self.match = register_scan(scan, scan, self.pose, self.pose)
+            try:
+                _, self.match = register_scan(scan, scan, self.pose, self.pose)
+            except ScanTrackingError:
+                known = self.track_landmarks(scan, self.pose, PARKED)     # from `gather`
+                if known is None:
+                    raise
+                self.match = known[1]
             self.speed = 0.
             self.remember(scan, self.pose, False)
         self.previous = scan

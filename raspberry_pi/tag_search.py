@@ -63,7 +63,10 @@ class Mover:
         if done >= abs(amount) - lead:
             self.job = None
             return None
-        if now - self.began > 8.:
+        if now - self.began > 8. + 4. * (abs(amount) if kind == 'turn' else 0.):
+            if done > .25 * abs(amount):    # slipping, but it moves: carry on from here
+                self.job = None
+                return None
             raise RuntimeError('A short move did not finish. Check motor power and wheel grip')
         if kind == 'go':
             if side > 0 and front_room(points, self.cfg) < .20:

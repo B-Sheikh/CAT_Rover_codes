@@ -5,6 +5,8 @@ from pathlib import Path
 import math
 import sys
 import unittest
+
+import numpy as np
 from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'raspberry_pi')]
@@ -16,6 +18,7 @@ from practice_arena import choose
 from test_corridor_practice import CorridorWorld
 from test_dig_mission import BODY_BLOCKS, DigWorld
 from test_rough_start import approximate
+from test_wheel_board_only import OPEN_CAST as landmarks_open
 
 AHEAD = .14     # LiDAR ahead of the turning centre
 SHAPE = dict(body_length_m=.40, body_width_m=.34, lidar_x_m=AHEAD, lidar_frame_masks=[[-.23, -.22, AHEAD, .22]])
@@ -63,6 +66,81 @@ def as_logged(world):
         half = turn * world.cfg['track_width_m'] / .7 / 2
         return ahead + (half if side else -half)
     world.drive_speed = speeds
+
+
+def scaled(world, factor):
+    """Change what the motors do; `factor(side, seconds since the start)` multiplies the speed."""
+    drive, start = world.drive_speed, world.clock[0]
+    world.drive_speed = lambda side, pwm: drive(side, pwm) * factor(side, world.clock[0] - start)
+
+
+def weak_battery(world):
+    """The battery sags: 40% less speed after five minutes."""
+    scaled(world, lambda side, t: 1 - .4 * min(1., t / 300))
+
+
+def weak_side(world):
+    """The right side gives a fifth less."""
+    scaled(world, lambda side, t: .8 if side else 1.)
+
+
+def slipping(world):
+    """Loose sand: grip comes and goes on each side."""
+    scaled(world, lambda side, t: .8 + .25 * math.sin(t * (.9 if side else 1.3)))
+
+
+def bumped(world, every=47., turn=.30):
+    """A rock under a wheel turns the rover by 17 degrees within half a second, now and then."""
+    step, start = world.step, world.clock[0]
+
+    def moved():
+        t = (world.clock[0] - start) % every
+        if every - .5 < t and max(map(abs, world.wheels.pwm)) > 50:
+            x, y, yaw = world.pose
+            world.pose = x, y, yaw + turn / 10
+        return step()
+    world.step = moved
+
+
+def tags_rarely_seen(world):
+    """Glare: after the first fix the tags are recognised only one second in fifteen."""
+    sense, start = world.sense, world.clock[0]
+
+    def dim():
+        sense()
+        nav = world.control.camera_nav
+        if nav and nav.localization.locked and (world.clock[0] - start) % 15 > 1:
+            nav.tags = []
+    world.sense = dim
+
+
+def far_walls(world):
+    """A big hall: nothing around the arena within the LiDAR's range, only rocks and tag boards."""
+    def open_hall(origin, headings, obstacles, *rest):
+        far = landmarks_open(origin, headings, tuple(obstacles) + ((.5, 5.1, .2), (-.1, 4.5, .2)), 99.)
+        return np.where(far <= 8., far, np.inf)
+    change = patch.object(landmarks, 'cast', open_hall)
+    change.start()
+    world.case.addCleanup(change.stop)
+
+
+def noisy_lidar(world):
+    """Ranges as unsteady as the real LiDAR's: 3 cm instead of 1."""
+    noise = world.noise
+    world.noise = type('Noise', (), {'normal': lambda self, mean, sigma, size=None: noise.normal(mean, 3 * sigma, size)})()
+
+
+def sparse_lidar(world, share=None):
+    """Returns lost at random until a scan holds as few as the real one's 40 to 110."""
+    share = share or float(os.environ.get('SHARE', .65))
+    convert, luck = landmarks.convert_scan, np.random.default_rng(11)
+
+    def thin(raw, cfg, start, stamps):
+        keep = [i for i in range(len(raw)) if luck.random() < share]
+        return convert([raw[i] for i in keep], cfg, start, [stamps[i] for i in keep])
+    change = patch.object(landmarks, 'convert_scan', thin)
+    change.start()
+    world.case.addCleanup(change.stop)
 
 
 def person_behind(world):
