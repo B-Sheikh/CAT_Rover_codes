@@ -33,8 +33,8 @@ constexpr uint8_t FL_PWM=13,FL_DIR=14,FR_PWM=26,FR_DIR=27;
 constexpr uint8_t RL_PWM=18,RL_DIR=19,RR_PWM=21,RR_DIR=22;
 // Both boards receive the same buffered iBUS signal, independently.
 constexpr uint8_t IBUS_RX=23;
-// Excavator board only: PWM/DIR to one SHIELD-MD10 for the boom, and to another one
-// for both bucket actuators (3.3 V logic is enough, no buffer needed).
+// Excavator board only: PWM/DIR to a SHIELD-MD10 for the boom, and to channel 1 of
+// a Cytron MDD10A for both bucket actuators (3.3 V logic is enough, no buffer needed).
 constexpr uint8_t BOOM_PWM=18,BOOM_DIR=19;
 constexpr uint8_t BUCKET_PWM=25,BUCKET_DIR=27;
 // MPU-6500 I2C on role 2; also the encoder-capture controller.

@@ -116,29 +116,32 @@ the Pi uses role-2 encoder/gyro data and AprilTag corrections to estimate path.
 
 ## Excavator board — role 2
 
-Boom and bucket each have a SHIELD-MD10 with direct 3.3 V signals. **One SHIELD-MD10 drives
-both bucket actuators**, connected in parallel. It replaces the BTS7960; U4 is no longer needed.
+The boom has a SHIELD-MD10, the bucket channel 1 of an MDD10A, both with direct 3.3 V signals.
+**That one channel drives both bucket actuators**, connected in parallel. Channel 2 stays empty.
 
 | Function | Board 2 GPIO | Driver input |
 | --- | --- | --- |
 | Boom PWM | 18 | Boom SHIELD-MD10 PWM D9 |
 | Boom DIR | 19 | Boom SHIELD-MD10 DIR D12 |
-| Bucket PWM | 25 | Bucket SHIELD-MD10 PWM, the pin its PWM jumper selects (D3 or D9) |
-| Bucket DIR | 27 | Bucket SHIELD-MD10 DIR, the pin its DIR jumper selects (D4 or D12) |
-| Ground | GND | GND of both shields |
+| Bucket PWM | 25 | Bucket MDD10A PWM1 (Rev2 input pin 4) |
+| Bucket DIR | 27 | Bucket MDD10A DIR1 (Rev2 input pin 5) |
+| Ground | GND | GND of both drivers (MDD10A Rev2 input pin 1) |
 
-GPIO26 (the old BTS7960 enable) and GPIO32 are unused on this board: remove those wires. Do not
-join the signal inputs of the two shields, and never stack them. Both signals rest LOW.
+GPIO26 (the old BTS7960 enable) and GPIO32 are unused on this board. Both signals rest LOW.
 
-Motor supply goes to the shield's power terminal. Output A -> the same-colour wire of both
-actuators, output B -> the other wire of both. Test each actuator alone first. If one moves
-the opposite way, swap that actuator's two wires before connecting both: two actuators pushing
-against each other can bend the bucket. If J/L are both reversed, swap A and B, or set
-`BUCKET_SIGN=-1` and reflash.
+Motor supply goes to the MDD10A power terminals; it has no reverse-polarity protection, so check
++ and - first. M1A -> the same-colour wire of both actuators, M1B -> the other wire of both.
+Test each actuator alone first. If one moves the opposite way, swap that actuator's two wires
+before connecting both: two actuators pushing against each other can bend the bucket. If J/L
+are both reversed, swap M1A and M1B, or set `BUCKET_SIGN=-1` and reflash.
 
-The SHIELD-MD10 carries 10 A continuously, far less than the BTS7960. The two actuators
-together must stay below that. Both always get the same power; there is no position or
-end-limit feedback. Fuse the branch, and stop at once if the bucket racks.
+One channel carries 10 A continuously; both actuators together must stay below that. There is
+no position or end-limit feedback. Fuse the branch, and stop at once if the bucket racks.
+
+If the bucket does not move: press the MDD10A's M1A and M1B buttons. No movement means driver
+power, wiring to the actuators or the actuators. If the buttons work, hold J and then L: the red
+LED M1B lights for J, M1A for L. No LED means PWM does not arrive; the same LED for both keys
+means DIR does not arrive.
 
 ### Before connecting a replacement role 2 board
 

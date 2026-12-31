@@ -105,7 +105,7 @@ void rawMotor(uint8_t i, int value) {
   if(gpio_get_level((gpio_num_t)dirPin[i])!=direction){ledcWrite(pwmPin[i],0);digitalWrite(dirPin[i],direction);}
   ledcWrite(pwmPin[i],abs(value));
 }
-// Boom and bucket each have a SHIELD-MD10. DIR rests LOW, so that a stopped actuator
+// Boom on a SHIELD-MD10, bucket on an MDD10A: both Cytron PWM/DIR. DIR rests LOW, so that a stopped actuator
 // stays stopped even if its two signal wires are exchanged.
 void writeImplement(uint8_t i,int value){
   const uint8_t pwm=i?BUCKET_PWM:BOOM_PWM,dir=i?BUCKET_DIR:BOOM_DIR;
