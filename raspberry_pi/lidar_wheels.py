@@ -57,6 +57,7 @@ class LidarWheels:
         self.problem = ''
         self.finder = None
         self.powered_at = -math.inf
+        self.driven_at = -math.inf  # last told to go anywhere but round on the spot
         self.collecting_since = self.gathered = None
 
     def find_again(self, scan, now):
@@ -97,6 +98,10 @@ class LidarWheels:
         from lidar_navigation import TrackingGapError
         if self.pushed or packet.wheel_output_pwm is None or any(packet.wheel_output_pwm):
             self.powered_at = now
+            pwm = packet.wheel_output_pwm
+            if self.pushed or pwm is None or sum(pwm[:2]) * sum(pwm[2:]) >= 0:
+                self.driven_at = now
+        self.odom.on_the_spot = now - self.driven_at > .4
         self.gyro.feed(packet, now, self.powered_at)
         if scan is None or scan.received != self.stamp:
             if scan is not None and scan.received == self.gathered:

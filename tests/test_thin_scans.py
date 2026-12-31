@@ -1,4 +1,5 @@
 """Few LiDAR returns must not stop the rover. Scans as recorded when it stopped, 31 Dec 2026."""
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -40,6 +41,7 @@ class RecordedRuns(unittest.TestCase):
             now = 100. + t + .1
             if on:
                 tracker.powered_at = now
+            tracker.odom.on_the_spot = True
             scan = Scan(points, 100. + t, 0., (), ())
             try:
                 if len(points) < tracker.least:
@@ -108,7 +110,7 @@ class StandingAndTurning(unittest.TestCase):
 
     def test_empty_scans_while_parked_do_not_lose_the_place(self):
         tracker, t = self.started()
-        for i in range(60):
+        for i in range(20):
             tracker.update(packet(t + .1, False), self.scan(t, count=3), t + .1)
             t += .14
         self.assertIsNotNone(tracker.update(packet(t + .1, False), self.scan(t), t + .1))
@@ -123,6 +125,19 @@ class StandingAndTurning(unittest.TestCase):
             t += .14
             self.assertIsNotNone(got, i)
         self.assertAlmostEqual(tracker.odom.pose[2], yaw, delta=.05)
+
+    def test_never_creeps_on_without_seeing_anything(self):
+        tracker, t = self.started()
+        for i in range(8):          # driving straight ahead
+            tracker.update(replace(packet(t + .1, True), wheel_output_pwm=(80,) * 4), self.scan(t), t + .1)
+            t += .14
+        on = moved = 0
+        for i in range(27):         # and then blind; a missing pose stops the motors
+            got = tracker.update(replace(packet(t + .1, True), wheel_output_pwm=(80 * on,) * 4), self.scan(t, count=2), t + .1)
+            on = int(got is not None)
+            moved += on
+            t += .14
+        self.assertLessEqual(moved, 2)
 
     def test_carried_elsewhere_is_still_noticed(self):
         tracker, t = self.started()

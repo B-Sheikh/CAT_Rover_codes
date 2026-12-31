@@ -23,6 +23,9 @@ class CannotGoOn(RuntimeError):
     """The few things that do end a mission: a person stopped it, or going on would do harm."""
 
 
+ENOUGH = 60     # returns, of one or more revolutions, for checking a place found again
+
+
 class FindAgain:
     """Where on its own landmark map does the parked rover stand? A little work per cycle."""
 
@@ -31,6 +34,7 @@ class FindAgain:
         self.scans, self.stage = {}, 0
         self.work = None
         self.found, self.agreed = None, 0
+        self.fresh = ()             # returns since the last check of `found`
 
     def look(self, scan):
         """The pose once three scans agree with it, else None. Call while standing still."""
@@ -40,7 +44,11 @@ class FindAgain:
             if scan.received in self.scans:
                 return None
             self.scans[scan.received] = scan.points
-            fix = self._refine(scan.points, self.found)
+            self.fresh += scan.points
+            if len(self.fresh) < ENOUGH:
+                return None         # a thin scan alone proves nothing, neither for nor against
+            fix = self._refine(self.fresh, self.found)
+            self.fresh = ()
             if fix is None:
                 self._restart()
                 return None
@@ -60,7 +68,7 @@ class FindAgain:
             if done.value is None:
                 self._restart()
             else:
-                self.found = done.value
+                self.found, self.fresh = done.value, ()
         return None
 
     def moved(self):
