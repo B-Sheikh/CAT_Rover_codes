@@ -56,6 +56,8 @@ class CameraNavigation:
         except Exception:
             self.lidar.close()
             raise
+        from rough_start import RoughStart
+        self.rough = RoughStart() if cfg.get('rough_start') else None
         self.tags = []
         self.tag_error = ''
         self.tag_lock = threading.Lock()
@@ -252,6 +254,8 @@ class CameraNavigation:
         if detected is not None and detected != self.queued_frame:
             self.queued_frame = detected
             self.waiting_tags.append((detected, observations))
+        if self.rough and not self.localization.locked:
+            self.rough.look(scan, self.stationary)
         # Motion samples can trail the camera, by up to a revolution with LiDAR
         # motion. Hold each sighting until the pose history reaches it.
         ready = None
@@ -259,6 +263,8 @@ class CameraNavigation:
             ready = self.waiting_tags.popleft()
         if ready is not None:
             detected, observations = ready
+            if self.rough:
+                observations = (self.rough.on_the_way if self.localization.locked else self.rough.correct)(observations)
             if 0 <= now - detected <= .5 and observations:
                 # Contradictory tag poses cannot establish a lock.
                 best = min(observations, key=lambda obs: obs['distance_m'])

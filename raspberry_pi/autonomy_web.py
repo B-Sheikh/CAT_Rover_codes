@@ -435,6 +435,7 @@ class RoverControl:
                     'work_points_rulebook': zone_tour_points_rulebook(cfg),
                     'dig': cfg['dig_mission'],
                     'practice': cfg['corridor_practice'],
+                    'rough': cfg.get('rough_start') is True,
                     'camera_mount': cfg['assumed_samples'].get('camera_extrinsics') if cfg['calibration_confirmed'] else None,
                     'tag_ids': [int(tag_id) for tag_id in survey['tags']],
                     'survey': survey}

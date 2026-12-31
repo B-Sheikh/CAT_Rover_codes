@@ -177,7 +177,7 @@ summary{cursor:pointer;font-weight:600;margin:10px 0}table{border-collapse:colla
   <tbody id="camera-tags"></tbody></table>
   <label>Black tag width (m) <input name="tag-size" type="number" min="0.001" max="0.21" step="any" required></label>
   <p id="camera-survey-note" role="note"></p>
-  <label><input name="survey-verified" type="checkbox" required style="width:auto"> I measured the arena boundaries and AprilTag positions</label>
+  <label><input name="survey-verified" type="checkbox" required style="width:auto"> <span id="survey-text">I measured the arena boundaries and AprilTag positions</span></label>
 </details>
 <div class="auto-actions">
   <label>Time limit (seconds) <input id="camera-duration" name="duration" type="number" min="0.1" step="any" required></label>
@@ -597,6 +597,7 @@ function renderCalibration(calibration){
   else if(calibrationDriving&&!localArmed&&!armPending&&!cameraHandoff){calibrationDriving=false;cameraTeleop=false}
   const mount=status.camera_navigation.setup?.camera_mount;
   document.getElementById('one-state').textContent=mount?`Camera is set up and saved (${Math.round(mount.x_m*100)} cm ahead, ${Math.round(mount.y_m*100)} cm left, ${Math.round(mount.z_m*100)} cm high). Repeat only if the camera or LiDAR was moved.`:'Camera is not set up yet.';
+  if(status.camera_navigation.setup?.rough)document.getElementById('survey-text').textContent='Tag 0 stands on the long side and tag 1 on the short side of the start corner, about where the table says (nothing to type; the rover works from approximate values)';
   const line=document.getElementById('calibration-state');
   const kept=!active&&calibration?.kept||0;
   document.getElementById('calibration-clear').hidden=!kept;
