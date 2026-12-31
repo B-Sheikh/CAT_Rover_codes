@@ -17,6 +17,18 @@ AIM_RAD = math.radians(18)      # tag this far off the picture's middle, alterna
 MOVE_M = .30
 
 
+class TooClose(RuntimeError):
+    """No room to turn here."""
+
+
+class WheelsWeak(RuntimeError):
+    """The motors ran, but the rover hardly moved."""
+
+
+class NoTagFound(RuntimeError):
+    """A full turn gave no usable tag."""
+
+
 def turn_circle(cfg, side, pivot):
     """(x, y, radius) in the rover frame of the circle swept by turning (side 1 = left)."""
     # Without reverse the rover swings around its inside wheels.
@@ -55,7 +67,7 @@ class Mover:
                 self.seen = points
                 self.close = 0 if turn_room(points, self.cfg, side, self.pivot) else self.close + 1
             if self.close >= STRAY_SCANS:
-                raise RuntimeError('Something is too close to turn. Leave at least 0.6 m free around the rover')
+                raise TooClose('Something is too close to turn. Leave at least 0.6 m free around the rover')
         else:
             dx, dy = pose[0] - self.origin[0], pose[1] - self.origin[1]
             done = (dx * math.cos(self.origin[2]) + dy * math.sin(self.origin[2])) * side
@@ -67,7 +79,7 @@ class Mover:
             if done > .25 * abs(amount):    # slipping, but it moves: carry on from here
                 self.job = None
                 return None
-            raise RuntimeError('A short move did not finish. Check motor power and wheel grip')
+            raise WheelsWeak('A short move did not finish. Check motor power and wheel grip')
         if kind == 'go':
             if side > 0 and front_room(points, self.cfg) < .20:
                 self.job = None
@@ -93,9 +105,9 @@ class TagSearch:
     def begin_turn(self, pose, points, now, amount=STEP_RAD):
         if self.total >= math.tau + STEP_RAD / 2:
             if self.seen:
-                raise RuntimeError('AprilTags were seen in the full turn, but they do not agree with the entered tag '
+                raise NoTagFound('AprilTags were seen in the full turn, but they do not agree with the entered tag '
                                    'positions. Measure both tag centres and the black tag width again')
-            raise RuntimeError('No AprilTag was found in a full turn. Check that the tags are upright, lit, '
+            raise NoTagFound('No AprilTag was found in a full turn. Check that the tags are upright, lit, '
                                'at camera height and within 3 m')
         if not self.side:
             # Start toward the side where the LiDAR sees more, to keep track of the turn.

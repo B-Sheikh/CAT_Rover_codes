@@ -49,6 +49,7 @@ class AprilTagLocalizer:
         self.decoder = AprilTagDecoder(self.tags)
         self.mount=camera_mount;self.extrinsics=camera_extrinsics
         self.max_range=max_range_m
+        self.exchanged=False        # the two tags were put up on each other's side
 
     def detect(self, frame, capture_time, servo_position=None):
         import cv2
@@ -70,6 +71,7 @@ class AprilTagLocalizer:
                                  (extr['roll_rad'],extr['pitch_rad'],extr['yaw_rad']))
         observations=[]
         for tag_id, corner in detections.items():
+            if self.exchanged and {0,1} <= set(self.tags):tag_id={0:1,1:0}.get(tag_id,tag_id)
             tag = self.tags[tag_id]
             ok,rvec,tvec=cv2.solvePnP(obj,corner.reshape(4,2),k,dist,flags=cv2.SOLVEPNP_IPPE_SQUARE)
             if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all() or tvec[2, 0] <= 0:

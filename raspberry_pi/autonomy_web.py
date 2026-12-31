@@ -7,7 +7,9 @@ import threading
 import time
 from types import SimpleNamespace
 
+from keep_going import CannotGoOn
 from keyboard_drive import INPUT_TIMEOUT
+from lidar_navigation import TrackingGapError
 from sensor_panel import SensorReadings
 
 
@@ -347,6 +349,7 @@ class RoverControl:
         self.camera_notice=''
         self.mission_log=None
         self.scan_late_since=None
+        self.paused_at=self.radio_at_start=self.mission_packet=self.link=None
         self.map_notice=''
         self.arena_map=None
         self.calibration=None
@@ -443,6 +446,60 @@ class RoverControl:
                     'survey': survey}
         except (OSError, KeyError, TypeError, ValueError) as exc:
             return {'error': f'Cannot load the arena setup: {exc}'}
+
+    REARM_AFTER_S = 1.
+
+    def _operator_stop(self, pkt):
+        """A person ended the mission: radio takeover or STOP, or the emergency stop."""
+        packets = getattr(self.link, 'previous', None) or ((pkt,) if pkt else ())
+        if any(p.mode == 1 or p.fault & 1 for p in packets):
+            return True
+        # Only a live radio receiver changes these values; without one they never move.
+        channels = tuple(getattr(p, 'rc', None) for p in packets)
+        if self.radio_at_start is None or len(channels) != len(self.radio_at_start):
+            self.radio_at_start = channels
+        return any(p.fault & 2 for p in packets) and channels != self.radio_at_start
+
+    def suspend(self, reason, now):
+        """Keep the mission after a fault: wheels off, then arm again and continue."""
+        carry_on = getattr(self.camera_mission, 'carry_on', None)
+        if not self.camera_active or carry_on is None or not carry_on(str(reason), now):
+            return False
+        if self.mission_log:
+            self.mission_log.write(now, 'INTERRUPTED', reason=str(reason))
+        print(f'Mission interrupted, continuing: {reason}', flush=True)
+        self.paused_at = now
+        self.camera_drive_ready = False
+        self.camera_arm_started = self.fence_since = self.scan_late_since = None
+        if self.camera_speed is not None:
+            self.camera_speed.reset()
+        return True
+
+    def link_lost(self, reason):
+        """USB trouble: a mission waits for the boards to come back, anything else ends."""
+        with self.lock:
+            if not self.suspend(reason, time.monotonic()):
+                self.disarm(reason)
+
+    def _wait_for_boards(self, now):
+        """No ESP32 data. The rover has stopped by itself; keep the LiDAR position alive."""
+        mission, last = self.camera_mission, self.mission_packet
+        if now >= mission.deadline:
+            self.halt('TIME_LIMIT_REACHED')
+            return
+        mission.state = 'WAITING_FOR_ESP32'
+        if self.paused_at is None and not self.suspend('ESP32 telemetry lost', now):
+            raise RuntimeError('ESP32 telemetry lost during the full mission')
+        if last is not None:
+            still = replace(last, received=now, mode=0, wheel_output_pwm=(0,) * len(last.wheel_output_pwm or (0,) * 4))
+            try:
+                if self.camera_nav.motion is not None and self.camera_nav.motion.started and mission.lost_since is None:
+                    self.camera_nav.observe(still, now)
+            except TrackingGapError:
+                if self.camera_nav.localization.locked:
+                    mission.lost_since = now
+            except RuntimeError:
+                pass
 
     def halt(self, reason):
         if self.camera_active:
@@ -618,6 +675,7 @@ class RoverControl:
                 from mission_log import MissionLog
                 self.mission_log = MissionLog(Path(self.config_path).with_name('mission_logs'))
                 self.scan_late_since = None
+                self.paused_at = self.radio_at_start = self.mission_packet = None
                 self.stop_confirmed_at = None
                 self.camera_arm_started = None
                 self.camera_drive_ready = False
@@ -889,8 +947,26 @@ class RoverControl:
             now = max(now, time.monotonic())
             if self.camera_active:
                 try:
+                    forgiving = callable(getattr(self.camera_mission, 'carry_on', None))
                     if pkt is None or not 0 <= now-pkt.received <= .5:
-                        raise RuntimeError('ESP32 telemetry lost during the full mission')
+                        if not forgiving:
+                            raise RuntimeError('ESP32 telemetry lost during the full mission')
+                        self._wait_for_boards(now)
+                        if self.camera_active:
+                            return self._mission_status(snapshot, now, None, False)
+                        raise RuntimeError('TIME_LIMIT_REACHED')
+                    self.link, self.mission_packet = link, pkt
+                    if self._operator_stop(pkt):
+                        raise CannotGoOn('Stopped by the radio or the emergency stop')
+                    if self.paused_at is not None:
+                        # Both boards must first report STOP; then the mission arms them again.
+                        if now-self.paused_at < self.REARM_AFTER_S or pkt.mode != 0:
+                            link.request_mode(pkt, 0)
+                            if now >= self.camera_mission.deadline:
+                                self.halt('TIME_LIMIT_REACHED')
+                                raise RuntimeError('TIME_LIMIT_REACHED')
+                            return self._mission_status(snapshot, now, pkt, False)
+                        self.paused_at = None
                     if pkt.fault & 4:
                         raise RuntimeError('ESP32 setup/calibration fault. Confirm the commissioned firmware.')
                     if (not callable(getattr(link, 'request_competition_mode', None)) or not getattr(link, 'previous', None)) \
@@ -901,7 +977,7 @@ class RoverControl:
                     if wheels.mode == 1 or implements.mode == 1:
                         raise RuntimeError('Radio MANUAL took control')
                     usb_drive = self.camera_speed is not None
-                    if (wheels.fault | implements.fault) & 24:
+                    if (wheels.fault | implements.fault) & 24 and (self.camera_drive_ready or not forgiving):
                         raise RuntimeError('ESP32 command timeout or encoder fault')
                     if wheels.wheel_output_pwm is None or not (usb_drive or implements.implements_enabled):
                         raise RuntimeError('Wheel PWM readback and role-2 implement control are required')
@@ -957,11 +1033,15 @@ class RoverControl:
                                 # Without reverse the rover must arrive close to the edge and
                                 # turn there. Brake now; give up only if already outside, or
                                 # if braking for two seconds has not cleared the prediction.
-                                check_boundary(fence[0], 0., 0., (0., 0.), *fence[1:])
+                                if not forgiving:
+                                    check_boundary(fence[0], 0., 0., (0., 0.), *fence[1:])
                                 if self.fence_since is None:
                                     self.fence_since = now
                                 if now - self.fence_since > 2.:
-                                    raise
+                                    if not forgiving:
+                                        raise
+                                    self.fence_since = None
+                                    mission._make_room('too close to the course edge')
                                 command = replace(command, wheels=(0., 0.))
                         if usb_drive:
                             # K frames use the operator-verified forward/steering polarity
@@ -971,8 +1051,9 @@ class RoverControl:
                                 power = self.camera_speed.step(command.wheels, self.camera_nav.measured_motion, now)
                             except WheelsStuck:
                                 retry = getattr(mission, 'wheels_stuck', None)
-                                if retry is None or not retry(now):
-                                    raise
+                                if retry is None or not (retry(now, self.camera_nav) if forgiving else retry(now)):
+                                    raise CannotGoOn('The wheels do not turn even at full power. '
+                                                       'Check the motor battery, drivers and wheels')
                                 self.camera_speed.reset()
                                 power = 0, 0
                             link.send_keyboard(pkt, *self._forward(power),
@@ -983,11 +1064,16 @@ class RoverControl:
                     else:
                         link.request_mode(pkt, 0)
                     if self.camera_active:
-                        return {'state': mission.state, 'armed': False, 'ready': True, 'error': '',
-                                'mode_name': ('KEYBOARD' if usb_drive else 'AUTO') if drive_ready else 'STOP', 'telemetry_fresh': True,
-                                'autonomy': dict(snapshot, active=False, notice=''),
-                                'camera_navigation': self._camera_status(now)}
+                        return self._mission_status(snapshot, now, pkt, drive_ready)
                 except Exception as exc:
+                    if (self.camera_active and not isinstance(exc, CannotGoOn) and not self._operator_stop(pkt)
+                            and self.suspend(exc, now)):
+                        try:
+                            if link is not None and pkt is not None:
+                                link.request_mode(pkt, 0)
+                        except (OSError, RuntimeError):
+                            pass        # the board stops by itself; the main loop opens the port again
+                        return self._mission_status(snapshot, now, pkt, False)
                     self.halt(str(exc))
             if self.camera_stop_requested:
                 # Wait for telemetry newer than the STOP command from each board.
@@ -1307,6 +1393,14 @@ class RoverControl:
         return {'obstacles': flip(mapper.grid.world((x, y)) for y, x in np.argwhere(seen)[:600]),
                 'holes': flip(mapper.holes), 'piles': flip(mapper.piles), 'path': flip(nav.navigator.path)}
 
+    def _mission_status(self, snapshot, now, pkt, drive_ready):
+        usb_drive = self.camera_speed is not None
+        return {'state': self.camera_mission.state, 'armed': False, 'ready': True, 'error': '',
+                'mode_name': ('KEYBOARD' if usb_drive else 'AUTO') if drive_ready else 'STOP',
+                'telemetry_fresh': pkt is not None,
+                'autonomy': dict(snapshot, active=False, notice=''),
+                'camera_navigation': self._camera_status(now)}
+
     def _camera_status(self, now):
         calibration = self._calibration_status(now)
         nav, mission = self.camera_nav, self.camera_mission
@@ -1317,6 +1411,7 @@ class RoverControl:
         return {'active': self.camera_active,
                 'state': mission.state if self.camera_active else self.camera_notice or 'STOPPED',
                 'rounds': mission.rounds if mission else 0,
+                'trouble': getattr(mission, 'trouble', '') if self.camera_active else '',
                 'round_limit': mission.round_limit if mission else None,
                 'route_progress': mission.route_progress if mission and hasattr(mission, 'route_progress') else None,
                 'stop_pending': self.camera_stop_requested,

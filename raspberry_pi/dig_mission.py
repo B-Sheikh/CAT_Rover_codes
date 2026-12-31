@@ -14,10 +14,11 @@ from arena_frame import internal_to_rulebook, rulebook_to_internal
 from camera_mission import MissionCommand
 from camera_navigation import LateData
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
-from excavation_cycle import ExcavationCycle
-from forward_route import ForwardRoute
+from excavation_cycle import ExcavationCycle, ExcavatorTrouble
+from forward_route import AIMED_NOW, ForwardRoute, aims_at, run_poses
+from keep_going import CannotGoOn, GetFree
 from lidar_navigation import TrackingGapError
-from tag_search import STEP_RAD, TagSearch, turn_circle
+from tag_search import STEP_RAD, NoTagFound, TagSearch, TooClose, WheelsWeak, turn_circle
 from virtual_boundary import footprint_margin
 
 # The dashboard keys: K lowers the boom, J closes the bucket, I raises, L opens.
@@ -28,10 +29,10 @@ BUCKET_TOLERANCE_M = .22
 HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
-PAUSE_S = 2.5               # late sensor data: wait this long, standing still, before giving up
+LOST_S = 25.                # look for the lost position this long before searching for the tags again
+STUCK_REST_S, STUCK_MOST = 4., 12   # motors that cannot move the rover must cool down
 LOOK_S, PICTURES = 3., 8     # at every stop of the start circle
 KNOWN_STEP_RAD = math.radians(100)  # with the position known there is nothing to stop for
-MISSES = 15                 # failed tries at one work spot
 UNFIXED_M = .8              # corridor: distance driven without anything fixing the position along it
 
 
@@ -117,8 +118,15 @@ class DigMission:
         self.pivot = not cfg['forward_only'] or cfg['keyboard_reverse']
         self.circle_done = cfg['camera_drive'] != 'usb_pwm' or not cfg['lidar_odometry']
         self.look_since = now
-        self.lost_turns = self.stuck_wheels = 0
-        self.late_since = None
+        self.stuck_wheels = 0
+        self.stuck_pose = None
+        self.rest_until = -math.inf
+        self.trouble = ''           # what it is working its way out of, for the operator
+        self.lost_since = None      # looking for its own position on the way
+        self.free = None            # getting out of a tight place
+        self.freed = 0
+        self.arm_tries = 0
+        self.arm_failed = False     # keep driving the course even if the bucket does not work
         self.pictures = set()
         self.locked_at = None
         self.home = None
@@ -149,11 +157,13 @@ class DigMission:
         self.leg = leg
         self.approach = None
         self.closing = False        # on the straight run to the work spot
+        self.chosen = None
         self.rejected = []          # approach directions that turned out to be blocked
         self.candidates = None
         self.exit_check = None      # search for a way back out of the work spot
         self.exit_proven = False
         self.misses = 0
+        self.berm_at = 0            # other drop places tried in the same zone
         self.cycle = None
         self.worked_at = None
         self._restart_progress(now)
@@ -224,14 +234,7 @@ class DigMission:
             self.approach = next((a for a in (self._choose_approach(nav, pose, room) for room in EXIT_ROOM_M)
                                   if a is not None), None)
             if self.approach is None and now - self.last_progress > self.cfg['navigation_route_wait_timeout_s']:
-                if not self.rejected or self.misses >= 4:
-                    raise RuntimeError('No clear approach to the drop spot')
-                # A direction may have failed from where the rover stood then. Look again
-                # from here; every retry counts as a miss, so this ends.
-                self.misses += 1
-                self.rejected = []
-                nav.navigator.mapper.allow_crossing_soft()
-                self._restart_progress(now)
+                self._missed(now, 'no clear approach to the drop spot', nav)
             return
         if self.candidates is None:
             self.candidates = [(room, spot) for spots in [self._dig_spots(nav)] for room in EXIT_ROOM_M for spot in spots]
@@ -245,14 +248,14 @@ class DigMission:
                     return
             self.candidates.pop(0)
             self.rejected = []
-        if not self.candidates and self.rounds and self.round_limit is None:
-            self._new_leg('start', now)     # everything reachable is dug: finish at the start
-        elif not self.candidates and self.misses < MISSES:
+        if not self.candidates and self.rounds and nav.navigator.mapper.holes:
+            # Every spot has been dug once: the sand is loose there, so begin again.
+            nav.navigator.mapper.holes.clear()
+            self.candidates = None
+        elif not self.candidates:
             self._missed(now, 'no clear place to dig', nav)
             nav.navigator.mapper.look_again()
             self.candidates = None
-        elif not self.candidates:
-            raise RuntimeError('No clear, undug place with room to turn is left in the excavation zone')
 
     # ---- control ----
 
@@ -263,35 +266,34 @@ class DigMission:
             self.finished, self.state = True, 'TIME_LIMIT_REACHED'
             return MissionCommand()
         nav.navigator.pivot = self.pivot
+        nav.keep_looking = True
         nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
         try:
+            if self.lost_since is not None and not self._found(nav, packet, now):
+                return self._work(nav, packet, now) if self.cycle is not None and drive_ready else MissionCommand()
             observed = nav.observe(packet, now)
-            self.late_since = None
         except LateData as exc:
-            self.late_since = self.late_since or now
-            if now - self.late_since > PAUSE_S:
-                raise
-            if self.cycle is not None:
+            self.trouble = str(exc)
+            if self.cycle is not None and drive_ready:
                 return self._work(nav, packet, now)     # timed steps, and the wheels are at zero
             self.state = 'PAUSED_LATE_SENSOR_DATA'
             return MissionCommand()
-        except TrackingGapError:
-            near = self.home is None or math.dist(nav.ekf.state[:2], self.home[:2]) < 1.2
-            if self.lost_turns >= 3 or not near or self.cycle is not None:
-                raise
-            # Still beside the tags, so the rover can simply look again from here.
-            self.lost_turns += 1
-            self.locked_at = None
-            if self.circle_done:
-                self.circle_done, self.search, self.home, self.route = False, None, None, None
-                self.approach, self.exit_check, self.closing = None, None, False
-            if self.search is not None:
-                self.search.mover.job = None
-                if nav.localization.locked or self.search.seen:
-                    self.search.total = 0.      # the tags may be behind it by now
-            nav.start_over(now)
-            self.look_since = now
-            self.state = 'LOOKING_AGAIN'
+        except TrackingGapError as exc:
+            self.trouble = str(exc)
+            if not nav.localization.locked:
+                self._look_around(nav, now)     # still beside the tags: simply look again from here
+            else:
+                self.lost_since = now
+                self.route = self.free = None
+                if self.search is not None:
+                    self.search.mover.job = None
+                self.state = 'FINDING_POSITION_AGAIN'
+                if self.cycle is not None and drive_ready:
+                    return self._work(nav, packet, now)
+            return MissionCommand()
+        if self.cycle is not None and not drive_ready:
+            self.cycle.interrupted(now)
+            self.state = 'ARMING'
             return MissionCommand()
         if self.cycle is not None:
             return self._work(nav, packet, now)
@@ -309,34 +311,128 @@ class DigMission:
         if not drive_ready:
             self.state = 'ARMING'
             return MissionCommand()
-        if self.dig and not packet.implements_enabled:
-            raise RuntimeError('The excavator ESP32 is not accepting commands')
         if packet.implements_armed or packet.boom_output_pwm or packet.bucket_output_pwm:
             self.state = 'WAIT_EXCAVATOR_DISARM'
             return MissionCommand()
         if self.cfg['corridor_practice']['active'] and nav.motion is not None and nav.motion.odom.unfixed > UNFIXED_M:
-            raise RuntimeError('Between bare walls the LiDAR cannot tell how far the rover has driven. '
+            raise CannotGoOn('Between bare walls the LiDAR cannot tell how far the rover has driven. '
                                'Put a few large boxes along the sides and start again')
-        limit = self.cfg['zone_tour_position_std_limit_m']
-        if nav.ekf.position_std > limit:
-            raise RuntimeError(f'Mission stopped: position uncertainty exceeded {limit:g} m')
+        if now < self.rest_until:
+            self.state = 'MOTORS_RESTING_BEFORE_NEXT_TRY'
+            return MissionCommand()
+        if self.free is not None:
+            return self._get_free(nav, pose, now)
+        if footprint_margin(pose, self.cfg) < -.02:
+            self._make_room('outside the course edge')
+            return self._get_free(nav, pose, now)
         if self.leg == 'start':
             return self._return(nav, pose, now)
-        return self._drive_to_spot(nav, pose, now)
+        return self._drive_to_spot(nav, pose, now, packet)
 
     @property
     def may_reverse(self):
         return self.pivot       # only ever to turn on the spot
 
-    def wheels_stuck(self, now):
-        """The wheels did not move at full power. Stop, plan again and retry a few times."""
-        self.stuck_wheels += 1
-        if self.stuck_wheels > 3 or self.cycle is not None:
+    def wheels_stuck(self, now, nav=None):
+        """The wheels did not move at full power. Rest the motors, then try another way."""
+        if self.cycle is not None:
             return False
-        self.route = None
+        pose = nav.motion.odom.pose if nav is not None and nav.motion is not None else None
+        if pose and self.stuck_pose and math.dist(pose[:2], self.stuck_pose[:2]) > .25:
+            self.stuck_wheels = 0       # it did get further since
+        self.stuck_pose = pose
+        self.stuck_wheels += 1
+        if self.stuck_wheels > STUCK_MOST:
+            return False                # full power into blocked motors only burns them
+        self.trouble = 'the wheels did not move'
+        self.rest_until = now + (STUCK_REST_S if self.stuck_wheels > 1 else .5)
+        self.route = self.free = None
         if self.search is not None and self.search.mover.job:
-            self.search.mover.began = now
+            self.search.mover.began = self.rest_until
+        elif self.stuck_wheels > 1 and self.home is not None:
+            self._make_room('the wheels are stuck')
         return True
+
+    # ---- getting out of trouble ----
+
+    def _look_around(self, nav, now, *, anywhere=False):
+        """Forget the position and turn a full circle for the tags once more."""
+        self.locked_at = self.free = self.lost_since = None
+        if self.circle_done:
+            self.circle_done, self.search, self.route = False, None, None
+            self.approach, self.chosen, self.exit_check, self.closing = None, None, None, False
+        if self.search is not None:
+            self.search.mover.job = None
+            if nav.localization.locked or self.search.seen:
+                self.search.total = 0.      # the tags may be behind it by now
+        nav.start_over(now, anywhere=anywhere)
+        self.look_since = now
+        self.state = 'LOOKING_AGAIN'
+
+    def _found(self, nav, packet, now):
+        """Lost on the way: stand still and look for the own place on the LiDAR map."""
+        self.state = 'FINDING_POSITION_AGAIN'
+        if nav.find_again(packet, now):
+            self.lost_since, self.trouble = None, ''
+            self._restart_progress(now)
+            return True
+        # Around a lowered boom the view differs, but the timed steps can finish meanwhile.
+        if now - self.lost_since > LOST_S and self.cycle is None:
+            self._look_around(nav, now, anywhere=True)
+        return False
+
+    def _make_room(self, why):
+        self.trouble = why
+        self.freed += 1
+        self.route = None
+        self.free = GetFree(self.cfg, pivot=self.pivot, attempt=self.freed // 2)
+
+    def _get_free(self, nav, pose, now):
+        self.state = 'MAKING_ROOM'
+        located = nav.localization.locked
+        width, height = self.cfg['arena_width_m'], self.cfg['arena_height_m']
+        keep = self.cfg['body_width_m'] / 2
+        craters = nav.navigator.mapper.craters
+        edge = (lambda x, y: min(x, y, width - x, height - y)) if located else None
+        ground = (lambda x, y: all(math.dist((x, y), c[:2]) > c[2] + keep or
+                                   math.dist((x, y), c[:2]) > math.dist(pose[:2], c[:2]) for c in craters)) if located else None
+        wheels = self.free.step(pose if located else nav.motion.odom.pose, nav.measured_motion if located else
+                                (nav.motion.odom.v, nav.motion.odom.w), nav.scan.points, now, edge=edge, ground=ground)
+        if wheels is None:
+            self.free, self.route = None, None
+            self._restart_progress(now)
+            return MissionCommand()
+        return MissionCommand(wheels=wheels)
+
+    def carry_on(self, reason, now):
+        """Something unexpected went wrong. Drop the plan of the moment, keep the task."""
+        self.trouble = reason
+        self.route = self.free = None
+        self.exit_check = None
+        if self.approach is not None and not self.closing:
+            self.approach = None
+        if self.cycle is not None:
+            self.cycle.interrupted(now)
+        if self.search is not None:
+            self.search.mover.job = None
+            self.look_since = now
+        return True
+
+    @property
+    def berth(self):
+        """The drop spot, or another place in the same zone after it could not be reached."""
+        if not self.berm_at:
+            return self.berm
+        zone = self.cfg['arena_zones_rulebook']['construction']
+        places = []
+        for i in range(-6, 7):
+            for j in range(-6, 7):
+                x, y = self.settings['berm_xy'][0] + .15*i, self.settings['berm_xy'][1] + .15*j
+                dx, dy = BERM_WIDTH_M / 2 - .3, BERM_DEPTH_M / 2 - .2
+                if all(inside_rect(p, zone) for p in ((x - dx, y - dy), (x + dx, y + dy))):
+                    places.append((math.hypot(i, j), x, y))
+        places = [p for p in sorted(places) if p[0] >= 2.] or [(0., *self.settings['berm_xy'])]
+        return self._internal(places[(self.berm_at - 1) * 3 % len(places)][1:])
 
     def _another_round(self, now):
         if self.round_limit is not None:
@@ -354,14 +450,31 @@ class DigMission:
             nav.localization.lock_timeout = now - nav.started_at + 150.
             self.search = TagSearch(self.cfg, pivot=self.pivot)
             self.search.begin_turn(odom.pose, points, now)
+        if now < self.rest_until:
+            self.state = 'MOTORS_RESTING_BEFORE_NEXT_TRY'
+            return MissionCommand()
         search = self.search
         self.state = (f'TURNING_360_{min(360, round(math.degrees(search.total)))}_DEGREES_DONE_'
                       + ('POSITION_FIXED' if locked else 'LOOKING_FOR_TAGS'))
         if search.mover.job:
-            wheels = search.step(odom.pose, (odom.v, odom.w), points, now)
             self.look_since = now
+            try:
+                wheels = search.step(odom.pose, (odom.v, odom.w), points, now)
+            except (TooClose, WheelsWeak) as exc:
+                search.mover.job = None
+                if locked:
+                    self.circle_done = True     # the position is known; the rest is a bonus
+                    return MissionCommand()
+                self._make_room(str(exc))
+                if isinstance(exc, WheelsWeak):
+                    self.rest_until = now + STUCK_REST_S
+                return MissionCommand()
             self.pictures = set()
             return MissionCommand() if wheels is None else MissionCommand(wheels=wheels)
+        if self.free is not None:
+            command = self._get_free(nav, tuple(nav.ekf.state[:3]), now)
+            self.look_since, self.pictures = now, set()
+            return command
         self.pictures.add(nav.last_detection)
         looked = now - self.look_since
         # The first pictures after a turn are blurred: always wait for several sharp ones.
@@ -382,7 +495,13 @@ class DigMission:
         seen = bool(nav.visible_tag_ids(now))
         search.seen = search.seen or seen
         if looked > 8. if seen else ready:
-            search.begin_turn(odom.pose, points, now)
+            try:
+                search.begin_turn(odom.pose, points, now)
+            except NoTagFound as exc:
+                # Another place shows another side of whatever hides the tags.
+                self.search = TagSearch(self.cfg, pivot=self.pivot)
+                self.search.side = -search.side
+                self._make_room(str(exc))
         return MissionCommand()
 
     def _circle_inside(self, pose, side):
@@ -401,7 +520,7 @@ class DigMission:
             self.finished, self.state = True, 'MISSION_COMPLETE'
         return MissionCommand()
 
-    def _drive_to_spot(self, nav, pose, now):
+    def _drive_to_spot(self, nav, pose, now, packet):
         name = 'EXCAVATION' if self.leg == 'excavation' else 'DUMP'
         if self.arrived_at is not None:
             self.state = f'{name}_SETTLING'
@@ -410,10 +529,12 @@ class DigMission:
             if math.dist(self.bucket(pose), self.spot) <= BUCKET_TOLERANCE_M:
                 self.stop_pose = pose
                 self.worked_at = now
+                self.arm_tries = 0
+                self.arm_failed = self.dig and not packet.implements_enabled
                 steps = DIG_STEPS if self.leg == 'excavation' else DROP_STEPS
                 self.cycle = ExcavationCycle([(step, key, self.settings[f'{step}_s']) for step, key in steps])
                 self.state = f'{name}_ARM_EXCAVATOR'
-                return MissionCommand(implements=self.dig)
+                return MissionCommand(implements=self.dig and not self.arm_failed)
             self._missed(now, 'the bucket did not line up', nav)
         if self.approach is None:
             self._choose(nav, pose, now)
@@ -429,8 +550,8 @@ class DigMission:
             except StopIteration as done:
                 self.exit_check, self.exit_proven = None, bool(done.value)
             if not self.exit_proven:
-                self.rejected.append(self.approach)
-                self.approach, self.closing = None, False
+                self.rejected.append(self.approach if self.chosen is None else self.chosen)
+                self.approach, self.chosen, self.closing = None, None, False
                 return MissionCommand()
         if not self.closing:
             stage = self._run_poses(self.approach)[-1][:2]
@@ -438,9 +559,12 @@ class DigMission:
                 self.approach = None      # the LiDAR has since seen something there
                 self.state = f'{name}_CHOOSING_APPROACH'
                 return MissionCommand()
-            if (math.dist(pose[:2], stage) > .25
-                    or abs(math.remainder(pose[2] - self.approach, math.tau)) > math.radians(20)):
-                return self._go(nav, pose, stage, now, f'TRAVEL_{name}', yaw=self.approach)
+            target = (*self.spot, self.reach, self.approach)
+            if not (aims_at(pose, target, AIMED_NOW)
+                    and nav.navigator.mapper.grid.poses_clear(run_poses(pose, target)).all()):
+                return self._go(nav, pose, stage, now, f'TRAVEL_{name}', yaw=self.approach, target=target)
+            self.chosen = self.approach     # what to rule out if this fails
+            self.approach = math.atan2(self.spot[1] - pose[1], self.spot[0] - pose[0])
             # The LiDAR has now seen the place from close by: look again before driving in.
             self.closing = True
             self._check_exit(nav)
@@ -454,7 +578,7 @@ class DigMission:
         slow = max(.5, min(1., remaining / .3))
         return MissionCommand(wheels=tuple(v * slow for v in command.wheels))
 
-    def _go(self, nav, pose, goal, now, label, *, yaw=None, run_in=False):
+    def _go(self, nav, pose, goal, now, label, *, yaw=None, run_in=False, target=None):
         distance = math.dist(pose[:2], goal)
         if distance < self.best_distance - .04:
             self.best_distance, self.last_progress = distance, now
@@ -463,8 +587,10 @@ class DigMission:
         else:
             if self.route is None:
                 self.route = ForwardRoute(nav.navigator)
-            wheels, detail = self.route.step(nav.ekf, goal, yaw, now, *nav.measured_motion)
+            wheels, detail = self.route.step(nav.ekf, goal, yaw, now, *nav.measured_motion, spot=target)
         self.state = f'{label}_{detail}'
+        if any(wheels) and now - self.last_progress < 1.:
+            self.trouble = ''
         if any(wheels) or detail == 'PLANNING':
             self.stuck_since = None if any(wheels) else self.stuck_since
         elif self.stuck_since is None:
@@ -474,32 +600,35 @@ class DigMission:
             self.stuck_since = now
         late = now - self.last_progress > self.cfg['no_progress_timeout_s']
         if late or self.stuck_since is not None and now - self.stuck_since > 5.:
-            if self.leg == 'start':
-                if late:
-                    raise RuntimeError('No progress toward the start within the configured timeout')
-            else:
-                self._missed(now, 'the way there is blocked', nav)
-                return MissionCommand()
+            self._missed(now, 'the way there is blocked', nav)
+            return MissionCommand()
         return MissionCommand(wheels=wheels)
 
     def _missed(self, now, why, nav):
         """Drive around and try another direction; the time limit ends it, not a few bad tries."""
         self.misses += 1
-        if self.misses > MISSES:
-            raise RuntimeError(f'Could not reach the {"dig" if self.leg == "excavation" else "drop"} spot: {why}')
+        self.trouble = why
         if self.approach is not None:
-            self.rejected.append(self.approach)
+            self.rejected.append(self.approach if self.chosen is None else self.chosen)
+        if self.leg == 'start' and self.misses > 4:
+            self.arrived_at = now       # the work is done; the start itself is occupied
+            return
         if self.misses % 3 == 0:
             # Perhaps something moved, or the map is wrong: look at everything afresh.
             nav.navigator.mapper.look_again()
             nav.navigator.mapper.allow_crossing_soft()
             self.rejected = []
-        self.approach, self.closing = None, False
+        if self.leg == 'dump' and self.misses % 6 == 0:
+            self.berm_at += 1
+            self.spot = self.berth
+        self.approach, self.chosen, self.closing = None, None, False
         self._restart_progress(now)
+        if self.misses % 2 == 0 or not nav.navigator.mapper.grid.pose_clear(tuple(nav.ekf.state[:3])):
+            self._make_room(why)
 
     def _settled(self, nav, now):
         if now - self.arrived_at > self.cfg['navigation_route_wait_timeout_s']:
-            raise RuntimeError('The rover did not come to rest')
+            return True     # no motor power for so long: only the measurement is restless
         if not nav.stationary:
             self.still_since = None
             return False
@@ -510,19 +639,25 @@ class DigMission:
         """Run the timed boom and bucket steps with the wheels held at zero."""
         name = 'EXCAVATION' if self.leg == 'excavation' else 'DUMP'
         if packet.wheel_output_pwm and any(packet.wheel_output_pwm):
-            raise RuntimeError('Wheel outputs must be zero while the boom or bucket moves')
-        if math.dist(nav.ekf.state[:2], self.stop_pose[:2]) > .30:
-            raise RuntimeError('The rover was pushed out of place while the boom or bucket moved')
-        if self.dig:
-            (boom, bucket), done = self.cycle.tick(packet, now)
+            return MissionCommand()     # wait until the wheels are really off
+        if self.dig and not self.arm_failed:
+            try:
+                (boom, bucket), done = self.cycle.tick(packet, now)
+            except ExcavatorTrouble as exc:
+                self.trouble = str(exc)
+                self.arm_tries += 1
+                self.cycle.interrupted(now)
+                self.arm_failed = self.arm_tries > 6
+                return MissionCommand()
             self.state = f'{name}_{self.cycle.state}'
             if not done:
                 return MissionCommand(boom=boom, bucket=bucket, implements=True)
         else:
-            self.state = f'{name}_REHEARSAL_STOP'
+            self.state = f'{name}_REHEARSAL_STOP' if not self.dig else f'{name}_BUCKET_NOT_ANSWERING'
             if now - self.worked_at < 1.:
                 return MissionCommand()
         bucket = self.bucket(self.stop_pose)
+        self.trouble, self.freed = '', 0
         self.drops.append((self.leg, internal_to_rulebook(*bucket, self.cfg['arena_height_m'])))
         nav.hold_map = False
         nav.navigator.follower.reset(now)

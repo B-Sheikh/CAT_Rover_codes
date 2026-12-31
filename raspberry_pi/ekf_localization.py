@@ -46,7 +46,7 @@ class EncoderGyroEKF:
         return mean
 
     def predict_counts(self, stamp, left_delta, right_delta, gyro_rate_radps, *,
-                       ekf_distance_m=None, slip_limit_m=.04):
+                       ekf_distance_m=None, slip_limit_m=.04, side_m=0.):
         if not math.isfinite(stamp) or not math.isfinite(gyro_rate_radps):
             raise ValueError('Non-finite sensor timestamp or gyro sample')
         dl=left_delta*self.wheel_m;dr=right_delta*self.wheel_m
@@ -58,7 +58,7 @@ class EncoderGyroEKF:
         dt=stamp-self.stamp
         if not 0<dt<=.5: raise ValueError('Encoder/gyro sample gap outside 0..0.5 s')
         gyro_dyaw = (gyro_rate_radps - self.state[3]) * dt
-        prediction = ds, wheel_dyaw, gyro_rate_radps, dt
+        prediction = ds, wheel_dyaw, gyro_rate_radps, dt, side_m
         self._apply_prediction(self.state, self.P, prediction)
         self.stamp = stamp
         self.slip_m = (abs(ds - ekf_distance_m) if ekf_distance_m is not None
@@ -69,11 +69,12 @@ class EncoderGyroEKF:
         return tuple(self.state)
 
     def _apply_prediction(self, state, covariance, prediction):
-        ds, wheel_yaw, gyro_rate, dt = prediction
+        ds, wheel_yaw, gyro_rate, dt, side = prediction
         dyaw = (1 - self.gyro_weight) * wheel_yaw + self.gyro_weight * (gyro_rate - state[3]) * dt
         midpoint = state[2] + dyaw / 2
-        state[0] += ds * math.cos(midpoint)
-        state[1] += ds * math.sin(midpoint)
+        # Turning on the spot, and a push, also move the rover sideways (left positive).
+        state[0] += ds * math.cos(midpoint) - side * math.sin(midpoint)
+        state[1] += ds * math.sin(midpoint) + side * math.cos(midpoint)
         state[2] = wrap(state[2] + dyaw)
         self._propagate_local(covariance, ds, midpoint, dt)
 
@@ -95,6 +96,15 @@ class EncoderGyroEKF:
         self.P=[[std[0]**2,0,0,0],[0,std[1]**2,0,0],[0,0,std[2]**2,0],[0,0,0,bias_var]]
         self.events=deque([(self.stamp,'anchor',(tuple(self.state),[r[:] for r in self.P]))])
         return True
+
+    def moved_unseen(self, forward, left, turn, *, std=(.05, .05, .03)):
+        """Carry the pose over a gap whose total motion was measured afterwards."""
+        x, y, yaw, bias = self.state
+        co, si = math.cos(yaw), math.sin(yaw)
+        self.state = [x + co*forward - si*left, y + si*forward + co*left, wrap(yaw + turn), bias]
+        for i, value in enumerate(std):
+            self.P[i][i] += value**2
+        self.events = deque([(self.stamp, 'anchor', (tuple(self.state), [r[:] for r in self.P]))])
 
     def correct_tag(self, stamp, pose, std=(.05,.05,.04)):
         if len(pose)!=3 or len(std)!=3 or any(not math.isfinite(float(v)) for v in (*pose,*std)):

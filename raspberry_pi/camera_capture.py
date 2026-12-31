@@ -1,6 +1,8 @@
 """Newest-frame MJPEG UVC capture with calibration and latency checks."""
+import glob
 import json
 import math
+import os
 import subprocess
 import threading
 import time
@@ -48,12 +50,18 @@ class NewestCamera:
         self.lock=threading.Lock();self.done=threading.Event()
         self.thread=threading.Thread(target=self._run,daemon=True);self.thread.start()
 
+    def _present(self):
+        """The configured camera, or the only one there after replugging gave it a new number."""
+        if not isinstance(self.device,str) or os.path.exists(self.device):return self.device
+        others=sorted(glob.glob('/dev/v4l/by-id/*index0'))
+        return others[0] if len(others)==1 else self.device
+
     def _run(self):
         capture=None
         while not self.done.is_set():
             try:
                 import cv2
-                capture=cv2.VideoCapture(self.device,cv2.CAP_V4L2)
+                capture=cv2.VideoCapture(self._present(),cv2.CAP_V4L2)
                 if not capture.isOpened(): raise RuntimeError('Cannot open UVC camera')
                 capture.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*'MJPG'))
                 capture.set(cv2.CAP_PROP_FRAME_WIDTH,self.resolution[0]);capture.set(cv2.CAP_PROP_FRAME_HEIGHT,self.resolution[1])

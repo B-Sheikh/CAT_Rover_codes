@@ -11,6 +11,7 @@ from competition_navigation import CompetitionNavigator
 from ekf_localization import EncoderGyroEKF
 from localization_manager import LocalizationManager
 from protocol import delta32
+from rough_start import TagsExchanged
 from static_map import LidarDriftCorrector
 
 
@@ -53,7 +54,7 @@ class CameraNavigation:
         self.hold_map = False       # the boom is moving in front of the LiDAR
         self.map_saved_at = time.monotonic()
         self.trusted = False        # the newest pose was good enough to save a map from
-        self.lidar = Lidar(cfg)
+        self.lidar = Lidar(cfg, reopen=True)
         try:
             self.camera = NewestCamera(device=cfg['camera_device'],
                 width=samples['webcam_width_px'], height=samples['webcam_height_px'],
@@ -97,6 +98,9 @@ class CameraNavigation:
         self.state = 'WAIT_TAG_LOCK'
         self.closed = False
         self.camera_detached = False
+        self.seeing_at = self.started_at
+        self.old_map = None        # what was known before tracking was lost
+        self.keep_looking = False   # the mission itself repeats the search for the tags
 
     def _new_position(self):
         cfg = self.cfg
@@ -111,11 +115,42 @@ class CameraNavigation:
         self.localization = LocalizationManager(self.ekf,
             start_zone=(zone['x_min'] - spare, zone['x_max'] + spare, min(ya, yb) - spare, max(ya, yb) + spare))
 
-    def start_over(self, now):
+    def find_again(self, packet, now):
+        """Tracking was lost on the way. True once the LiDAR has found the rover on its own map."""
+        scan = self.lidar.get()
+        if scan is None or not 0 <= now - scan.received <= self.cfg['lidar_max_age_s']:
+            return False
+        moved = self.motion.find_again(scan, now)
+        if moved is None:
+            return False
+        self.ekf.moved_unseen(*moved)
+        self.measured_motion, self.stationary = (0., 0.), False
+        self.motion_window.clear()
+        return True
+
+    def _recognise_place(self, scan):
+        """Lost earlier: the map from before gives the position just as the tags do."""
+        if self.localization.locked:
+            self.old_map = None         # a tag was faster
+        elif not self.stationary:
+            self.old_map.moved()
+        else:
+            pose = self.old_map.look(scan)
+            if pose is not None and self.ekf.initialize_from_tag(self.ekf.stamp, pose, (.06, .06, .04)):
+                self.localization.initialized = self.localization.locked = True
+                self.drift.map, self.old_map = self.old_map.landmarks, None
+
+    def start_over(self, now, *, anywhere=False):
         """Tracking was lost while still turning in the start area: find the position afresh."""
+        if anywhere and self.drift and self.localization.locked and self.drift.map.count >= 60:
+            from keep_going import FindAgain
+            self.old_map = FindAgain(self.drift.map, tuple(self.ekf.state[:3]))
         self.motion.restart()
         self._new_position()
         self.localization.lock_timeout = 150.
+        if anywhere:
+            w, h = self.cfg['arena_width_m'], self.cfg['arena_height_m']
+            self.localization.start_zone = (-.4, w + .4, -.4, h + .4)
         self.clock_offset = ClockOffset()
         self.previous_counts = self.previous_esp_ms = self.unwrapped_ms = self.last_stamp = None
         self.gyro_samples, self.measured_motion, self.stationary = [], (0., 0.), False
@@ -123,7 +158,7 @@ class CameraNavigation:
         self.waiting_tags.clear()
         if self.drift:
             self.drift = LidarDriftCorrector(self.cfg)
-        if self.map_path:
+        if self.map_path and not anywhere:
             from saved_map import SavedMapCheck
             self.saved = SavedMapCheck(self.map_path, self.cfg)
         if self.rough:
@@ -199,10 +234,12 @@ class CameraNavigation:
         scan = self.lidar.get()
         if frame is None and now - self.started_at <= 5.:
             return 'WAIT_CAMERA'
-        if self.camera.error:
-            raise RuntimeError(f'Camera capture failed: {self.camera.error}')
-        if frame is None or not 0 <= now - frame[0] <= .5:
-            raise LateData('Camera frame is missing or stale')
+        if frame is not None and 0 <= now - frame[0] <= .5:
+            self.seeing_at = now
+        elif not self.localization.locked or now - self.seeing_at < 2.:
+            # Without a position yet the tags are needed. The camera is opened again by itself.
+            raise LateData(f'Waiting for the camera: {self.camera.error or "no fresh picture"}')
+        # Later the LiDAR alone holds the position: drive on without the camera.
         # Open ground returns few or no points. Require a live scanner, not landmarks:
         # position comes from tags/encoders and the LiDAR only looks for obstacles.
         scan_live = (scan is not None and 0 <= now - scan.received <= self.cfg['lidar_max_age_s']
@@ -220,7 +257,7 @@ class CameraNavigation:
             # Role 2 is not needed: the LiDAR measures travel and turning.
             packet = self.motion.update(packet, scan, now)
             if packet is None:
-                if now - self.started_at > 30. and not self.motion.started:
+                if now - self.started_at > 30. and not self.motion.started and not self.keep_looking:
                     raise RuntimeError(f'LiDAR cannot track position here: {self.motion.problem}. '
                                        'It needs walls or large objects within its range')
                 return 'WAIT_SCAN_MATCH'
@@ -230,7 +267,7 @@ class CameraNavigation:
         if not 0 <= now - packet.received <= (self.cfg['lidar_max_age_s'] if self.motion else .20):
             raise LateData('Wheel encoder telemetry is stale')
 
-        if self.ekf.stamp is None and now-self.started_at > 30.:
+        if self.ekf.stamp is None and now-self.started_at > 30. and not self.keep_looking:
             raise RuntimeError('Could not calibrate gyro bias while stationary')
         if self.previous_esp_ms != packet.ms:
             gyro = self.gyro_sign * packet.imu_yaw_rate_radps
@@ -240,7 +277,7 @@ class CameraNavigation:
                 dt = 0.
             else:
                 dt_ms = delta32(packet.ms, self.previous_esp_ms)
-                if not 0 < dt_ms <= (5000 if self.motion else 500):
+                if not 0 < dt_ms <= (1200000 if self.motion else 500):
                     raise RuntimeError('Encoder telemetry clock gap exceeds 0.5 s')
                 self.unwrapped_ms += dt_ms
                 dt = dt_ms / 1000.
@@ -255,7 +292,9 @@ class CameraNavigation:
             left, right = sum(distances[:2]) / 2, sum(distances[2:]) / 2
             moving = max(abs(value) for value in distances) > .002
             if self.ekf.stamp is None:
-                if packet.mode != 0 or moving:
+                if self.motion:
+                    self.gyro_samples.append(0.)    # turning seen by the LiDAR has no bias
+                elif packet.mode != 0 or moving:
                     self.gyro_samples.clear()
                 else:
                     self.gyro_samples.append(gyro)
@@ -279,20 +318,23 @@ class CameraNavigation:
             # A LiDAR search can span several revolutions; the filter takes short steps.
             start = self.ekf.stamp
             steps = 1 if start is None else max(1, math.ceil((stamp - start) / .45))
+            aside = 0.
+            if self.motion:
+                aside, self.motion.aside = self.motion.aside, 0.
             for i in range(1, steps + 1):
                 self.ekf.predict_counts(stamp if i == steps else start + (stamp - start) * i / steps,
                                         left / steps / self.ekf.wheel_m, right / steps / self.ekf.wheel_m,
-                                        gyro, slip_limit_m=self.slip_limit)
+                                        gyro, slip_limit_m=self.slip_limit, side_m=aside / steps)
             self.last_stamp = stamp
 
         if self.ekf.stamp is None:
             return 'CALIBRATING_IMU'
-        if self.ekf.slip_detected:
+        if self.ekf.slip_detected and self.motion is None:
             raise RuntimeError(f'Encoder/gyro slip estimate {self.ekf.slip_m:.3f} m exceeds configured limit')
 
         with self.tag_lock:
             detected, observations, error = self.last_detection, list(self.tags), self.tag_error
-        if error:
+        if error and self.motion is None:
             raise RuntimeError(f'AprilTag processing failed: {error}')
         if detected is not None and detected != self.queued_frame:
             self.queued_frame = detected
@@ -309,7 +351,14 @@ class CameraNavigation:
         if ready is not None:
             detected, observations = ready
             if self.rough:
-                observations = (self.rough.on_the_way if self.localization.locked else self.rough.correct)(observations)
+                try:
+                    observations = (self.rough.on_the_way if self.localization.locked else self.rough.correct)(observations)
+                except TagsExchanged:
+                    # Two tags put up the wrong way round are still two known places.
+                    self.tagger.exchanged = not self.tagger.exchanged
+                    self.rough = type(self.rough)()
+                    self.waiting_tags.clear()
+                    observations = []
             if 0 <= now - detected <= .5 and observations:
                 # Contradictory tag poses cannot establish a lock.
                 best = min(observations, key=lambda obs: obs['distance_m'])
@@ -320,8 +369,10 @@ class CameraNavigation:
                 elif ((self.localization.locked or self.stationary)
                         and all(math.dist(best['pose'][:2], obs['pose'][:2]) <= .20 for obs in observations)):
                     self.localization.observe_tag(best)
+        if self.old_map is not None:
+            self._recognise_place(scan)
         if not self.localization.locked:
-            if now - self.started_at > self.localization.lock_timeout:
+            if now - self.started_at > self.localization.lock_timeout and not self.keep_looking:
                 raise RuntimeError('No stable AprilTag lock in the surveyed start area')
             self.scan = scan
             return 'WAIT_TAG_LOCK'
@@ -336,7 +387,7 @@ class CameraNavigation:
         if self.drift is not None and not self.hold_map:
             self.drift.update(self.ekf, scan)
         limit = self.cfg['camera_position_std_limit_m']
-        if self.ekf.position_std > limit:
+        if self.ekf.position_std > limit and self.motion is None:
             raise RuntimeError(f'Fused pose uncertainty exceeded {limit:g} m')
         self.scan = scan
         if not self.hold_map:

@@ -77,8 +77,9 @@ def scan_usable(scan, cfg, now):
 
 
 class Lidar:
-    def __init__(self, cfg):
+    def __init__(self, cfg, *, reopen=False):
         self.cfg = cfg
+        self.reopen, self.failures = reopen, 0
         lidar_device=os.path.realpath(cfg['lidar_port'])
         for key in ('controller_port','excavator_port'):
             port=cfg.get(key)
@@ -92,6 +93,18 @@ class Lidar:
         self.thread.start()
 
     def _read(self):
+        """A pulled plug or a garbled stream is not the end: open the scanner again until closed."""
+        while not self.done.is_set():
+            try:
+                self._read_once()
+            except Exception as exc:
+                self.error = exc
+                self.failures += 1
+                if not self.reopen:
+                    return
+            self.done.wait(min(3., .3 * self.failures))
+
+    def _read_once(self):
         device = None
         try:
             from rplidar import RPLidar
@@ -121,6 +134,7 @@ class Lidar:
                         scan=steady(convert_scan(raw, self.cfg, started, stamps))
                         with self.lock:
                             self.latest=scan
+                        self.error=None
                     # Include queued serial time in the acquisition-age estimate.
                     started=now-queued/(self.cfg['lidar_baud']/10)
                     raw, stamps = [], []
@@ -130,8 +144,6 @@ class Lidar:
                                       - device._serial_port.in_waiting / (self.cfg['lidar_baud'] / 10)))
                     if len(raw)>4000:
                         raise RuntimeError('LiDAR revolution boundary missing')
-        except Exception as exc:
-            self.error = exc
         finally:
             if device:
                 for name in ('stop', 'stop_motor', 'disconnect'):
@@ -141,7 +153,7 @@ class Lidar:
                         pass
 
     def get(self):
-        if self.error:
+        if self.error and not self.reopen:
             raise LidarLost(f'LiDAR failed: {self.error}')
         with self.lock:
             return self.latest

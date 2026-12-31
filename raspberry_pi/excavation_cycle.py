@@ -31,6 +31,10 @@ def validate_drop_recipe(recipe):
     return [('open',key,float(seconds))]
 
 
+class ExcavatorTrouble(RuntimeError):
+    """The boom and bucket did not follow; the drive itself is not affected."""
+
+
 class ExcavationCycle:
     def __init__(self, recipe):
         self.steps=[('SETTLE',None,.5)]
@@ -41,23 +45,31 @@ class ExcavationCycle:
         self.state='ARM_EXCAVATOR'
         self.armed_since=None
         self.acknowledged=False
+        self.done_s=0.              # part of the present step finished before an interruption
+
+    def interrupted(self,now):
+        """The boards stopped for a moment. Arm again, then finish the step where it was."""
+        if self.since is not None:self.done_s=max(0.,now-self.since-.3)
+        self.since=self.armed_since=None
+        self.acknowledged=False
 
     def tick(self, packet, now):
         if packet is None or not 0 <= now-packet.received <= .25:
             raise RuntimeError('Excavator telemetry missing/stale')
         if not packet.implements_enabled:
-            raise RuntimeError('Excavator controller is unavailable')
+            raise ExcavatorTrouble('the excavator board does not accept commands')
         if self.armed_since is None:self.armed_since=now
         if not packet.implements_armed:
-            if self.acknowledged:raise RuntimeError('Excavator disarmed during sequence')
-            if now-self.armed_since>.8:raise RuntimeError('Excavator arming timed out')
+            if self.acknowledged:raise ExcavatorTrouble('the excavator board disarmed during the sequence')
+            if now-self.armed_since>.8:raise ExcavatorTrouble('the excavator board did not arm')
             return (0,0),False
         self.acknowledged=True
-        if packet.implement_limits:raise RuntimeError('Excavator limit interrupted sequence')
-        if self.since is None:self.since=now
-        if now-self.since>=self.steps[self.index][2]:
+        if self.since is None:self.since=now-self.done_s
+        # An end switch means this movement has gone as far as it can: go on with the next.
+        limit=bool(packet.implement_limits) and self.steps[self.index][1] and now-self.since>.3
+        if now-self.since>=self.steps[self.index][2] or limit:
             self.index+=1
-            self.since=now
+            self.since=now;self.done_s=0.
         if self.index==len(self.steps):
             self.state='COMPLETE'
             return (0,0),True

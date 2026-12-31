@@ -1,6 +1,7 @@
 """Browser keyboard and LiDAR navigation over USB to one S3 or separate wheel/excavator ESP32 boards."""
 import argparse
 import json
+import os
 from contextlib import ExitStack
 from pathlib import Path
 import signal
@@ -397,9 +398,16 @@ def main():
     connection_config = load_config(args.config)
     connection_config['controller_port'] = args.device
     configured = dict(connection_config)
+    reopened = False
     def open_link():
         """Find the boards again on every attempt, so cables and boards can be swapped."""
-        nonlocal connection_config
+        nonlocal connection_config, reopened
+        if (control.camera_active and configured['controller_layout'] == 'dual' and not reopened
+                and all(os.path.exists(connection_config[k]) for k in ('controller_port', 'excavator_port'))):
+            # During a mission try the same ports first: identifying all devices takes 20 s.
+            reopened = True
+            return controller_link(connection_config, single_factory=SerialLink)
+        reopened = False
         if configured['controller_layout'] == 'dual':
             from usb_roles import KEYS, apply_ports, detect
             found = detect()
@@ -484,7 +492,7 @@ def main():
                             raise RuntimeError('No ESP32 telemetry for 1 second; stopped and reconnecting USB')
                     except RuntimeError as exc:
                         controller_error = str(exc)
-                        control.disarm(controller_error)
+                        control.link_lost(controller_error)
                         try:
                             link.close()
                         except Exception:
@@ -518,7 +526,7 @@ def main():
                     status = control.tick(link, pkt, now)
                 except (OSError, RuntimeError) as exc:
                     controller_error = str(exc)
-                    control.disarm(controller_error)
+                    control.link_lost(controller_error)
                     if args.auto_arm:
                         raise
                     status = control.tick(None, None, start)

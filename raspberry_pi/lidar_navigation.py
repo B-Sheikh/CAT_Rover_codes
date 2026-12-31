@@ -177,14 +177,18 @@ class LidarOdometry:
                 self.recovery_samples=[]
         self.recovery_samples.append((scan.received,pose))
         if len(self.recovery_samples)<3:return False
-        self.pose=pose;self.match=match
+        self.resume_at(scan,pose,match)
+        return True
+
+    def resume_at(self,scan,pose,match=None):
+        """Track on from here: the rover was found again, standing still."""
+        self.pose=pose;self.match=match or self.match
         self.previous=self.reference_scan=scan
         self.reference_pose=pose
         self.v=self.w=self.speed=0.
         self.motions=()
         self.tries=0
         self.recovery_samples=[]
-        return True
 
     def track(self, scan, now, powered_at, *, forward_only=False, steady=False):
         """Match one revolution, also trying slower motion than last measured.

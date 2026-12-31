@@ -1,0 +1,138 @@
+"""Whatever happens on the course, the rover has to go on digging and dropping."""
+import math
+import os
+import unittest
+
+import numpy as np
+
+import course_troubles as troubles
+import test_measured_rover as rover
+from keep_going import FindAgain, GetFree
+from lidar_wheels import LidarWheels
+from static_map import StaticMap, to_world
+from test_dig_mission import DigWorld
+
+
+def play(case, trouble, *, seconds=150, rounds='1', heading=0., driven_only=False):
+    os.environ['ROUNDS'] = rounds
+    case.addCleanup(os.environ.pop, 'ROUNDS', None)
+    world = DigWorld(case, start=(1.4, 4.1, heading))
+    rover.measured(case, world, 1)
+    rover.stiff_floor(world)
+    world.case = case
+    rover.as_logged(world)
+    if trouble:
+        trouble(world)
+    rover.sparse_lidar(world, .65)
+    world.start('dig', duration_s=600)
+    mission = world.control.camera_mission
+    begin = world.clock[0]
+    while world.control.camera_active and world.clock[0] - begin < 420 and not mission.rounds:
+        world.step()
+    print(f'\n{trouble.__name__ if trouble else "nothing"}: round after {world.clock[0]-begin:.0f} s, '
+          f'{world.control.camera_notice}, rock {world.clearance:.2f} m, crater {world.crater_gap:.2f} m', flush=True)
+    case.assertEqual(mission.rounds, 1, world.control.camera_notice or mission.state)
+    if not driven_only:
+        case.assertEqual(len(world.heaps), 1)
+    case.assertGreater(world.crater_gap, 0.)
+    case.assertGreater(world.clearance, 0.)
+    return world
+
+
+class CourseTests(unittest.TestCase):
+    """One simulated round with each fault."""
+
+
+def _add(trouble):
+    def test(self):
+        play(self, trouble, driven_only=trouble is troubles.bucket_dead)
+    setattr(CourseTests, f'test_{trouble.__name__}', test)
+
+
+for _trouble in (*troubles.ALL, troubles.big_hall):
+    _add(_trouble)
+
+
+class StopTests(unittest.TestCase):
+    def test_radio_stop_ends_the_mission(self):
+        from dataclasses import replace
+        world = DigWorld(self)
+        world.start('dig', duration_s=600)
+        for _ in range(100):
+            world.step()
+        self.assertTrue(world.control.camera_active)
+        troubles.main_loop(world)
+        for board in (world.wheels, world.arm):
+            troubles.MainLoopLink.stop(board)
+            board.latest = replace(board.latest, rc=(1500, 1500, 1000, 1000))
+        for _ in range(40):
+            world.step()
+        self.assertFalse(world.control.camera_active)
+        self.assertEqual(world.wheels.pwm, (0, 0))
+
+    def test_operator_stop_ends_the_mission(self):
+        world = DigWorld(self)
+        world.start('dig', duration_s=600)
+        for _ in range(100):
+            world.step()
+        world.send_command('camera_stop')
+        for _ in range(60):
+            world.step()
+        self.assertFalse(world.control.camera_active)
+        self.assertEqual(world.wheels.pwm, (0, 0))
+
+
+class PartTests(unittest.TestCase):
+    def room(self):
+        points = [(x, y) for x in np.arange(0, 6, .05) for y in (0., 4.)] + [(x, y) for y in np.arange(0, 4, .05) for x in (0., 6.)]
+        points += [(2. + .15*math.cos(a), 1. + .15*math.sin(a)) for a in np.arange(0, 6.2, .3)]
+        points += [(x, 3.2) for x in np.arange(4., 5., .05)]
+        return np.array(points)
+
+    def test_finds_itself_after_being_carried(self):
+        from types import SimpleNamespace
+        world, known = self.room(), StaticMap()
+        for i in range(4):
+            known.add(world - (1., 1.), (0., 0., 0.), stamp=i)
+        known.xy[:known.count] += 0
+        truth = (1.7, .6, 2.1)
+        co, si = math.cos(truth[2]), math.sin(truth[2])
+        body = ((world - (1., 1.)) - truth[:2]) @ np.array([[co, -si], [si, co]])
+        finder, pose = FindAgain(known, (0., 0., 0.)), None
+        rng = np.random.default_rng(3)
+        for i in range(4000):
+            some = body[rng.random(len(body)) < .15]
+            pose = finder.look(SimpleNamespace(points=(some + rng.normal(0, .01, some.shape)).tolist(), received=i // 3))
+            if pose:
+                break
+        self.assertIsNotNone(pose)
+        self.assertLess(math.dist(pose[:2], truth[:2]), .06)
+        self.assertLess(abs(math.remainder(pose[2] - truth[2], math.tau)), .05)
+
+    def test_gets_free_toward_open_ground(self):
+        cfg = {'body_length_m': .4, 'body_width_m': .34, 'track_width_m': .3}
+        free = GetFree(cfg, pivot=True)
+        wall = [(.36, y) for y in np.arange(-.2, .21, .03)]     # right in front, nothing elsewhere
+        pose, now = (0., 0., 0.), 0.
+        for i in range(400):
+            co, si = math.cos(pose[2]), math.sin(pose[2])
+            points = [((x-pose[0])*co + (y-pose[1])*si, -(x-pose[0])*si + (y-pose[1])*co) for x, y in wall]
+            wheels = free.step(pose, (0., 0.), points, now)
+            if wheels is None:
+                break
+            v, w = sum(wheels)/2, (wheels[1]-wheels[0])/.3
+            pose, now = (pose[0]+v*math.cos(pose[2])*.05, pose[1]+v*math.sin(pose[2])*.05, pose[2]+w*.05), now+.05
+        self.assertGreater(math.hypot(*pose[:2]), .4)
+
+    def test_sideways_motion_is_reported(self):
+        from types import SimpleNamespace
+        wheels = LidarWheels.__new__(LidarWheels)
+        wheels.odom, wheels.held = SimpleNamespace(pose=(0., .2, 0.)), (0., 0., 0.)
+        wheels.still_m, wheels.still_rad, wheels.travel, wheels.aside, wheels.stamp = .01, .01, [0., 0.], 0., None
+        wheels.cfg = {'track_width_m': .3}
+        wheels._advance(1.)
+        self.assertAlmostEqual(wheels.aside, .2)
+
+
+if __name__ == '__main__':
+    unittest.main()

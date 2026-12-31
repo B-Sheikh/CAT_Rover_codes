@@ -390,7 +390,7 @@ function renderCameraMission(mission){
   const setup=mission.setup||{};
   const key=JSON.stringify([setup.tag_ids||[],setup.practice,setup.arena_m]);
   document.getElementById('camera-state').textContent=mission.stop_pending
-    ? 'Waiting for the ESP32 to confirm STOP' : mission.state.replaceAll('_',' ');
+    ? 'Waiting for the ESP32 to confirm STOP' : (mission.state.replaceAll('_',' ')+(mission.trouble?' · '+mission.trouble:''));
   const total=Math.ceil(mission.remaining_s??0);
   const timer=mission.remaining_s==null?'':` · ${Math.floor(total/60)}:${String(total%60).padStart(2,'0')} remaining`;
   const route=mission.route_progress;

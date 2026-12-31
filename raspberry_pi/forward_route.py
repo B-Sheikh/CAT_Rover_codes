@@ -23,6 +23,28 @@ CREEP_MPS = .08
 CROWDED = 1.5               # extra cost per metre where there is little room to spare
 HEADINGS = 24
 STRAIGHT, SWINGS = 0, (5, 6)
+AIMED = math.radians(12)    # heading error with which the straight run to a work spot may begin
+AIMED_NOW = math.radians(18)
+NEAR_M, FAR_M = .35, .95    # where that run may begin, measured from its end
+AROUND = math.radians(40)   # and from how far beside the chosen direction
+
+
+def aims_at(pose, spot, tolerance):
+    """`spot`: (x, y, reach, direction). May the straight run to it begin at this pose?"""
+    dx, dy = spot[0] - pose[0], spot[1] - pose[1]
+    bearing = math.atan2(dy, dx)
+    return (NEAR_M <= math.hypot(dx, dy) - spot[2] <= FAR_M
+            and abs(math.remainder(bearing - pose[2], math.tau)) <= tolerance
+            and abs(math.remainder(bearing - spot[3], math.tau)) <= AROUND)
+
+
+def run_poses(pose, spot):
+    """The straight run from here until the bucket is over the spot."""
+    dx, dy = spot[0] - pose[0], spot[1] - pose[1]
+    far, yaw = math.hypot(dx, dy), math.atan2(dy, dx)
+    steps = max(2, math.ceil((far - spot[2]) / .10))
+    return [(pose[0] + dx/far*(far - spot[2])*i/steps, pose[1] + dy/far*(far - spot[2])*i/steps, yaw)
+            for i in range(steps + 1)]
 
 
 class ForwardRoute:
@@ -73,7 +95,7 @@ class ForwardRoute:
             maps.append(self.grid.allowed_for_masks(self.maps[i]))
         return maps
 
-    def plan(self, start, goal, goal_yaw=None, *, extra_m=0., progress_m=None):
+    def plan(self, start, goal, goal_yaw=None, *, extra_m=0., progress_m=None, spot=None):
         """Generator returning [(move, x, y, yaw), ...], or [] when there is no way.
 
         Yields None after every slice so the caller can keep its control cycle.
@@ -112,6 +134,7 @@ class ForwardRoute:
             best[key] = cost
             node = state, parent
             if (left(x, y) <= enough and move not in SWINGS if enough is not None else
+                    aims_at(state, spot, AIMED) and grid.poses_clear(run_poses(state, spot), extra_m).all() if spot else
                     math.dist((x, y), goal[:2]) <= .13
                     and (goal_yaw is None or abs(math.remainder(yaw - goal_yaw, math.tau)) <= math.radians(14))):
                 path = []
@@ -152,7 +175,11 @@ class ForwardRoute:
                 ahead = left(nx, ny)
                 if not math.isfinite(ahead):
                     continue
-                if goal_yaw is not None and ahead < 1.:
+                if spot:
+                    if ahead < 1.2:
+                        aim = math.atan2(spot[1] - ny, spot[0] - nx)
+                        ahead = max(ahead - .25, .55 * abs(math.remainder(na - aim, math.tau)), 0.)
+                elif goal_yaw is not None and ahead < 1.:
                     ahead = max(ahead, .3 * abs(math.remainder(na - goal_yaw, math.tau)))
                 count += 1
                 heapq.heappush(queue, (total + 1.2*ahead, count, total, (nx, ny, na, i), node))
@@ -160,10 +187,10 @@ class ForwardRoute:
 
     # ---- driving ----
 
-    def step(self, ekf, goal, goal_yaw, now, measured_v, measured_w):
+    def step(self, ekf, goal, goal_yaw, now, measured_v, measured_w, *, spot=None):
         """Wheel speeds toward the goal, and what the rover is doing."""
         current = tuple(ekf.state[:3])
-        wanted = (*goal[:2], goal_yaw)
+        wanted = (*goal[:2], goal_yaw, spot)
         if wanted != self.goal:
             self.reset()
             self.goal = wanted
@@ -228,7 +255,7 @@ class ForwardRoute:
         self.tight = not self.grid.pose_clear(current)
         self.near_block = not self.route
         self._make_shapes()
-        self.search = self.plan(current, self.goal[:2], self.goal[2], extra_m=self._extra())
+        self.search = self.plan(current, self.goal[:2], self.goal[2], extra_m=self._extra(), spot=self.goal[3])
 
     def _continue_search(self, current, now):
         try:

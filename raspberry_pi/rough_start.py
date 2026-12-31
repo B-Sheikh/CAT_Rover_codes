@@ -46,6 +46,10 @@ def wall_direction(points):
     return best % QUARTER
 
 
+class TagsExchanged(RuntimeError):
+    """Each tag stands where the other belongs."""
+
+
 class RoughStart:
     """Corrects tag sightings while the rover stands still and has no position yet."""
     def __init__(self):
@@ -90,7 +94,7 @@ class RoughStart:
         turn = (ax * by - ay * bx) / max(1e-6, math.hypot(ax, ay) * math.hypot(bx, by))
         self.swapped = self.swapped + 1 if turn < -.08 else 0
         if self.swapped >= 3:
-            raise RuntimeError('Tags 0 and 1 stand on each other\'s side. Looking at the start corner from inside, '
+            raise TagsExchanged('Tags 0 and 1 stand on each other\'s side. Looking at the start corner from inside, '
                                'tag 1 belongs on the left and tag 0 on the right')
 
     @staticmethod

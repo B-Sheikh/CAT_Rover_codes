@@ -45,10 +45,29 @@ class LidarWheels:
         self.odom.anchored = self.anchored
         self.held = self.odom.pose
         self.travel = [0., 0.]
+        self.aside = 0.             # sideways motion not reported yet; wheel counts cannot carry it
         self.sample = None
         self.stamp = None
         self.problem = ''
+        self.finder = None
         self.powered_at = -math.inf
+
+    def find_again(self, scan, now):
+        """After losing track, standing still: how far it moved (forward, left, turn) or None."""
+        from keep_going import FindAgain
+        if self.finder is None:
+            self.finder = FindAgain(self.odom.landmarks, self.odom.pose)
+        pose = self.finder.look(scan)
+        if pose is None:
+            return None
+        x, y, yaw = self.held
+        dx, dy = pose[0] - x, pose[1] - y
+        moved = (dx*math.cos(yaw) + dy*math.sin(yaw), -dx*math.sin(yaw) + dy*math.cos(yaw), wrap(pose[2] - yaw))
+        self.odom.resume_at(scan, tuple(pose))
+        self.aside = 0.
+        self.held, self.stamp, self.finder, self.problem = tuple(pose), scan.received, None, ''
+        self.sample = self.sample and (self.sample[0], 0.)
+        return moved
 
     @property
     def started(self):
@@ -93,6 +112,7 @@ class LidarWheels:
             ahead = dx * math.cos(middle) + dy * math.sin(middle)
             half = turn * self.cfg['track_width_m'] / 2
             self.travel = [self.travel[0] + ahead - half, self.travel[1] + ahead + half]
+            self.aside += dy * math.cos(middle) - dx * math.sin(middle)
             self.held = self.odom.pose
             if self.stamp is not None:
                 rate = turn / (stamp - self.stamp)

@@ -26,7 +26,9 @@ class StaticMap:
     EFFECTIVE = 25.       # neighbouring returns share errors; cap their combined weight
     SURFACE = .25         # neighbours used to recognise a straight surface
     MAX_SCAN = 220
-    MAX_POINTS = 6000
+    MAX_POINTS = 2400     # more would make every match slower than the scans come in
+    KEEP_POINTS = 1700    # the best seen of them stay when it is full
+    NORMALS_AT_ONCE = 160
     CONFIRM = 3           # revolutions that must agree before a landmark is trusted
 
     def __init__(self):
@@ -84,7 +86,7 @@ class StaticMap:
         body = self._thin(points)
         if self.count < 6 or len(body) < 6:
             return None
-        self._refresh_normals()
+        self._refresh_normals(self.NORMALS_AT_ONCE)
         prior = np.asarray(prior[:3], float)
         spread = np.asarray(covariance, float)[:3, :3] + np.diag((.03**2, .03**2, .015**2))
         prior_information = np.linalg.inv(spread)
@@ -149,11 +151,24 @@ class StaticMap:
         return {'pose': tuple(map(float, fix)), 'noise': noise, 'anchor': tuple(map(float, anchor)),
                 'inliers': inliers, 'known': known, 'rms_m': rms}
 
+    def _drop_worst(self):
+        """Noise leaves landmarks that are hardly seen again; real surfaces are seen often."""
+        kept = np.sort(np.argsort(-self.hits[:self.count], kind='stable')[:self.KEEP_POINTS])
+        for values in (self.xy, self.var, self.point_var, self.hits, self.normal, self.solid, self.dirty):
+            values[:len(kept)] = values[kept]
+        self.normal[len(kept):], self.solid[len(kept):], self.dirty[len(kept):] = 0., False, False
+        old = {index: cell for cell, index in self.cells.items()}
+        self.count = len(kept)
+        self.cells = {old[int(i)]: n for n, i in enumerate(kept)}
+        self.revision += 1
+
     def add(self, points, pose, covariance=None, *, stamp=0.):
         """Place unseen landmarks; keep first positions unless the pose is now much better."""
         body = self._thin(points)
         if not len(body):
             return
+        if self.count > self.MAX_POINTS - self.MAX_SCAN:
+            self._drop_worst()
         cov = np.zeros((3, 3)) if covariance is None else np.asarray(covariance, float)[:3, :3]
         position, heading = max(cov[0, 0], cov[1, 1]), cov[2, 2]
         world = to_world(body, pose)
