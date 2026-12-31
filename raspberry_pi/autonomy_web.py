@@ -1206,12 +1206,18 @@ class RoverControl:
             raise ValueError('No steady view of a tag. Put one straight in front of the camera, 1 to 1.5 m away')
         result = solve([corner for _, corner in seen], cfg['assumed_samples']['tag_size_m'],
                        data.get('tag_height_m') if type(data.get('tag_height_m')) in (int, float) else tags[seen[0][0]]['z_m'],
-                       data.get('measured') or {})
+                       self._from_turning_centre(data.get('measured') or {}, cfg))
         if self.calibration and not self.calibration.done.is_set():
             self.calibration.close()
         self.calibration = None
         save_result(self.config_path, cfg, result)
         self.camera_setup = self._camera_setup()
+
+    @staticmethod
+    def _from_turning_centre(measured, cfg):
+        """The tape starts at the LiDAR; the rover is steered by its turning centre."""
+        x = measured.get('x_m')
+        return dict(measured, x_m=x + cfg['lidar_x_m']) if type(x) in (int, float) else measured
 
     def _calibration_status(self, now):
         if self.calibration is None or self.calibration.done.is_set() and not self.calibration.result:

@@ -15,6 +15,7 @@ from camera_mission import MissionCommand
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
 from excavation_cycle import ExcavationCycle
 from forward_route import ForwardRoute
+from lidar_navigation import TrackingGapError
 from tag_search import STEP_RAD, TagSearch, turn_circle
 from virtual_boundary import footprint_margin
 
@@ -26,7 +27,6 @@ BUCKET_TOLERANCE_M = .22
 HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
-HOME_RESERVE_S = 35.
 UNFIXED_M = .25             # corridor: distance driven without anything fixing the position along it
 
 
@@ -36,8 +36,8 @@ def validate_dig_settings(cfg, settings):
     if not isinstance(settings, dict) or set(settings) - keys:
         raise ValueError('Unknown dig-and-drop setting')
     s = dict(cfg['dig_mission'], **settings)
-    if not numbers((s['reach_m'],), 1) or not cfg['body_length_m'] / 2 <= s['reach_m'] <= 1.5:
-        raise ValueError(f'Bucket distance must be {cfg["body_length_m"]/2:g}..1.5 m, measured from the LiDAR centre')
+    if not numbers((s['reach_m'],), 1) or not cfg['body_length_m'] / 2 - cfg['lidar_x_m'] <= s['reach_m'] <= 1.5:
+        raise ValueError(f'Bucket distance must be {cfg["body_length_m"]/2 - cfg["lidar_x_m"]:.2f}..1.5 m, measured from the LiDAR centre')
     for name in ('lower_s', 'close_s', 'raise_s', 'open_s'):
         if not numbers((s[name],), 1) or not .1 <= s[name] <= 15:
             raise ValueError(f'{name[:-2].capitalize()} time must be 0.1..15 seconds')
@@ -97,12 +97,13 @@ class DigMission:
         if not numbers((self.duration_s,), 1) or not 0 < self.duration_s <= maximum:
             raise ValueError(f'Enter a time limit greater than zero and at most {maximum:g} seconds')
         self.deadline = now + self.duration_s
-        self.reach = self.settings['reach_m']
+        # Entered from the LiDAR; the rover is steered by its turning centre.
+        self.reach = self.settings['reach_m'] + cfg['lidar_x_m']
         self.berm = self._internal(self.settings['berm_xy'])
         self.dig_spot = self._internal(self.settings['dig_xy'])
         self.round_limit = self.settings['rounds'] or None      # None: as many as the time allows
         self.rounds = 0
-        self.round_began, self.longest_round = now, 0.
+        self.round_began, self.shortest_round = now, math.inf
         self.finished = False
         self.state = 'WAIT_TAG_LOCK'
         self.search = None          # the full turn at the start, looking for the tags
@@ -111,6 +112,7 @@ class DigMission:
         self.pivot = not cfg['forward_only'] or cfg['keyboard_reverse']
         self.circle_done = cfg['camera_drive'] != 'usb_pwm' or not cfg['lidar_odometry']
         self.look_since = now
+        self.lost_turns = 0
         self.home = None
         self.leg = 'excavation'
         self.route = None
@@ -249,7 +251,21 @@ class DigMission:
             self.finished, self.state = True, 'TIME_LIMIT_REACHED'
             return MissionCommand()
         nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
-        observed = nav.observe(packet, now)
+        try:
+            observed = nav.observe(packet, now)
+        except TrackingGapError:
+            if self.circle_done or self.lost_turns >= 3:
+                raise
+            # Nothing has been driven yet, so the rover can simply look again from here.
+            self.lost_turns += 1
+            if self.search is not None:
+                self.search.mover.job = None
+                if nav.localization.locked or self.search.seen:
+                    self.search.total = 0.      # the tags may be behind it by now
+            nav.start_over(now)
+            self.look_since = now
+            self.state = 'LOOKING_AGAIN'
+            return MissionCommand()
         if self.cycle is not None:
             return self._work(nav, packet, now)
         self.state = observed
@@ -286,8 +302,8 @@ class DigMission:
     def _another_round(self, now):
         if self.round_limit is not None:
             return self.rounds < self.round_limit
-        # Start only what can be finished, with the drive home after it.
-        return self.deadline - now > 1.15 * self.longest_round + HOME_RESERVE_S
+        # Another drop counts, being back at the start does not: go on while a round can still fit.
+        return self.deadline - now > self.shortest_round
 
     def _full_turn(self, nav, now, drive_ready, locked):
         """One full circle first: stop and look until the tags fix the position, then finish it."""
@@ -463,7 +479,7 @@ class DigMission:
             self.spot = self.berm
         else:
             self.rounds += 1
-            self.longest_round = max(self.longest_round, now - self.round_began)
+            self.shortest_round = min(self.shortest_round, now - self.round_began)
             self.round_began = now
             self._new_leg('excavation' if self._another_round(now) else 'start', now)
         self.route = None

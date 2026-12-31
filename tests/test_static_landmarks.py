@@ -59,6 +59,8 @@ class ObstacleWorld(World):
             times = [h[0] for h in self.history]
             x, y, yaw = (np.interp(stamps, times, [h[i] for h in self.history]) for i in (1, 2, 3))
             beam = np.arange(240) / 240 * 2 * math.pi
+            ahead = self.cfg['lidar_x_m']
+            x, y = x + ahead * np.cos(yaw), y + ahead * np.sin(yaw)
             ranges = cast(np.stack((x, y), 1), yaw + beam, self.obstacles)
             ranges += self.noise.normal(0, .01, 240)
             raw = [(15, math.degrees(b) * self.cfg['lidar_angle_sign'], r * 1000 if math.isfinite(r) else 0.)

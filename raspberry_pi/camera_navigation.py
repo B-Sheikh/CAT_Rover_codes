@@ -5,6 +5,7 @@ import threading
 import time
 
 from apriltag_localizer import AprilTagLocalizer
+from arena_frame import rulebook_to_internal
 from clock_sync import ClockOffset
 from competition_navigation import CompetitionNavigator
 from ekf_localization import EncoderGyroEKF
@@ -18,7 +19,6 @@ class CameraNavigation:
     def __init__(self, cfg, map_path=None):
         from camera_capture import NewestCamera, load_calibration
         from lidar import Lidar
-        from arena_frame import rulebook_to_internal
 
         self.motion = None
         if cfg.get('lidar_odometry'):
@@ -65,14 +65,7 @@ class CameraNavigation:
         self.done = threading.Event()
         self.tag_thread = threading.Thread(target=self._detect_tags, daemon=True)
         self.tag_thread.start()
-        self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
-            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'],
-            gyro_weight=.95, process_noise=(.002, .002, 5e-6, 1e-8))
-        zone = cfg['arena_zones_rulebook']['start']
-        _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
-        _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
-        self.localization = LocalizationManager(self.ekf,
-            start_zone=(zone['x_min'], zone['x_max'], min(ya, yb), max(ya, yb)))
+        self._new_position()
         self.clock_offset = ClockOffset()
         self.previous_counts = None
         self.previous_esp_ms = None
@@ -96,6 +89,36 @@ class CameraNavigation:
         self.state = 'WAIT_TAG_LOCK'
         self.closed = False
         self.camera_detached = False
+
+    def _new_position(self):
+        cfg = self.cfg
+        self.ekf = EncoderGyroEKF(wheel_diameter_m=cfg['wheel_diameter_m'][0],
+            counts_per_rev=cfg['counts_per_rev'][0], track_width_m=cfg['track_width_m'],
+            gyro_weight=.95, process_noise=(.002, .002, 5e-6, 1e-8))
+        zone = cfg['arena_zones_rulebook']['start']
+        _, ya = rulebook_to_internal(0., zone['y_min'], cfg['arena_height_m'])
+        _, yb = rulebook_to_internal(0., zone['y_max'], cfg['arena_height_m'])
+        self.localization = LocalizationManager(self.ekf,
+            start_zone=(zone['x_min'], zone['x_max'], min(ya, yb), max(ya, yb)))
+
+    def start_over(self, now):
+        """Tracking was lost while still turning in the start area: find the position afresh."""
+        self.motion.restart()
+        self._new_position()
+        self.localization.lock_timeout = 150.
+        self.clock_offset = ClockOffset()
+        self.previous_counts = self.previous_esp_ms = self.unwrapped_ms = self.last_stamp = None
+        self.gyro_samples, self.measured_motion, self.stationary = [], (0., 0.), False
+        self.motion_window.clear()
+        self.waiting_tags.clear()
+        if self.drift:
+            self.drift = LidarDriftCorrector(self.cfg)
+        if self.map_path:
+            from saved_map import SavedMapCheck
+            self.saved = SavedMapCheck(self.map_path, self.cfg)
+        if self.rough:
+            self.rough = type(self.rough)()
+        self.started_at = now
 
     def _detect_tags(self):
         last_stamp = None

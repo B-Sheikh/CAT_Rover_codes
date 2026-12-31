@@ -113,7 +113,8 @@ class DigWorld(WheelOnlyWorld):
 
     def bucket_at(self):
         x, y, yaw = self.pose
-        return x + self.reach*math.cos(yaw), self.cfg['arena_height_m'] - (y + self.reach*math.sin(yaw))
+        reach = self.reach + self.cfg['lidar_x_m']
+        return x + reach*math.cos(yaw), self.cfg['arena_height_m'] - (y + reach*math.sin(yaw))
 
     def sense(self):
         super().sense()

@@ -1,0 +1,80 @@
+"""The rover as measured: 40 x 34 cm, LiDAR over the front axle, as many rounds as the time allows."""
+import json
+import os
+from pathlib import Path
+import math
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'raspberry_pi')]
+import test_open_space_navigation as open_space
+from config import load_config
+from lidar import convert_scan
+from practice_arena import choose
+from test_corridor_practice import CorridorWorld
+from test_dig_mission import BODY_BLOCKS, DigWorld
+from test_rough_start import approximate
+
+AHEAD = .14     # LiDAR ahead of the turning centre
+SHAPE = dict(body_length_m=.40, body_width_m=.34, lidar_x_m=AHEAD, lidar_frame_masks=[[-.23, -.22, AHEAD, .22]])
+CAMERA_MOUNT = dict(x_m=.0914 + AHEAD, y_m=.0703, z_m=.5645, roll_rad=-1.7385, pitch_rad=-.1042, yaw_rad=-1.5373)
+
+
+def measured(case, world, sign):
+    change = patch.dict(open_space.MOUNT, CAMERA_MOUNT)
+    change.start()
+    case.addCleanup(change.stop)
+    raw = json.loads(world.path.read_text())
+    raw.update(SHAPE, margin_m=float(os.environ.get('MARGIN', .08)))
+    raw['dig_mission']['rounds'] = int(os.environ.get('ROUNDS', 0))
+    raw['assumed_samples']['camera_extrinsics'] = dict(CAMERA_MOUNT)
+    for tag in raw['assumed_samples']['tag_map']:
+        tag['z_m'] = .41
+    world.path.write_text(json.dumps(raw))
+    approximate(world, sign)
+
+
+class MeasuredRoverTests(unittest.TestCase):
+    def play(self, world, name):
+        sign, seconds = float(os.environ.get('SIGN', 1)), float(os.environ.get('SECONDS', 300))
+        measured(self, world, sign)
+        world.start('dig', duration_s=seconds)
+        begin, spent, last = world.clock[0], {}, None
+        while world.control.camera_active and world.clock[0] - begin < seconds + 5:
+            world.step()
+            mission = world.control.camera_mission
+            state = (mission.state if mission else '').split('_DEGREES')[0].rstrip('0123456789_')
+            spent[state] = spent.get(state, 0) + .05
+            if mission and mission.rounds != last:
+                last = mission.rounds
+                print(f'\n{name}: round {last} done at {world.clock[0]-begin:.0f} s', end='', flush=True)
+        world.report(f'measured {name} {sign:+g}, {len(world.heaps)} drops')
+        if 'SPENT' in os.environ:
+            print('spent', {k: round(v) for k, v in sorted(spent.items(), key=lambda kv: -kv[1]) if v >= 1})
+        self.assertIn(world.control.camera_notice, ('MISSION_COMPLETE', 'TIME_LIMIT_REACHED'))
+        self.assertGreater(min(world.clearance, world.lowest_margin, world.crater_gap), 0.)
+        self.assertGreaterEqual(len(world.heaps), int(os.environ.get('LEAST', 2)))
+        spots = world.cfg['dig_mission']
+        for x, y in world.digs:
+            self.assertGreaterEqual(x, world.cfg['arena_zones_rulebook']['excavation_x_min'])
+        for heap in world.heaps:
+            self.assertLess(math.dist(heap, spots['berm_xy']), .45)
+
+    def test_corridor(self):
+        self.play(CorridorWorld(self, start=(1.6, 1.6, float(os.environ.get('HEADING', 0.)))), 'corridor')
+
+    def test_arena(self):
+        self.play(DigWorld(self, start=(1.4, 4., float(os.environ.get('HEADING', 0.)))), 'arena')
+
+    def test_own_parts_are_masked_and_the_ground_around_is_not(self):
+        cfg = dict(json.loads((Path(__file__).resolve().parents[1] / 'raspberry_pi/config.example.json').read_text()),
+                   lidar_self_mask_enabled=True, lidar_angle_sign=-1, lidar_yaw_deg=0, lidar_y_m=0., margin_m=.05, **SHAPE)
+        own = [(15, -(a + b) / 2 % 360, r * 1000) for a, b, r in BODY_BLOCKS]
+        around = [(15, 0., 150.), (15, 90., 260.), (15, 180., 420.), (15, 270., 260.)]
+        scan = convert_scan(own + around, cfg, 0.)
+        self.assertEqual((len(scan.points), len(scan.frame_points)), (len(around), len(own)))
+
+
+if __name__ == '__main__':
+    unittest.main()
