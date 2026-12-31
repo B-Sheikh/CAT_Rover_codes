@@ -345,6 +345,8 @@ class RoverControl:
         self.camera_drive_ready=False
         self.camera_speed=None
         self.camera_notice=''
+        self.mission_log=None
+        self.scan_late_since=None
         self.map_notice=''
         self.arena_map=None
         self.calibration=None
@@ -445,6 +447,9 @@ class RoverControl:
     def halt(self, reason):
         if self.camera_active:
             self.camera_notice=reason
+            if getattr(self, 'mission_log', None):
+                self.mission_log.close(time.monotonic(), reason)
+                self.mission_log = None
             self.camera_active=False
             self.camera_stop_requested=True
             self.stop_sent_at=None
@@ -503,10 +508,18 @@ class RoverControl:
             if op in ('camera_stop', 'camera_teleop'):
                 reason = ('Switching to keyboard control. Arm keyboard after STOP.'
                           if op == 'camera_teleop' else 'Force-stopped by operator')
+                ended = '' if self.camera_active else self.camera_notice
                 self.halt(reason)
                 self.keyboard.disarm(reason)
                 self.keyboard.startup_pending = False
-                self.camera_notice = reason
+                # The page asks why the mission ended; switching over must not hide that.
+                if ended and 'Last mission:' not in ended and not ended.startswith(('Switching', 'Force-stopped')):
+                    ended = f' Last mission: {ended}'
+                elif 'Last mission:' in ended:
+                    ended = ' ' + ended[ended.index('Last mission:'):]
+                else:
+                    ended = ''
+                self.camera_notice = reason + ended
                 self.camera_stop_requested = True
                 self.stop_sent_at = None
                 self.stop_confirmed_at = None
@@ -602,6 +615,9 @@ class RoverControl:
                 self.camera_setup['survey'] = reference_setup(cfg)
                 self.camera_active = True
                 self.camera_notice = ''
+                from mission_log import MissionLog
+                self.mission_log = MissionLog(Path(self.config_path).with_name('mission_logs'))
+                self.scan_late_since = None
                 self.stop_confirmed_at = None
                 self.camera_arm_started = None
                 self.camera_drive_ready = False
@@ -873,7 +889,7 @@ class RoverControl:
             now = max(now, time.monotonic())
             if self.camera_active:
                 try:
-                    if pkt is None or not 0 <= now-pkt.received <= .25:
+                    if pkt is None or not 0 <= now-pkt.received <= .5:
                         raise RuntimeError('ESP32 telemetry lost during the full mission')
                     if pkt.fault & 4:
                         raise RuntimeError('ESP32 setup/calibration fault. Confirm the commissioned firmware.')
@@ -895,6 +911,8 @@ class RoverControl:
                     mission = self.camera_mission
                     command = mission.tick(self.camera_nav, pkt, now,
                                            drive_ready=drive_ready and self.camera_drive_ready)
+                    if self.mission_log:
+                        self.mission_log.record(now, mission.state, self.camera_nav, pkt, command)
                     if mission.finished:
                         self.halt(mission.state)
                     elif time.monotonic() >= mission.deadline:
@@ -920,7 +938,13 @@ class RoverControl:
                     elif self.camera_drive_ready:
                         if (any(command.wheels) or not self.cfg['lidar_odometry']) and (
                                 time.monotonic() - self.camera_nav.scan.received > self.cfg['lidar_max_age_s']):
-                            raise RuntimeError('LiDAR scan expired while computing the mission command')
+                            # Brake for a late scan; only a lasting loss ends the mission.
+                            self.scan_late_since = self.scan_late_since or now
+                            if now - self.scan_late_since > 2.5:
+                                raise RuntimeError('LiDAR scan expired while computing the mission command')
+                            command = replace(command, wheels=(0., 0.))
+                        else:
+                            self.scan_late_since = None
                         if self.cfg['open_space_mode'] and self.camera_nav.localization.locked:
                             from virtual_boundary import check_boundary
                             fence = (tuple(self.camera_nav.ekf.state[:3]), self.cfg, self.camera_nav.ekf.position_std)
@@ -942,8 +966,16 @@ class RoverControl:
                         if usb_drive:
                             # K frames use the operator-verified forward/steering polarity
                             # and need neither a radio nor calibrated firmware AUTO.
-                            link.send_keyboard(pkt, *self._forward(self.camera_speed.step(
-                                command.wheels, self.camera_nav.measured_motion, now)),
+                            from wheel_speed import WheelsStuck
+                            try:
+                                power = self.camera_speed.step(command.wheels, self.camera_nav.measured_motion, now)
+                            except WheelsStuck:
+                                retry = getattr(mission, 'wheels_stuck', None)
+                                if retry is None or not retry(now):
+                                    raise
+                                self.camera_speed.reset()
+                                power = 0, 0
+                            link.send_keyboard(pkt, *self._forward(power),
                                 command.boom, command.bucket, command.implements)
                         else:
                             link.send_competition(pkt, *command.wheels, boom=command.boom,

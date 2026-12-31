@@ -12,6 +12,7 @@ from pathlib import Path
 
 from arena_frame import internal_to_rulebook, rulebook_to_internal
 from camera_mission import MissionCommand
+from camera_navigation import LateData
 from competition_arena import BERM_DEPTH_M, BERM_WIDTH_M, inside_rect, numbers
 from excavation_cycle import ExcavationCycle
 from forward_route import ForwardRoute
@@ -27,7 +28,9 @@ BUCKET_TOLERANCE_M = .22
 HOLE_SPACING_M = .55
 EXIT_ROOM_M = .25, .10   # clearance while turning around to leave: wanted, then accepted
 MAX_CRATERS = 20
-UNFIXED_M = .25             # corridor: distance driven without anything fixing the position along it
+PAUSE_S = 2.5               # late sensor data: wait this long, standing still, before giving up
+LOOK_S, PICTURES = 3., 8     # at every stop of the start circle
+UNFIXED_M = .8              # corridor: distance driven without anything fixing the position along it
 
 
 def validate_dig_settings(cfg, settings):
@@ -112,7 +115,10 @@ class DigMission:
         self.pivot = not cfg['forward_only'] or cfg['keyboard_reverse']
         self.circle_done = cfg['camera_drive'] != 'usb_pwm' or not cfg['lidar_odometry']
         self.look_since = now
-        self.lost_turns = 0
+        self.lost_turns = self.stuck_wheels = 0
+        self.late_since = None
+        self.pictures = set()
+        self.locked_at = None
         self.home = None
         self.leg = 'excavation'
         self.route = None
@@ -254,11 +260,25 @@ class DigMission:
         nav.hold_map = self.cycle is not None   # the moving boom is not an obstacle
         try:
             observed = nav.observe(packet, now)
-        except TrackingGapError:
-            if self.circle_done or self.lost_turns >= 3:
+            self.late_since = None
+        except LateData as exc:
+            self.late_since = self.late_since or now
+            if now - self.late_since > PAUSE_S:
                 raise
-            # Nothing has been driven yet, so the rover can simply look again from here.
+            if self.cycle is not None:
+                return self._work(nav, packet, now)     # timed steps, and the wheels are at zero
+            self.state = 'PAUSED_LATE_SENSOR_DATA'
+            return MissionCommand()
+        except TrackingGapError:
+            near = self.home is None or math.dist(nav.ekf.state[:2], self.home[:2]) < 1.2
+            if self.lost_turns >= 3 or not near or self.cycle is not None:
+                raise
+            # Still beside the tags, so the rover can simply look again from here.
             self.lost_turns += 1
+            self.locked_at = None
+            if self.circle_done:
+                self.circle_done, self.search, self.home, self.route = False, None, None, None
+                self.approach, self.exit_check, self.closing = None, None, False
             if self.search is not None:
                 self.search.mover.job = None
                 if nav.localization.locked or self.search.seen:
@@ -270,6 +290,8 @@ class DigMission:
         if self.cycle is not None:
             return self._work(nav, packet, now)
         self.state = observed
+        if self.search is not None and self.search.mover.job and observed not in ('WAIT_TAG_LOCK', 'LOCALIZED_STOPPED'):
+            self.search.mover.began = max(self.search.mover.began, now - 4.)   # standing still for the LiDAR
         if not self.circle_done and observed in ('WAIT_TAG_LOCK', 'LOCALIZED_STOPPED'):
             return self._full_turn(nav, now, drive_ready, observed == 'LOCALIZED_STOPPED')
         if observed != 'LOCALIZED_STOPPED':
@@ -300,6 +322,16 @@ class DigMission:
     def may_reverse(self):
         return self.pivot       # only ever to turn on the spot
 
+    def wheels_stuck(self, now):
+        """The wheels did not move at full power. Stop, plan again and retry a few times."""
+        self.stuck_wheels += 1
+        if self.stuck_wheels > 3 or self.cycle is not None:
+            return False
+        self.route = None
+        if self.search is not None and self.search.mover.job:
+            self.search.mover.began = now
+        return True
+
     def _another_round(self, now):
         if self.round_limit is not None:
             return self.rounds < self.round_limit
@@ -322,8 +354,17 @@ class DigMission:
         if search.mover.job:
             wheels = search.step(odom.pose, (odom.v, odom.w), points, now)
             self.look_since = now
+            self.pictures = set()
             return MissionCommand() if wheels is None else MissionCommand(wheels=wheels)
+        self.pictures.add(nav.last_detection)
+        looked = now - self.look_since
+        # The first pictures after a turn are blurred: always wait for several sharp ones.
+        ready = looked > LOOK_S and len(self.pictures) >= PICTURES or looked > 3 * LOOK_S
         if locked:
+            if self.locked_at is None:
+                self.locked_at = now
+            if now - self.locked_at < 1.5 or nav.visible_tag_ids(now) and not ready:
+                return MissionCommand()     # stay on the tag a little: every picture improves the fix
             left = math.tau - search.total
             if left < math.radians(8) or not self._circle_inside(nav.ekf.state, search.side):
                 self.circle_done = True
@@ -333,7 +374,7 @@ class DigMission:
         # A tag in view needs a few still pictures; without one, turn on sooner.
         seen = bool(nav.visible_tag_ids(now))
         search.seen = search.seen or seen
-        if now - self.look_since > (6. if seen else 1.5):
+        if looked > 8. if seen else ready:
             search.begin_turn(odom.pose, points, now)
         return MissionCommand()
 

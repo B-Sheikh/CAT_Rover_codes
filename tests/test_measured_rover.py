@@ -43,11 +43,32 @@ def stiff_floor(world):
     world.friction = friction
 
 
+def busy_computer(world, every=9., late=.8):
+    """As when the Pi was overloaded: scans and pictures stop arriving for a moment."""
+    sense, start = world.sense, world.clock[0]
+
+    def slow():
+        scan, picture = world.current, world.camera.get.return_value
+        sense()
+        if (world.clock[0] - start) % every > every - late and scan is not None:
+            world.current = world.lidar.get.return_value = scan
+            world.camera.get.return_value = picture
+    world.sense = slow
+
+
+def sticking_wheels(world, begin=70., seconds=3.6):
+    """Nothing moves for a few seconds, whatever the power."""
+    usual, start = world.friction, world.clock[0]
+    world.friction = lambda side: 999 if begin < world.clock[0] - start < begin + seconds else usual(side)
+
+
 class MeasuredRoverTests(unittest.TestCase):
-    def play(self, world, name):
+    def play(self, world, name, *troubles):
         sign, seconds = float(os.environ.get('SIGN', 1)), float(os.environ.get('SECONDS', 300))
         measured(self, world, sign)
         stiff_floor(world)
+        for trouble in troubles:
+            trouble(world)
         world.start('dig', duration_s=seconds)
         begin, spent, last = world.clock[0], {}, None
         while world.control.camera_active and world.clock[0] - begin < seconds + 5:
@@ -75,6 +96,28 @@ class MeasuredRoverTests(unittest.TestCase):
 
     def test_arena(self):
         self.play(DigWorld(self, start=(1.4, 4., float(os.environ.get('HEADING', 0.)))), 'arena')
+
+    def test_late_sensors_only_pause_it(self):
+        world = CorridorWorld(self)
+        self.play(world, 'overloaded', busy_computer)
+        logs = sorted((Path(world.path).parent / 'mission_logs').glob('*.jsonl'))
+        lines = [json.loads(line) for line in logs[-1].read_text().splitlines()]
+        self.assertIn('PAUSED_LATE_SENSOR_DATA', {line['state'] for line in lines})
+        self.assertEqual((lines[-1]['state'], lines[-1]['reason']), ('ENDED', world.control.camera_notice))
+
+    def test_sticking_wheels_are_retried(self):
+        self.play(CorridorWorld(self), 'sticking', sticking_wheels)
+
+    def test_bare_walls(self):
+        world = CorridorWorld(self, boxes=())
+        # Whether it finishes depends on the walls; it must get going, and stop before it is lost.
+        try:
+            self.play(world, 'bare walls')
+        except AssertionError:
+            self.assertIn('Between bare walls', world.control.camera_notice)
+            self.assertGreaterEqual(len(world.digs), 1)
+        self.assertLess(world.worst_error, .9)
+        self.assertGreater(world.lowest_margin, 0.)
 
     def test_own_parts_are_masked_and_the_ground_around_is_not(self):
         cfg = dict(json.loads((Path(__file__).resolve().parents[1] / 'raspberry_pi/config.example.json').read_text()),

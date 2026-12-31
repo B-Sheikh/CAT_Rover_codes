@@ -2,6 +2,10 @@
 import math
 
 
+class WheelsStuck(RuntimeError):
+    pass
+
+
 class WheelSpeedPwm:
     """Open-loop estimate plus an encoder integral for each side of the rover.
 
@@ -71,4 +75,4 @@ class WheelSpeedPwm:
         elif timers[side] is None:
             timers[side] = now
         elif now - timers[side] > limit:
-            raise RuntimeError(f'{("Left", "Right")[side]} wheels are commanded but {message}')
+            raise (WheelsStuck if 'no movement' in message else RuntimeError)(f'{("Left", "Right")[side]} wheels are commanded but {message}')

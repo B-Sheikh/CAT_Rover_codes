@@ -14,6 +14,10 @@ from protocol import delta32
 from static_map import LidarDriftCorrector
 
 
+class LateData(RuntimeError):
+    """A sensor is late. Standing still for a moment usually cures it."""
+
+
 class CameraNavigation:
     """Camera tags anchor arena pose; static LiDAR landmarks hold it between tags."""
     def __init__(self, cfg, map_path=None):
@@ -192,7 +196,7 @@ class CameraNavigation:
         if self.camera.error:
             raise RuntimeError(f'Camera capture failed: {self.camera.error}')
         if frame is None or not 0 <= now - frame[0] <= .5:
-            raise RuntimeError('Camera frame is missing or stale')
+            raise LateData('Camera frame is missing or stale')
         # Open ground returns few or no points. Require a live scanner, not landmarks:
         # position comes from tags/encoders and the LiDAR only looks for obstacles.
         scan_live = (scan is not None and 0 <= now - scan.received <= self.cfg['lidar_max_age_s']
@@ -200,7 +204,7 @@ class CameraNavigation:
         if not scan_live:
             if now - self.started_at <= 5. and not self.localization.locked:
                 return 'WAIT_LIDAR'
-            raise RuntimeError(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
+            raise LateData(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
         if self.motion is not None:
             # Role 2 is not needed: the LiDAR measures travel and turning.
             packet = self.motion.update(packet, scan, now)
@@ -213,7 +217,7 @@ class CameraNavigation:
                 or packet.imu_age_ms is None or packet.imu_age_ms > 50):
             raise RuntimeError('Fresh role-2 MPU-6500 telemetry is required')
         if not 0 <= now - packet.received <= (self.cfg['lidar_max_age_s'] if self.motion else .20):
-            raise RuntimeError('Wheel encoder telemetry is stale')
+            raise LateData('Wheel encoder telemetry is stale')
 
         if self.ekf.stamp is None and now-self.started_at > 30.:
             raise RuntimeError('Could not calibrate gyro bias while stationary')
