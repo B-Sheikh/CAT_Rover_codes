@@ -75,7 +75,7 @@ class RoughStart:
         if self.looked < 5:
             return []           # the walls have not been measured from this spot yet
         walls = self.walls_at()
-        fixed = [self._along_walls(obs, walls) for obs in observations]
+        fixed = [obs for obs in (self._along_walls(obs, walls) for obs in observations) if obs is not None]
         main = next((obs for obs in fixed if obs['id'] == REFERENCE), None)
         if main is None:
             return []
@@ -103,12 +103,19 @@ class RoughStart:
     def _along_walls(obs, walls):
         if walls is None:
             return obs
-        yaw = obs['pose'][2]
-        change = (-walls - yaw + QUARTER / 2) % QUARTER - QUARTER / 2
-        if abs(change) > NEAREST_RAD:
-            return obs
-        yaw = math.remainder(yaw + change, math.tau)
+        # The walls leave four headings. A small tag seen from afar can look tilted the wrong
+        # way, so a heading counts only when it puts the rover on the course.
         (tx, ty), (sx, sy) = obs['landmark'], obs['seen']
-        place = tx - math.cos(yaw) * sx + math.sin(yaw) * sy, ty - math.sin(yaw) * sx - math.cos(yaw) * sy
+        options = []
+        for quarter in range(4):
+            yaw = math.remainder(quarter * QUARTER - walls, math.tau)
+            place = tx - math.cos(yaw) * sx + math.sin(yaw) * sy, ty - math.sin(yaw) * sx - math.cos(yaw) * sy
+            if place[0] >= 0. and 0. <= place[1] <= (ty if obs['id'] == REFERENCE else math.inf):
+                options.append((abs(math.remainder(yaw - obs['pose'][2], math.tau)), yaw, place))
+        if not options:
+            return None
+        change, yaw, place = min(options)
+        if change > NEAREST_RAD and len(options) > 1:
+            return None
         sigma = max(.03, .03 * obs['distance_m'])
         return dict(obs, pose=(*place, yaw), std=(sigma, sigma, .025))

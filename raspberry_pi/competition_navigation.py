@@ -17,6 +17,7 @@ class ArenaObstacleMapper:
             # Arena coordinates begin at the surveyed lower-left corner; the
             # local LiDAR map's default centred origin would clip the arena.
             self.grid.origin=0.
+        self.driven=None         # ground the rover has stood on: nothing fixed can be there
         self.kinds={};self.clear_evidence=defaultdict(int);self.swath_evidence=defaultdict(int);self.wall_exclusion_m=max(.10,cfg['margin_m']);self.latest_scan=None
         self.last_scan_received=None
         self.open_space=bool(cfg.get('open_space_mode'));self.last_hit={};self.hit_scans=defaultdict(int)
@@ -89,9 +90,30 @@ class ArenaObstacleMapper:
         self.grid.occupied[rows,cols]=True
         self.grid.hit_bounds[rows,cols]=bounds
 
-    def restore(self,obstacles,holes,piles):
-        """Start from a saved map. Rays that pass through a moved object clear it again."""
+    def _mark_driven(self,pose):
+        """People walk behind the rover; where it has driven, a return is not a fixed obstacle."""
+        import numpy as np
+        grid=self.grid
+        if self.driven is None:self.driven=np.zeros_like(grid.occupied)
+        half_l,half_w=self.cfg['body_length_m']/2-.03,self.cfg['body_width_m']/2-.03
+        size=math.ceil(math.hypot(half_l,half_w)/grid.res)+1;cx,cy=grid.cell(*pose[:2])
+        x0,x1=max(0,cx-size),min(grid.n,cx+size+1);y0,y1=max(0,cy-size),min(grid.n,cy+size+1)
+        dx=grid.origin+(np.arange(x0,x1)+.5)*grid.res-pose[0];dy=(grid.origin+(np.arange(y0,y1)+.5)*grid.res-pose[1])[:,None]
+        co,si=math.cos(pose[2]),math.sin(pose[2])
+        self.driven[y0:y1,x0:x1]|=(abs(co*dx+si*dy)<=half_l)&(abs(-si*dx+co*dy)<=half_w)
+        wrong=self.driven&grid.occupied
+        if wrong.any():
+            grid.occupied[wrong]=False;grid.hit_bounds[wrong]=math.nan
+            for y,x in np.argwhere(wrong):self.hit_scans.pop((int(x),int(y)),None);self.last_hit.pop((int(x),int(y)),None)
+
+    SEEN_FRESH_M=2.
+
+    def restore(self,obstacles,holes,piles,pose=None):
+        """Start from a saved map. Rays that pass through a moved object clear it again.
+
+        Around `pose` the LiDAR sees for itself, so nothing old is taken over there."""
         for cx,cy,*bounds in obstacles:
+            if pose is not None and math.dist(self.grid.world((cx,cy)),pose[:2])<self.SEEN_FRESH_M:continue
             if self.grid.inside((cx,cy)) and self.arena_cells[cy,cx]:
                 self.grid.occupied[cy,cx]=True
                 self.grid.hit_bounds[cy,cx]=bounds
@@ -230,6 +252,7 @@ class ArenaObstacleMapper:
                 self.grid.occupied[~self.arena_cells]=True
                 self.grid.free[~self.arena_cells]=False
                 self.grid.free[self.arena_cells]=True
+                self._mark_driven(latest)
                 self._apply_keepouts(latest)
                 self.grid.inflate()
                 scan=replace(scan,points=scan.points+tuple(

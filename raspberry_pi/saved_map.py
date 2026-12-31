@@ -13,6 +13,7 @@ import numpy as np
 from static_map import StaticMap, wrap
 
 FORMAT = 1
+PREPARE = 64                    # landmarks per control cycle; all at once takes a second
 NEEDED, TRIES = 3, 12           # agreeing scans, scans examined
 AGREE_M, AGREE_RAD = .30, .12   # against the tag pose
 FILE_NAME = 'saved_map.json'
@@ -95,8 +96,14 @@ class SavedMapCheck:
     def pending(self):
         return self.landmarks is not None
 
+    def prepare(self):
+        """Some of the slow part, once per control cycle. True when it is finished."""
+        return self.landmarks is None or self.landmarks._refresh_normals(PREPARE)
+
     def examine(self, ekf, scan):
         """Returns the landmarks once trusted. `pending` turns False when decided."""
+        if not self.prepare():
+            return None
         if scan.received == self.last_scan or not scan.points:
             return None
         self.last_scan = scan.received

@@ -14,6 +14,9 @@ from protocol import delta32
 from static_map import LidarDriftCorrector
 
 
+PARKED_S = .8
+
+
 class LateData(RuntimeError):
     """A sensor is late. Standing still for a moment usually cures it."""
 
@@ -78,6 +81,7 @@ class CameraNavigation:
         self.gyro_sign = samples.get('imu_yaw_sign', 1)
         self.measured_motion = (0., 0.)
         self.stationary = False
+        self.powered_at = math.inf  # when the wheels last had power
         self.scan = None
         self.motion_window = deque()
         self.wheel_metres_per_count = tuple(
@@ -207,6 +211,11 @@ class CameraNavigation:
             if now - self.started_at <= 5. and not self.localization.locked:
                 return 'WAIT_LIDAR'
             raise LateData(f'Fresh LiDAR scan required: {self.lidar.error or "scan missing or unusable"}')
+        if self.saved is not None and self.saved.pending:
+            self.saved.prepare()        # while still looking for the tags, so nothing waits for it
+        output = packet.wheel_output_pwm if packet is not None else None
+        if output is None or any(output) or self.powered_at == math.inf:
+            self.powered_at = now
         if self.motion is not None:
             # Role 2 is not needed: the LiDAR measures travel and turning.
             packet = self.motion.update(packet, scan, now)
@@ -262,6 +271,11 @@ class CameraNavigation:
                 self.motion_window.popleft()
             self.stationary = (stamp - self.motion_window[0][0] >= .25
                                and not any(motion for _, motion in self.motion_window))
+            # Scan matching along a corridor jitters by centimetres. Without motor power for
+            # this long the rover stands still, unless somebody is really pushing it.
+            if (self.motion and now - self.powered_at > PARKED_S and abs(self.measured_motion[0]) < .25
+                    and abs(self.measured_motion[1]) < .15):
+                self.measured_motion, self.stationary = (0., 0.), True
             # A LiDAR search can span several revolutions; the filter takes short steps.
             start = self.ekf.stamp
             steps = 1 if start is None else max(1, math.ceil((stamp - start) / .45))
@@ -315,7 +329,8 @@ class CameraNavigation:
             landmarks = self.saved.examine(self.ekf, scan)
             if landmarks is not None:
                 self.drift.map = landmarks
-                self.navigator.mapper.restore(*(self.saved.data[k] for k in ('obstacles', 'holes', 'piles')))
+                self.navigator.mapper.restore(*(self.saved.data[k] for k in ('obstacles', 'holes', 'piles')),
+                                              pose=self.ekf.state[:3])
             elif self.saved.pending:
                 return 'CHECKING_SAVED_MAP'
         if self.drift is not None and not self.hold_map:

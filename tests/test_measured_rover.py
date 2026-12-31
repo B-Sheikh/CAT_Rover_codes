@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path[:0] = [str(Path(__file__).resolve().parents[1] / 'raspberry_pi')]
 import test_open_space_navigation as open_space
+from test_dig_mission import landmarks
 from config import load_config
 from lidar import convert_scan
 from practice_arena import choose
@@ -28,6 +29,7 @@ def measured(case, world, sign):
     raw = json.loads(world.path.read_text())
     raw.update(SHAPE, margin_m=float(os.environ.get('MARGIN', .08)))
     raw['pivot_centres'] = {'left': [-.05, -.12], 'right': [-.10, -.26]}
+    raw['turn_pwm_per_radps'] = float(os.environ.get('TURN', 270))
     raw['camera_drive_max_pwm'] = int(os.environ.get('CEILING', 255))
     raw['dig_mission']['rounds'] = int(os.environ.get('ROUNDS', 0))
     raw['assumed_samples']['camera_extrinsics'] = dict(CAMERA_MOUNT)
@@ -48,6 +50,59 @@ def stiff_floor(world):
 def weak_right_reverse(world):
     """Log of 31 Dec 2026: at -200 the right side hardly moves backwards."""
     world.drive_speed = lambda side, pwm: -max(0, -pwm - 150) * .0012 if side == 1 and pwm < 0 else None
+
+
+def as_logged(world):
+    """Speed and turning as fitted to the mission logs of 31 Dec 2026, turning far less than expected."""
+    def speeds(side, _):
+        left, right = (p if abs(p) >= 45 else 0 for p in world.wheels.pwm)
+        turn = .0015 * (right - left)
+        ahead = .00176 * (left + right) / 2
+        if left * right < 0:        # on the spot, about a point beside the middle
+            ahead = turn * (-.12 if turn > 0 else -.26)
+        half = turn * world.cfg['track_width_m'] / .7 / 2
+        return ahead + (half if side else -half)
+    world.drive_speed = speeds
+
+
+def person_behind(world):
+    """Somebody follows the rover, standing where it was a moment ago."""
+    cast, trail = landmarks.cast, [world.pose]
+
+    def seen(origin, headings, obstacles, *rest):
+        if math.dist(world.pose[:2], trail[-1][:2]) > .05:
+            trail.append(world.pose)
+        spot = next((p for p in reversed(trail) if math.dist(p[:2], world.pose[:2]) > .75), None)
+        return cast(origin, headings, tuple(obstacles) + (((*spot[:2], .2),) if spot else ()), *rest)
+    change = patch.object(landmarks, 'cast', seen)
+    change.start()
+    world.case.addCleanup(change.stop)
+
+
+def carried_to_the_railing(world, spot=(2.1, 2.43, .02)):
+    """As in the second run of 31 Dec 2026: it ends up 10 cm from the railing, inside its margin."""
+    step, done, going, drive = world.step, [], [], world.drive_speed
+    world.drive_speed = lambda side, pwm: 0. if going and not done else drive(side, pwm)
+
+    def moved():
+        result = step()
+        mission = world.control.camera_mission
+        if not done and mission and (going or mission.state.startswith('TRAVEL_EXCAVATION')):
+            going.append(True)
+            if world.control.camera_speed:      # it does not follow its commands meanwhile
+                world.control.camera_speed.reset()
+            x, y, yaw = world.pose
+            gap = math.dist((x, y), spot[:2])
+            facing = math.atan2(spot[1] - y, spot[0] - x) if gap > .03 else spot[2]
+            turn = math.remainder(facing - yaw, math.tau)
+            if abs(turn) > .02:         # as wheels would: turn, drive, turn
+                world.pose = x, y, yaw + math.copysign(min(.015, abs(turn)), turn)
+            elif gap > .03:
+                world.pose = x + .012*math.cos(yaw), y + .012*math.sin(yaw), yaw
+            else:
+                done.append(True)
+        return result
+    world.step = moved
 
 
 def busy_computer(world, every=9., late=.8):
@@ -118,6 +173,19 @@ class MeasuredRoverTests(unittest.TestCase):
     def test_weak_right_reverse(self):
         world = CorridorWorld(self)
         self.play(world, 'weak right reverse', weak_right_reverse)
+
+    def test_as_logged(self):
+        self.play(CorridorWorld(self), 'as logged', as_logged)
+
+    def test_person_walking_behind(self):
+        world = CorridorWorld(self)
+        world.case = self
+        self.play(world, 'person behind', as_logged, person_behind)
+
+    def test_gets_away_from_the_railing(self):
+        world = CorridorWorld(self)
+        self.play(world, 'railing', as_logged, carried_to_the_railing)
+        self.assertLess(world.lowest_margin, .12)       # it really was there
 
     def test_bare_walls(self):
         world = CorridorWorld(self, boxes=())

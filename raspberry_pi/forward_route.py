@@ -18,6 +18,7 @@ SWING_STEP = math.radians(15)
 SWING_MPS = .20
 SLICE_S, LIMIT_S = .03, 4.
 TIGHT_M = -.03              # used only when the rover already stands within the margin
+LIVE_TIGHT_M = .03          # clearance then still kept while moving, less than the plan's
 CREEP_MPS = .08
 CROWDED = 1.5               # extra cost per metre where there is little room to spare
 HEADINGS = 24
@@ -261,10 +262,10 @@ class ForwardRoute:
         if not (self.tight or creep):
             return False
         # The check covers the whole stopping time as if this motion never ended, which
-        # vetoes the last degrees of a planned turn. At creeping speed keep 2 cm instead.
+        # vetoes the last degrees of a planned turn. At creeping speed keep 3 cm instead.
         # The same applies when it already stands inside the margin and must get out.
         nav, grid, cfg = self.nav, self.grid, self.cfg
-        small = dict(cfg, margin_m=max(.01, cfg['margin_m'] + TIGHT_M))
+        small = dict(cfg, margin_m=min(LIVE_TIGHT_M, max(.01, cfg['margin_m'] + TIGHT_M)))
         nav.cfg = grid.cfg = small
         try:
             return nav._motion_clear(current, *wheels, 0., 0.)

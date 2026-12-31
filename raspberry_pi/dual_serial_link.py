@@ -16,6 +16,7 @@ EXCAVATOR_DEAF_ACK_S = .2
 # longer now and then, so the last command is repeated, but only for this long: a control
 # loop that has really stopped still stops the rover.
 REPEAT_AFTER_S, REPEAT_UNTIL_S = .09, .5
+REPEAT_ZERO_UNTIL_S = 3.    # "stand still" is safe to repeat for longer
 
 
 class DualSerialLink:
@@ -53,7 +54,10 @@ class DualSerialLink:
     def repeat_last(self, now):
         with self.repeating:
             last = self.repeat
-            if last is None or not REPEAT_AFTER_S < now - last[0] < REPEAT_UNTIL_S:
+            if last is None:
+                return
+            moving = any(fields and any(fields.values()) for fields in last[3:])
+            if not REPEAT_AFTER_S < now - last[0] < (REPEAT_UNTIL_S if moving else REPEAT_ZERO_UNTIL_S):
                 return
             for link, epoch, fields in ((self.wheels, last[1], last[3]), (self.excavator, last[2], last[4])):
                 packet = link.latest

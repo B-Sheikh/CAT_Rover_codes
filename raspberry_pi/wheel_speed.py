@@ -1,4 +1,5 @@
 """Wheel speed to USB PWM, using measured speed to overcome static friction."""
+from collections import deque
 import math
 
 
@@ -17,6 +18,8 @@ class WheelSpeedPwm:
     STALL_S = 3.
     PUSH_S = 1.             # not moving for this long: allow full power to break loose
     REVERSED_S = .6
+    TURN_GAIN = .6          # share of the turning power per rad/s added per second of error
+    TURN_SHARE = .8         # of the power that should be enough; the integral adds the rest
     REVERSED_LIDAR_S = 1.   # only about 7 scans a second, and noisier than encoders
 
     def __init__(self, cfg, sensor='encoders'):
@@ -25,6 +28,11 @@ class WheelSpeedPwm:
         self.max_speed = cfg['max_wheel_mps']
         self.floor = cfg['camera_drive_min_pwm']
         self.ceiling = cfg['camera_drive_max_pwm']
+        # Extra power per side to drag the wheels round in a curve, per rad/s.
+        self.turn_limit = cfg.get('turn_pwm_per_radps') or 0.
+        # How the rover answers is learned while driving, from this first guess (rad/s per PWM).
+        self.answer = [900. * 20 / self.turn_limit * self.TURN_SHARE, 900. * 20] if self.turn_limit else None
+        self.usual = None           # average power that was enough to drive
         self.reset()
 
     def reset(self):
@@ -33,6 +41,7 @@ class WheelSpeedPwm:
         self.stalled = [None, None]
         self.reversed = [None, None]
         self.last = None
+        self.applied = deque(maxlen=12)     # (time, half the power difference)
 
     def step(self, wheels, measured_motion, now):
         if self.last is not None and now - self.last > .4:
@@ -44,6 +53,15 @@ class WheelSpeedPwm:
         # Turning faster than asked drags the inside wheel back; that is not a wiring fault.
         asked = (wheels[1] - wheels[0]) / self.track
         overturning = asked * w > 0 and abs(w) > abs(asked)
+        # Scan matching sees the rover, not the wheels: an inside wheel dragged back a little in
+        # a curve is normal. A wrong motor direction drives or turns the rover itself the wrong way.
+        ahead = sum(wheels) / 2
+        wrong_way = (self.sensor == 'encoders' or ahead * v < 0 and abs(v) > .02
+                     or asked * w < .3 * w * w)
+        # Both sides forward: on the real floor a curve needs far more difference in power
+        # than in speed. Without this it got a third of the turn asked (31 Dec 2026).
+        curve = self.turn_limit > 0 and min(wheels) >= 0 < max(wheels)
+        turn_pwm = self._turn_pwm(w, now) if curve else 0.
         output = []
         for side, (target, actual) in enumerate(zip(wheels, measured)):
             direction = (target > .005) - (target < -.005)
@@ -56,18 +74,56 @@ class WheelSpeedPwm:
                 continue
             along = actual * direction
             base = self.floor + (self.ceiling - self.floor) * .35 * abs(target) / self.max_speed
-            self.integral[side] += self.INTEGRAL_GAIN * (abs(target) - along) * dt
+            # Scan matching sometimes reads backwards for a moment; that must not call full power.
+            seen = along if self.sensor == 'encoders' else max(0., along)
+            self.integral[side] += self.INTEGRAL_GAIN * (abs(target) - seen) * dt
+            if curve:
+                outward = 1 if side else -1
+                base = max(0., base + outward * turn_pwm * asked)
+                self.integral[side] += outward * self.TURN_GAIN * turn_pwm * (asked - w) * dt
             stuck = self.stalled[side] is not None and now - self.stalled[side] > self.PUSH_S
             self.integral[side] = max(-base, min((255 if stuck else self.ceiling) - base, self.integral[side]))
             # The inside wheel of an arc may be asked to creep too slowly to break friction.
             self._watch(self.stalled, side, abs(target) > .03 and abs(along) < .01, self.STALL_S, now,
                         f'{self.sensor} show no movement. Check motor power, {"encoder wiring" if self.sensor == "encoders" else "traction"} and wheel power limits')
-            self._watch(self.reversed, side, along < -.03 and not overturning,
+            self._watch(self.reversed, side, along < -.03 and not overturning and wrong_way,
                         self.REVERSED_S if self.sensor == 'encoders' else self.REVERSED_LIDAR_S, now,
                         ('encoders count backwards. Run scripts/commission.py encoders' if self.sensor == 'encoders'
                          else f'{self.sensor} show backwards movement. Check motor direction'))
             output.append(int(direction * round(base + self.integral[side])))
+        if curve:
+            output = self._within_reason(output, wheels, v, now)
+            self.applied.append((now, (output[1] - output[0]) / 2, sum(output) / 2))
+        else:
+            self.applied.clear()
         return tuple(output)
+
+    def _within_reason(self, output, wheels, v, now):
+        """Between plain walls scan matching can miss that the rover moves at all. Do not answer
+        with much more power than driving needed so far, unless it really stands still."""
+        past = [power for t, _, power in self.applied if .2 <= now - t <= .5]
+        if len(past) >= 4 and v >= max(.08, .8 * sum(wheels) / 2):
+            power = sum(past) / len(past)
+            self.usual = power if self.usual is None else self.usual + .03 * (power - self.usual)
+        stuck = any(t is not None and now - t > self.PUSH_S for t in self.stalled)
+        if self.usual is None or stuck:
+            return output
+        excess = sum(output) / 2 - max(100., 1.4 * self.usual)
+        if excess <= 0:
+            return output
+        self.integral = [i - excess for i in self.integral]
+        return [max(0, round(o - excess)) for o in output]
+
+    def _turn_pwm(self, w, now):
+        """Power per side and rad/s, from how the rover answered so far; never above the limit."""
+        # The measured turning belongs to the power of about a third of a second ago.
+        past = [power for t, power, _ in self.applied if .2 <= now - t <= .5]
+        if len(past) >= 4:
+            power = sum(past) / len(past)
+            if abs(power) > 12:
+                self.answer = [.99 * self.answer[0] + power * w, .99 * self.answer[1] + power * power]
+        response = self.answer[0] / self.answer[1]
+        return self.turn_limit if response <= 0 else min(self.turn_limit, self.TURN_SHARE / response)
 
     def _watch(self, timers, side, active, limit, now, message):
         if not active:

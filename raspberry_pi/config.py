@@ -225,6 +225,9 @@ def validate(c):
         raise ValueError('lidar_self_mask_enabled must be boolean')
     if not isinstance(c['navigation_allow_reverse'],bool):
         raise ValueError('navigation_allow_reverse must be boolean')
+    turn = c.get('turn_pwm_per_radps')
+    if turn is not None and (type(turn) not in (int, float) or not 0 <= turn <= 600):
+        raise ValueError('turn_pwm_per_radps must be 0..600')
     centres = c.get('pivot_centres')
     if centres is not None and (not isinstance(centres, dict) or set(centres) != {'left', 'right'} or any(
             not isinstance(p, list) or len(p) != 2 or any(type(v) not in (int, float) or not abs(v) <= .4 for v in p)

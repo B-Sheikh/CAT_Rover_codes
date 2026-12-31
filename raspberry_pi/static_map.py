@@ -47,10 +47,12 @@ class StaticMap:
         step = max(1, math.ceil(len(points) / self.MAX_SCAN))
         return points[::step]
 
-    def _refresh_normals(self):
+    def _refresh_normals(self, limit=None):
+        """With `limit`, only that many landmarks now. True when none are left to do."""
         todo = np.flatnonzero(self.dirty[:self.count])
+        rest, todo = (0, todo) if limit is None else (max(0, len(todo) - limit), todo[:limit])
         if not len(todo):
-            return
+            return True
         xy = self.xy[:self.count]
         for part in np.array_split(todo, math.ceil(len(todo) / 256)):
             offset = xy[None] - xy[part][:, None]
@@ -71,6 +73,7 @@ class StaticMap:
             self.solid[part] = ~sparse
             self.normal[part] = np.where(straight[:, None], np.stack((-np.sin(along), np.cos(along)), 1), 0.)
         self.dirty[todo] = False
+        return not rest
 
     def match(self, points, prior, covariance):
         """Return a pose fix, or None when the scan cannot support one.

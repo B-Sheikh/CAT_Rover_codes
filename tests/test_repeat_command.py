@@ -29,6 +29,12 @@ class RepeatTests(unittest.TestCase):
             self.link.repeat_last(t)
         self.assertEqual(self.link.wheels.sent, [{'left': 90, 'right': 80}] * 3)
 
+    def test_standing_still_is_repeated_for_longer(self):
+        self.link.repeat = (0., 5, 5, {'left': 0, 'right': 0}, {'boom': 0, 'bucket': 0, 'implements': False})
+        for t in (.9, 2.9, 3.1):
+            self.link.repeat_last(t)
+        self.assertEqual(self.link.wheels.sent, [{'left': 0, 'right': 0}] * 2)
+
     def test_not_after_a_fault_a_new_epoch_or_a_stop(self):
         for change in ({'fault': 8}, {'epoch': 6}, {'mode': 0}):
             self.link.wheels.latest = SimpleNamespace(**dict(mode=3, fault=0, epoch=5) | change)
